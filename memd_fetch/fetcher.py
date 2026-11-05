@@ -72,11 +72,27 @@ def _decode_body(body: bytes, encoding: str | None, limit: int) -> bytes:
     enc = encoding.lower()
     if enc not in ("gzip", "x-gzip", "deflate"):
         raise FetchError(f"unsupported content-encoding {encoding}", "unsupported_encoding")
-    d = zlib.decompressobj(16 + zlib.MAX_WBITS if "gzip" in enc else zlib.MAX_WBITS)
-    out = d.decompress(body, limit + 1)
-    if len(out) > limit or d.unconsumed_tail:
-        raise FetchError(f"decompressed body exceeds {limit:,} bytes", "too_large")
-    return out
+    # "deflate" should be zlib-wrapped (RFC 9110), but many servers send raw deflate: try both.
+    if "gzip" in enc:
+        wbits_options = (16 + zlib.MAX_WBITS,)
+    else:
+        wbits_options = (zlib.MAX_WBITS, -zlib.MAX_WBITS)
+    last: zlib.error | None = None
+    for wbits in wbits_options:
+        d = zlib.decompressobj(wbits)
+        try:
+            out = d.decompress(body, limit + 1)
+        except zlib.error as exc:
+            last = exc
+            continue
+        if len(out) > limit or d.unconsumed_tail:
+            raise FetchError(f"decompressed body exceeds {limit:,} bytes", "too_large")
+        if not d.eof:
+            # A truncated stream decompresses without error: don't store a partial page.
+            last = zlib.error("compressed stream ends early")
+            continue
+        return out
+    raise FetchError(f"could not decode the {encoding} body: {last}", "bad_encoding")
 
 
 def fetch(

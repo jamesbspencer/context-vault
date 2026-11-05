@@ -6,6 +6,8 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+from psycopg.conninfo import make_conninfo
+
 
 def _read_secret(var: str, file_var: str) -> str:
     """Return a secret from `<var>` or from the file named by `<file_var>`."""
@@ -55,9 +57,9 @@ class Settings:
 
     @property
     def dsn(self) -> str:
-        return (
-            f"host={self.db_host} port={self.db_port} dbname={self.db_name} "
-            f"user={self.db_user} password={self.db_password}"
+        # make_conninfo quotes values, so a password with spaces, quotes or backslashes works.
+        return make_conninfo(
+            host=self.db_host, port=self.db_port, dbname=self.db_name, user=self.db_user, password=self.db_password
         )
 
 

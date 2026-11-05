@@ -9,6 +9,7 @@ import threading
 from typing import Protocol, Sequence
 
 DIM = 384
+_BATCH = 16
 
 # bge models retrieve better when queries (not passages) carry this instruction.
 _QUERY_PREFIX = "Represent this sentence for searching relevant passages: "
@@ -33,8 +34,14 @@ class FastEmbedder:
         self._lock = threading.Lock()
 
     def passages(self, texts: Sequence[str]) -> list[list[float]]:
-        with self._lock:
-            return [v.tolist() for v in self._model.embed(list(texts), batch_size=16)]
+        # Take the lock per batch, not per document, so query embeddings for the prompt hook
+        # (which has a 3 s budget) aren't stuck behind a 400-chunk ingest.
+        out: list[list[float]] = []
+        texts = list(texts)
+        for i in range(0, len(texts), _BATCH):
+            with self._lock:
+                out += [v.tolist() for v in self._model.embed(texts[i : i + _BATCH], batch_size=_BATCH)]
+        return out
 
     def query(self, text: str) -> list[float]:
         with self._lock:

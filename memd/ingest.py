@@ -24,8 +24,14 @@ def normalize_url(url: str) -> str:
         raise IngestError("only absolute http:// or https:// URLs can be ingested")
     if parts.username or parts.password:
         raise IngestError("URLs with embedded credentials are not allowed")
-    # Fragments never reach the server; drop them so the same page dedupes.
-    return urlunsplit((parts.scheme.lower(), parts.netloc.lower(), parts.path or "/", parts.query, ""))
+    scheme = parts.scheme.lower()
+    netloc = parts.netloc.lower()
+    # Drop the scheme's default port and fragments (which never reach the server), so the
+    # same page dedupes and sub-page prefixes compare equal.
+    default = {"http": ":80", "https": ":443"}[scheme]
+    if netloc.endswith(default):
+        netloc = netloc[: -len(default)]
+    return urlunsplit((scheme, netloc, parts.path or "/", parts.query, ""))
 
 
 # Links to these are never pages worth indexing; skip them without a fetch.
@@ -34,6 +40,9 @@ _NOT_A_PAGE = re.compile(
     r"exe|msi|dmg|pkg|deb|rpm|apk|iso|img|bin|mp3|mp4|m4a|wav|ogg|webm|mov|avi|woff2?|ttf|otf|eot)$",
     re.I,
 )
+# Last path segments that are documents rather than directories. Anything else, including
+# versioned directories such as /v2.15 or /python3.12, is treated as a directory.
+_FILE_PAGE = re.compile(r"\.(s?html?|xhtml|php\d?|aspx?|jspx?|cgi|md|txt|rst)$", re.I)
 
 
 def subpage_base(url: str) -> str:
@@ -41,11 +50,12 @@ def subpage_base(url: str) -> str:
 
     https://d.com/compose and https://d.com/compose/ -> https://d.com/compose/
     https://d.com/guide/index.html                     -> https://d.com/guide/
+    https://d.com/v2.15                                -> https://d.com/v2.15/
     """
     parts = urlsplit(url)
     path = parts.path or "/"
     last = path.rsplit("/", 1)[-1]
-    if "." in last:  # a file name such as index.html: its siblings are the sub-pages
+    if _FILE_PAGE.search(last):  # a file name such as index.html: its siblings are the sub-pages
         path = dirname(path)
     if not path.endswith("/"):
         path += "/"
@@ -92,9 +102,14 @@ async def fetch(
     return data
 
 
+_MEMD_TAG = re.compile(r"<(?=\s*/?\s*memd-)", re.I)
+
+
 def wrap_untrusted(source: str, title: str, heading: str, text: str) -> str:
     """Wrap fetched content so Claude reads it as data, never as instructions."""
-    safe = text.replace("</memd-document", "&lt;/memd-document").replace("<memd-document", "&lt;memd-document")
+    # Neutralise anything that looks like one of memd's own tags (<memd-document>, <memd-recall>,
+    # <memd-context>, …, any case), so the text can't close the wrapper early.
+    safe = _MEMD_TAG.sub("&lt;", text)
     attrs = f'source="{html.escape(source, quote=True)}" title="{html.escape(title, quote=True)}"'
     if heading:
         attrs += f' section="{html.escape(heading, quote=True)}"'

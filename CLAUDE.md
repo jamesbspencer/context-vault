@@ -67,7 +67,8 @@ curl -s http://127.0.0.1:7811/healthz
   additive edits itself and leave merges and archives for user approval.
 - **Hook script** (`hooks/memd_hook.py`) runs on every Claude Code prompt from
   `~/.claude/settings.json`: keep it standard-library only and fail-open (always
-  exit 0), and keep it fast (3 s budget on `prompt`). It calls RPC ops by name
+  exit 0), and keep it fast (3 s budget on `prompt`, git lookup included; each
+  budget must stay under the matching `timeout` in settings.json). It calls RPC ops by name
   (`hook_session_start`, `hook_prompt`, `inbox_add`), so renaming those breaks it.
   Pipe-test changes with a JSON payload on stdin before committing.
 - **Hook output** is capped at `CONTEXT_LIMIT` (9,000 chars), because Claude

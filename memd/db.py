@@ -6,6 +6,7 @@ import logging
 from importlib import resources
 
 from pgvector.psycopg import register_vector_async
+import psycopg
 from psycopg import AsyncConnection
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
@@ -43,9 +44,23 @@ async def migrate(dsn: str) -> list[str]:
     return applied
 
 
+_warned_iterative = False
+
+
 async def _configure(conn: AsyncConnection) -> None:
     await register_vector_async(conn)
     conn.row_factory = dict_row
+    # Scope and status filters are applied after the HNSW scan; without iterative scans a
+    # filtered query can get back far fewer than LIMIT rows, or none (pgvector >= 0.8).
+    try:
+        await conn.execute("SET hnsw.iterative_scan = strict_order")
+    except psycopg.Error as exc:  # pgvector < 0.8: plain (non-iterative) scans still work
+        await conn.rollback()
+        global _warned_iterative
+        if not _warned_iterative:
+            log.warning("hnsw.iterative_scan unavailable (needs pgvector >= 0.8): %s", exc)
+            _warned_iterative = True
+    await conn.commit()
 
 
 async def open_pool(dsn: str) -> AsyncConnectionPool:

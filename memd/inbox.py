@@ -20,6 +20,8 @@ def map_path(host_path: str, host_root: str, container_root: str) -> Path:
         raise TranscriptPathError("MEMD_HOST_TRANSCRIPTS_DIR is not configured")
     host_root = os.path.normpath(host_root)
     norm = os.path.normpath(host_path)
+    if not os.path.isabs(norm) or not os.path.isabs(host_root):
+        raise TranscriptPathError("transcript paths must be absolute")
     if os.path.commonpath([norm, host_root]) != host_root:
         raise TranscriptPathError(f"transcript is outside {host_root}")
     rel = os.path.relpath(norm, host_root)

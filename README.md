@@ -130,11 +130,18 @@ This stores the token in your Claude Code config (`~/.claude.json`). Rotating
 | UserPromptSubmit | `memd_hook.py prompt` | Injects `<memd-recall>`: up to 3 memories and 1 document chunk relevant to the prompt (prompts under 15 characters and slash commands are skipped) |
 | SessionEnd | `memd_hook.py session-end` | Queues the transcript for `/mcp__memd__daydream` |
 
-The project key is the git repository's directory name, or the working directory's
-name outside a repository; the home directory maps to global scope. The hook reads
-the token from `/opt/memd/secrets/api_token` (override with `MEMD_TOKEN_FILE`, and
-the endpoint with `MEMD_RPC_URL`). If memd is unreachable, it fails open: it exits 0
-with a one-line note on stderr.
+The project key is the git repository's directory name (a linked worktree uses its
+main checkout's name), or the working directory's name outside a repository; the home
+directory maps to global scope. `git config memd.key <name>` in a repository sets the
+key explicitly. Otherwise the hook also sends hashes of the origin URL and of the
+checkout's path, so memd can tell apart repositories with the same name: the first one
+registered keeps the plain key, and later ones get `<name>-<8 hex chars>`, with a note at
+session start explaining how to link them back (table `project_keys`). A repository whose
+remote changes, or whose checkout moves, keeps its key through whichever hash is unchanged. If git doesn't answer in time, the hook reuses the last key it resolved for that directory
+(`~/.cache/memd/identity.json`), or sends none. The hook reads the token from `/opt/memd/secrets/api_token`
+(override with `MEMD_TOKEN_FILE`, and the endpoint with `MEMD_RPC_URL`) and never uses
+an `http_proxy`. If memd is unreachable, it fails open: it exits 0 with a one-line note
+on stderr, and at session start it also tells the session in a `<memd-status>` block.
 
 Add to `~/.claude/settings.json`, merging with any existing `hooks`:
 
@@ -174,8 +181,8 @@ client when it connects.
 | Tool | Purpose |
 |------|---------|
 | `memd_search`, `memd_get`, `memd_list` | Find and read memories (search also covers document chunks) |
-| `memd_save`, `memd_update`, `memd_forget` | Create, edit (with history) and archive memories |
-| `memd_review_inbox`, `memd_inbox_done` | Review queued session transcripts |
+| `memd_save`, `memd_update`, `memd_forget` | Create, edit (with history; `status=active` revives an archived one) and archive memories |
+| `memd_review_inbox`, `memd_inbox_done` | Review queued session transcripts. Transcripts memd can't read are parked with the error, not dropped; `memd_review_inbox(retry_unreadable=true)` requeues them after a fix and `dismiss_unreadable=true` drops them. Transcripts that no longer exist are skipped |
 | `memd_ingest_url` | Ingest a page or PDF and its sub-pages |
 | `memd_doc_search`, `memd_doc_get`, `memd_doc_list`, `memd_doc_forget` | Work with ingested documents |
 

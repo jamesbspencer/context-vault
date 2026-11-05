@@ -10,6 +10,7 @@ import logging
 from typing import Any, Literal
 
 import anyio
+import psycopg
 import uvicorn
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
@@ -88,9 +89,13 @@ async def memd_update(
     description: str | None = None,
     body: str | None = None,
     type: MemoryType | None = None,
+    status: Literal["active", "archived"] | None = None,
 ) -> dict:
-    """Edit a memory (only the fields given). The previous version is kept in history."""
-    return await _svc().update(name, scope, description=description, body=body, type=type, reason=reason)
+    """Edit a memory (only the fields given). The previous version is kept in history.
+
+    status='active' revives an archived memory; archive with memd_forget.
+    """
+    return await _svc().update(name, scope, description=description, body=body, type=type, status=status, reason=reason)
 
 
 @mcp.tool()
@@ -106,9 +111,15 @@ async def memd_list(scope: str | None = None, type: MemoryType | None = None) ->
 
 
 @mcp.tool()
-async def memd_review_inbox(limit: int = 2) -> dict:
-    """Transcript excerpts of past sessions awaiting memory review (used by the daydream prompt)."""
-    return await _svc().inbox_review(limit=max(1, min(limit, 5)))
+async def memd_review_inbox(limit: int = 2, retry_unreadable: bool = False, dismiss_unreadable: bool = False) -> dict:
+    """Transcript excerpts of past sessions awaiting memory review (used by the daydream prompt).
+
+    Transcripts that couldn't be read are parked. Only when the user asks: retry_unreadable=true
+    queues them again (after fixing the transcripts mount); dismiss_unreadable=true drops them.
+    """
+    return await _svc().inbox_review(
+        limit=max(1, min(limit, 5)), retry_unreadable=retry_unreadable, dismiss_unreadable=dismiss_unreadable
+    )
 
 
 @mcp.tool()
@@ -187,6 +198,8 @@ Repeat until memd_review_inbox returns no sessions:
    otherwise memd_save it with a short kebab-case name. Use the session's scope for project facts and
    'global' for user and feedback facts that apply everywhere. Link related memories with [[name]].
 4. Call memd_inbox_done with the session_ids you finished, even when a session held nothing worth keeping.
+If a result reports unreadable_sessions, tell the user once, with the error it gives, and ask whether to retry
+(after they fix the cause) or dismiss them; don't do either on your own.
 
 ## Phase 2: reflect across memories
 
@@ -224,6 +237,8 @@ async def daydream(scope: str | None = None, focus: str | None = None) -> str:
             f"Current state: {st['memories']} active memories, {st['archived']} archived, "
             f"{st['inbox_pending']} session(s) waiting in the inbox, {st['documents']} ingested documents."
         )
+        if st["inbox_unreadable"]:
+            status += f" {st['inbox_unreadable']} queued transcript(s) are parked as unreadable (not counted above)."
     except Exception:  # still useful without the numbers
         status = ""
     return DAYDREAM.format(
@@ -274,6 +289,12 @@ async def rpc(request: Request) -> JSONResponse:
         return JSONResponse({"error": str(exc)}, status_code=400)
     except (KeyError, TypeError, json.JSONDecodeError) as exc:
         return JSONResponse({"error": f"bad request: {exc}"}, status_code=400)
+    except (psycopg.errors.DataError, psycopg.errors.IntegrityError) as exc:
+        # Bad input the service didn't catch, or a conflicting concurrent write.
+        return JSONResponse({"error": f"{type(exc).__name__}: {exc}".strip()[:500]}, status_code=400)
+    except psycopg.Error as exc:
+        log.exception("rpc %s failed", payload.get("op") if isinstance(payload, dict) else "?")
+        return JSONResponse({"error": f"database error: {type(exc).__name__}"}, status_code=500)
 
 
 async def healthz(request: Request) -> JSONResponse:

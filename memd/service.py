@@ -6,12 +6,14 @@ import hashlib
 import json
 import logging
 import re
-from collections import Counter, deque
+import uuid
+from collections import Counter
 from datetime import datetime, timezone
 from typing import Any
 
 import anyio
 import numpy as np
+import psycopg
 from mcp.server.mcpserver.exceptions import ToolError
 from psycopg_pool import AsyncConnectionPool
 
@@ -23,8 +25,10 @@ from .search import CANDIDATES, SIM_WEIGHT, Hit, boost, rrf, scope_filter, tsque
 log = logging.getLogger(__name__)
 
 TYPES = ("user", "feedback", "project", "reference")
+_REPO_ID = re.compile(r"^[0-9a-f]{16,64}$")
 _SCOPE = re.compile(r"^(global|project:[A-Za-z0-9._-]{1,200})$")
 _LINK = re.compile(r"\[\[([A-Za-z0-9_ -]{1,100})\]\]")
+CRAWL_CONCURRENCY = 4  # sub-pages fetched and embedded at once
 CONTEXT_LIMIT = 9_000  # Claude Code caps hook additionalContext at 10,000 chars
 
 
@@ -52,6 +56,21 @@ def _vec(v: list[float]) -> np.ndarray:
 
 def _hash(*parts: str) -> str:
     return hashlib.sha256("\x1f".join(parts).encode()).hexdigest()
+
+
+async def _inbox_counts(conn) -> dict[str, int]:
+    """Sessions awaiting review: `pending` (readable or not yet tried) and `unreadable` (parked)."""
+    return await (await conn.execute(
+        "SELECT count(*) FILTER (WHERE unreadable_at IS NULL) AS pending, "
+        "count(*) FILTER (WHERE unreadable_at IS NOT NULL) AS unreadable FROM inbox WHERE reviewed_at IS NULL"
+    )).fetchone()
+
+
+def _check_uuid(value: str) -> str:
+    try:
+        return str(uuid.UUID(str(value)))
+    except ValueError:
+        raise MemdError(f"not a document id: {str(value)[:80]!r}") from None
 
 
 def _iso(dt: datetime | None) -> str | None:
@@ -85,6 +104,7 @@ class Memd:
         self.s = settings
         self.pool = pool
         self.embedder = embedder
+        self._key_memo: dict[tuple[str, tuple[str, ...]], str] = {}
 
     # ── embeddings (CPU-bound: off the event loop) ─────────────────────────
     async def _embed_query(self, text: str) -> np.ndarray:
@@ -95,19 +115,20 @@ class Memd:
         return [_vec(v) for v in vecs]
 
     # ── memories ───────────────────────────────────────────────────────────
-    async def _find(self, conn, name: str, scope: str | None) -> dict[str, Any]:
+    async def _find(self, conn, name: str, scope: str | None, lock: bool = False) -> dict[str, Any]:
         name = slugify(name)
+        lock_sql = " FOR UPDATE" if lock else ""
         if scope:
             check_scope(scope)
             cur = await conn.execute(
-                f"SELECT {_MEMORY_COLS} FROM memories WHERE name = %s AND scope = %s", (name, scope)
+                f"SELECT {_MEMORY_COLS} FROM memories WHERE name = %s AND scope = %s{lock_sql}", (name, scope)
             )
             row = await cur.fetchone()
             if not row:
                 raise MemdError(f"no memory named '{name}' in scope {scope}")
             return row
         rows = await (
-            await conn.execute(f"SELECT {_MEMORY_COLS} FROM memories WHERE name = %s ORDER BY scope", (name,))
+            await conn.execute(f"SELECT {_MEMORY_COLS} FROM memories WHERE name = %s ORDER BY scope{lock_sql}", (name,))
         ).fetchall()
         if not rows:
             raise MemdError(f"no memory named '{name}'")
@@ -237,25 +258,37 @@ class Memd:
             raise MemdError(f"type must be one of {', '.join(TYPES)}")
         if status is not None and status not in ("active", "archived", "pending_review"):
             raise MemdError("status must be active, archived or pending_review")
-        async with self.pool.connection() as conn, conn.transaction():
-            row = await self._find(conn, name, scope)
+        # Embed without holding a connection, then apply under a row lock. If the memory changed
+        # meanwhile (a concurrent update), start over from the new version so no edit is lost.
+        for _attempt in range(3):
+            async with self.pool.connection() as conn:
+                row = await self._find(conn, name, scope)
             new_desc = (description if description is not None else row["description"]).strip()
             new_body = (body if body is not None else row["body"]).strip()
             if not new_desc or not new_body:
                 raise MemdError("description and body cannot be empty")
             self._guard(new_desc, new_body)
-            await self._snapshot(conn, row, reason)
             [emb] = await self._embed_passages([f"{new_desc}\n\n{new_body}"])
-            row = await (
-                await conn.execute(
-                    f"UPDATE memories SET description=%s, body=%s, type=COALESCE(%s::memory_type, type), "
-                    f"status=COALESCE(%s::memory_status, status), content_hash=%s, embedding=%s, updated_at=now() "
-                    f"WHERE id=%s RETURNING {_MEMORY_COLS}",
-                    (new_desc, new_body, type, status, _hash(new_desc, new_body), emb, row["id"]),
-                )
-            ).fetchone()
-            await self._relink(conn, row["id"], row["scope"], new_body)
-        return {"status": "updated", "memory": _memory_out(row, body=False)}
+            async with self.pool.connection() as conn, conn.transaction():
+                locked = await self._find(conn, row["name"], row["scope"], lock=True)
+                if locked["updated_at"] != row["updated_at"]:
+                    continue
+                row = await self._apply_update(conn, locked, new_desc, new_body, type, status, emb, reason)
+            return {"status": "updated", "memory": _memory_out(row, body=False)}
+        raise MemdError(f"'{name}' kept changing during the update; try again")
+
+    async def _apply_update(self, conn, row, new_desc, new_body, type, status, emb, reason) -> dict[str, Any]:
+        await self._snapshot(conn, row, reason)
+        row = await (
+            await conn.execute(
+                f"UPDATE memories SET description=%s, body=%s, type=COALESCE(%s::memory_type, type), "
+                f"status=COALESCE(%s::memory_status, status), content_hash=%s, embedding=%s, updated_at=now() "
+                f"WHERE id=%s RETURNING {_MEMORY_COLS}",
+                (new_desc, new_body, type, status, _hash(new_desc, new_body), emb, row["id"]),
+            )
+        ).fetchone()
+        await self._relink(conn, row["id"], row["scope"], new_body)
+        return row
 
     async def forget(self, name: str, reason: str, scope: str | None = None) -> dict[str, Any]:
         async with self.pool.connection() as conn, conn.transaction():
@@ -267,6 +300,8 @@ class Memd:
     async def list(
         self, scope: str | None = None, type: str | None = None, status: str = "active", exact_scope: bool = False
     ) -> list[dict[str, Any]]:
+        if status not in ("active", "archived", "pending_review"):
+            raise MemdError("status must be active, archived or pending_review")
         conds, args = ["status = %s::memory_status"], [status]
         if scope:
             check_scope(scope)
@@ -363,53 +398,63 @@ class Memd:
         type: str | None = None,
         min_sim: dict[str, float] | None = None,
         exclude: set[str] | None = None,
+        conn=None,
+        qvec: np.ndarray | None = None,
+        count_access: bool = True,
     ) -> list[Hit]:
+        """Hybrid search. Pass `conn` to run on a connection the caller already holds, `qvec`
+        if the query is already embedded, and count_access=False for automatic recall."""
         if scope:
             check_scope(scope)
-        qvec = await self._embed_query(query)
+        if qvec is None:
+            qvec = await self._embed_query(query)
+        if conn is None:
+            async with self.pool.connection() as own:
+                return await self._search(
+                    query, scope, kinds, k, type, min_sim, exclude, conn=own, qvec=qvec, count_access=count_access
+                )
         tsq = tsquery_from(query)
         hits: list[Hit] = []
         project_scope = scope if scope and scope != "global" else None
-        async with self.pool.connection() as conn:
-            if "memory" in kinds:
-                extra, eargs = ("AND type = %s::memory_type", [type]) if type else ("", [])
-                vec_ids, fts_ids = await self._candidates(conn, "memories", qvec, tsq, scope, extra, eargs)
-                fused = rrf([vec_ids, fts_ids])
-                if fused:
-                    rows = await (
-                        await conn.execute(
-                            f"SELECT {_MEMORY_COLS}, 1 - (embedding <=> %s) AS sim FROM memories WHERE id = ANY(%s::uuid[])",
-                            (qvec, list(fused)),
-                        )
-                    ).fetchall()
-                    for r in rows:
-                        hits.append(Hit("memory", str(r["id"]), boost("memory", fused[str(r["id"])], r, project_scope) + SIM_WEIGHT * float(r["sim"]), float(r["sim"]), r))
-            if "doc" in kinds:
-                vec_ids, fts_ids = await self._candidates(conn, "chunks", qvec, tsq, scope, "", [])
-                fused = rrf([vec_ids, fts_ids])
-                if fused:
-                    rows = await (
-                        await conn.execute(
-                            "SELECT c.id, c.document_id, c.ord, c.heading_path, c.text, d.title, d.final_url, d.scope, "
-                            "1 - (c.embedding <=> %s) AS sim FROM chunks c JOIN documents d ON d.id = c.document_id "
-                            "WHERE c.id = ANY(%s::uuid[])",
-                            (qvec, list(fused)),
-                        )
-                    ).fetchall()
-                    for r in rows:
-                        hits.append(Hit("doc", str(r["id"]), boost("doc", fused[str(r["id"])], r, project_scope) + SIM_WEIGHT * float(r["sim"]), float(r["sim"]), r))
-            if min_sim:
-                hits = [h for h in hits if h.similarity >= min_sim.get(h.kind, 0.0)]
-            if exclude:
-                hits = [h for h in hits if h.id not in exclude]
-            hits.sort(key=lambda h: h.score, reverse=True)
-            hits = hits[:k]
-            mem_ids = [h.id for h in hits if h.kind == "memory"]
-            if mem_ids:
-                await conn.execute(
-                    "UPDATE memories SET access_count = access_count + 1, last_accessed_at = now() WHERE id = ANY(%s::uuid[])",
-                    (mem_ids,),
-                )
+        if "memory" in kinds:
+            extra, eargs = ("AND type = %s::memory_type", [type]) if type else ("", [])
+            vec_ids, fts_ids = await self._candidates(conn, "memories", qvec, tsq, scope, extra, eargs)
+            fused = rrf([vec_ids, fts_ids])
+            if fused:
+                rows = await (
+                    await conn.execute(
+                        f"SELECT {_MEMORY_COLS}, 1 - (embedding <=> %s) AS sim FROM memories WHERE id = ANY(%s::uuid[])",
+                        (qvec, list(fused)),
+                    )
+                ).fetchall()
+                for r in rows:
+                    hits.append(Hit("memory", str(r["id"]), boost("memory", fused[str(r["id"])], r, project_scope) + SIM_WEIGHT * float(r["sim"]), float(r["sim"]), r))
+        if "doc" in kinds:
+            vec_ids, fts_ids = await self._candidates(conn, "chunks", qvec, tsq, scope, "", [])
+            fused = rrf([vec_ids, fts_ids])
+            if fused:
+                rows = await (
+                    await conn.execute(
+                        "SELECT c.id, c.document_id, c.ord, c.heading_path, c.text, d.title, d.final_url, d.scope, "
+                        "1 - (c.embedding <=> %s) AS sim FROM chunks c JOIN documents d ON d.id = c.document_id "
+                        "WHERE c.id = ANY(%s::uuid[])",
+                        (qvec, list(fused)),
+                    )
+                ).fetchall()
+                for r in rows:
+                    hits.append(Hit("doc", str(r["id"]), boost("doc", fused[str(r["id"])], r, project_scope) + SIM_WEIGHT * float(r["sim"]), float(r["sim"]), r))
+        if min_sim:
+            hits = [h for h in hits if h.similarity >= min_sim.get(h.kind, 0.0)]
+        if exclude:
+            hits = [h for h in hits if h.id not in exclude]
+        hits.sort(key=lambda h: h.score, reverse=True)
+        hits = hits[:k]
+        mem_ids = [h.id for h in hits if h.kind == "memory"]
+        if mem_ids and count_access:
+            await conn.execute(
+                "UPDATE memories SET access_count = access_count + 1, last_accessed_at = now() WHERE id = ANY(%s::uuid[])",
+                (mem_ids,),
+            )
         return hits
 
     @staticmethod
@@ -446,12 +491,101 @@ class Memd:
         return [self._hit_out(h) for h in hits]
 
     # ── hooks ──────────────────────────────────────────────────────────────
-    async def hook_session_start(self, project_key: str | None, session_id: str | None = None) -> str:
-        scope = f"project:{project_key}" if project_key else None
-        if scope:
-            check_scope(scope)
+    async def _resolve_key(self, conn, project_key: str | None, repo_ids: list[str] | None) -> str | None:
+        """Map the hook's directory-name key to a key unique to the repository.
+
+        repo_ids identify one repository (hashes of its origin URL and its path). A key whose
+        registry rows match any of them is that repository's, and ids not yet registered are
+        added to it, so a changed remote or a moved checkout keeps its key. Otherwise the first
+        repository registered under a name keeps the plain name, and another repository with
+        the same name gets `<name>-<first 8 chars of its first id>` (hook_session_start tells
+        the user). Without repo_ids (`git config memd.key`), the key is used as given.
+        """
+        if not project_key:
+            return None
+        check_scope(f"project:{project_key}")  # before anything is registered under it
+        if not repo_ids:
+            return project_key
+        if not isinstance(repo_ids, list) or not all(isinstance(r, str) and _REPO_ID.match(r) for r in repo_ids):
+            raise MemdError("repo_ids must be a list of 16-64 hex character ids")
+        repo_ids = list(dict.fromkeys(repo_ids))[:4]
+        memo_key = (project_key, tuple(repo_ids))
+        if memo_key in self._key_memo:  # registrations only ever add rows, so a result stays valid
+            return self._key_memo[memo_key]
+        async with conn.transaction():
+            # Serialise registrations of one name, so two new repositories can't both take it.
+            await conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (project_key,))
+            known = await (
+                await conn.execute("SELECT repo_id, key FROM project_keys WHERE repo_id = ANY(%s)", (repo_ids,))
+            ).fetchall()
+            by_id = {r["repo_id"]: r["key"] for r in known}
+            key = next((by_id[r] for r in repo_ids if r in by_id), None)
+            if key is None:
+                taken = await (
+                    await conn.execute("SELECT 1 FROM project_keys WHERE key=%s LIMIT 1", (project_key,))
+                ).fetchone()
+                key = f"{project_key[:191]}-{repo_ids[0][:8]}" if taken else project_key
+            for rid in repo_ids:
+                if rid not in by_id:
+                    await conn.execute(
+                        "INSERT INTO project_keys (key, repo_id) VALUES (%s, %s) ON CONFLICT DO NOTHING", (key, rid)
+                    )
+        if len(self._key_memo) > 2000:
+            self._key_memo.clear()
+        self._key_memo[memo_key] = key
+        return key
+
+    async def _key_note(self, conn, requested: str | None, key: str | None) -> str | None:
+        """A note for the user when the key needs their attention, shown at every session start
+        until it no longer applies (so it can't be missed when an earlier hook call registered it)."""
+        if not requested or not key:
+            return None
+        if key != requested:
+            # Renamed because another repository has the name; worth saying until this scope is in use.
+            used = await (await conn.execute(
+                "SELECT 1 FROM memories WHERE scope=%s LIMIT 1", (f"project:{key}",)
+            )).fetchone()
+            if used:
+                return None
+            return (
+                f"project:{requested} belongs to another repository with the same name, so this one uses "
+                f"project:{key}. If it is the same project (a moved or re-cloned checkout), run "
+                f"`git config memd.key {requested}` in it to share project:{requested}."
+            )
+        # Plain key: warn while another repository with the same name has a renamed scope that
+        # isn't in use yet: if the name existed before registration, this repository may have
+        # taken over memories that belong to the other one.
+        other = await (await conn.execute(
+            "SELECT k.key FROM project_keys k WHERE length(k.key) = length(%s) + 9 AND left(k.key, length(%s) + 1) = %s || '-' "
+            "AND k.key ~ '-[0-9a-f]{8}$' "
+            "AND NOT EXISTS (SELECT 1 FROM memories m WHERE m.scope = 'project:' || k.key) LIMIT 1",
+            (requested, requested, requested),
+        )).fetchone()
+        if other:
+            return (
+                f"another repository named {requested!r} uses project:{other['key']}. If project:{requested}'s "
+                f"memories belong to that one instead of this one, run `git config memd.key <new name>` here and "
+                f"`git config memd.key {requested}` there."
+            )
+        return None
+
+    async def hook_session_start(
+        self,
+        project_key: str | None,
+        session_id: str | None = None,
+        repo_ids: list[str] | None = None,
+        source: str | None = None,
+    ) -> str:
         async with self.pool.connection() as conn:
+            requested = project_key
+            project_key = await self._resolve_key(conn, project_key, repo_ids)
+            key_note = await self._key_note(conn, requested, project_key) if repo_ids else None
+            scope = f"project:{project_key}" if project_key else None
             await conn.execute("DELETE FROM session_injections WHERE injected_at < now() - interval '7 days'")
+            if session_id and source in ("compact", "clear"):
+                # The earlier recall injections are gone from the model's context, so let
+                # hook_prompt offer them again.
+                await conn.execute("DELETE FROM session_injections WHERE session_id=%s", (session_id,))
             glob = await (
                 await conn.execute(
                     "SELECT name, type::text AS type, description FROM memories WHERE scope='global' AND status='active' "
@@ -470,12 +604,14 @@ class Memd:
             ndocs = (await (await conn.execute(
                 "SELECT count(*) AS n FROM documents WHERE status='active' AND scope IN ('global', %s)", (scope or "global",)
             )).fetchone())["n"]
-            pending = (await (await conn.execute("SELECT count(*) AS n FROM inbox WHERE reviewed_at IS NULL")).fetchone())["n"]
+            inbox_counts = await _inbox_counts(conn)
         lines = ["<memd-context>"]
         if scope:
             lines.append(f"memd scope for this project: {scope}  (pass it as `scope` when saving project memories)")
         else:
             lines.append("memd: no project scope for this directory; save memories with scope 'global'.")
+        if key_note:
+            lines.append(f"Note for the user: {key_note}")
         lines.append("Use the memd MCP tools (memd_search, memd_get, memd_save, …) for memory; do not write memory files.")
         if glob:
             lines.append("\nGlobal memories (user / feedback):")
@@ -485,108 +621,201 @@ class Memd:
             lines += [f"- [{r['type']}] {r['name']}: {r['description']}" for r in proj]
         if ndocs:
             lines.append(f"\n{ndocs} ingested document(s) are searchable with memd_doc_search.")
-        if pending:
-            lines.append(f"\n{pending} past session(s) await memory review: run /mcp__memd__daydream when convenient.")
+        if inbox_counts["pending"]:
+            lines.append(f"\n{inbox_counts['pending']} past session(s) await memory review: run /mcp__memd__daydream when convenient.")
+        if inbox_counts["unreadable"]:
+            lines.append(
+                f"\n{inbox_counts['unreadable']} queued session transcript(s) could not be read (memd_review_inbox shows "
+                "why); tell the user, since it usually means the transcripts mount is misconfigured."
+            )
         lines.append("</memd-context>")
         text = "\n".join(lines)
         if len(text) > CONTEXT_LIMIT:
             text = text[: CONTEXT_LIMIT - 60] + "\n… (truncated; use memd_list)\n</memd-context>"
         return text
 
-    async def hook_prompt(self, prompt: str, project_key: str | None, session_id: str | None) -> str:
+    async def hook_prompt(
+        self, prompt: str, project_key: str | None, session_id: str | None, repo_ids: list[str] | None = None
+    ) -> str:
         prompt = (prompt or "").strip()
+        # hooks/memd_hook.py applies the same rule (MIN_PROMPT_CHARS) before calling: keep in step.
         if len(prompt) < 15 or prompt.startswith("/"):
             return ""
-        scope = f"project:{project_key}" if project_key else None
-        exclude: set[str] = set()
-        if session_id:
-            async with self.pool.connection() as conn:
+        # Embed before taking a connection, then do everything on one connection.
+        qvec = await self._embed_query(prompt[:2000])
+        async with self.pool.connection() as conn:
+            project_key = await self._resolve_key(conn, project_key, repo_ids)
+            exclude: set[str] = set()
+            if session_id:
                 rows = await (
                     await conn.execute("SELECT item_id::text AS id FROM session_injections WHERE session_id=%s", (session_id,))
                 ).fetchall()
-            exclude = {r["id"] for r in rows}
-        hits = await self._search(
-            prompt[:2000],
-            scope,
-            ("memory", "doc"),
-            k=10,
-            min_sim={"memory": self.s.hook_min_sim_memory, "doc": self.s.hook_min_sim_doc},
-            exclude=exclude,
-        )
-        mems = [h for h in hits if h.kind == "memory"][:3]
-        docs = [h for h in hits if h.kind == "doc"][:1]
-        if not mems and not docs:
-            return ""
-        parts = ["<memd-recall>"]
-        for h in mems:
-            r = h.row
-            body = r["body"] if len(r["body"]) <= 1200 else r["body"][:1200] + " …"
-            parts.append(f"[{r['type']}] {r['name']} ({r['scope']}): {r['description']}\n{body}")
-        for h in docs:
-            r = h.row
-            text = r["text"] if len(r["text"]) <= 2000 else r["text"][:2000] + " …"
-            parts.append(ingest.wrap_untrusted(r["final_url"], r["title"], r["heading_path"], text))
-        parts.append("</memd-recall>")
-        if session_id:
-            async with self.pool.connection() as conn:
-                for h in mems + docs:
-                    await conn.execute(
+                exclude = {r["id"] for r in rows}
+            scope = f"project:{project_key}" if project_key else None
+            hits = await self._search(
+                prompt[:2000],
+                scope,
+                ("memory", "doc"),
+                k=10,
+                min_sim={"memory": self.s.hook_min_sim_memory, "doc": self.s.hook_min_sim_doc},
+                exclude=exclude,
+                conn=conn,
+                qvec=qvec,
+                count_access=False,  # automatic recall isn't use; counting it would feed back into ranking
+            )
+            mems = [h for h in hits if h.kind == "memory"][:3]
+            docs = [h for h in hits if h.kind == "doc"][:1]
+            if not mems and not docs:
+                return ""
+            closing = "</memd-recall>"
+            parts = ["<memd-recall>"]
+            used = len(parts[0]) + len(closing) + 4
+            shown: list[Hit] = []
+            for h in mems + docs:
+                r = h.row
+                if h.kind == "memory":
+                    body = r["body"] if len(r["body"]) <= 1200 else r["body"][:1200] + " …"
+                    part = f"[{r['type']}] {r['name']} ({r['scope']}): {r['description'][:500]}\n{body}"
+                else:
+                    text = r["text"] if len(r["text"]) <= 2000 else r["text"][:2000] + " …"
+                    part = ingest.wrap_untrusted(r["final_url"], r["title"], r["heading_path"], text)
+                # Leave out a part that doesn't fit rather than cutting it: a cut could drop the
+                # closing tag that marks where untrusted text ends.
+                if used + len(part) + 2 > CONTEXT_LIMIT:
+                    continue
+                parts.append(part)
+                used += len(part) + 2
+                shown.append(h)
+            if not shown:
+                return ""
+            parts.append(closing)
+            if session_id:
+                async with conn.cursor() as cur:
+                    await cur.executemany(
                         "INSERT INTO session_injections (session_id, item_id) VALUES (%s, %s) ON CONFLICT DO NOTHING",
-                        (session_id, h.id),
+                        [(session_id, h.id) for h in shown],
                     )
-        return "\n\n".join(parts)[:CONTEXT_LIMIT]
+        return "\n\n".join(parts)
 
     # ── inbox ──────────────────────────────────────────────────────────────
-    async def inbox_add(self, session_id: str, transcript_path: str, project_key: str | None = None) -> dict[str, Any]:
+    async def inbox_add(
+        self,
+        session_id: str,
+        transcript_path: str,
+        project_key: str | None = None,
+        repo_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
         if not session_id or not transcript_path:
             raise MemdError("session_id and transcript_path are required")
+        if not transcript_path.startswith("/"):
+            raise MemdError("transcript_path must be an absolute path")
         async with self.pool.connection() as conn:
+            project_key = await self._resolve_key(conn, project_key, repo_ids)
             await conn.execute(
                 "INSERT INTO inbox (session_id, transcript_path, project_key) VALUES (%s, %s, %s) "
                 "ON CONFLICT (session_id) DO UPDATE SET transcript_path = EXCLUDED.transcript_path, "
-                "project_key = COALESCE(EXCLUDED.project_key, inbox.project_key), queued_at = now(), reviewed_at = NULL",
+                "project_key = COALESCE(EXCLUDED.project_key, inbox.project_key), queued_at = now(), reviewed_at = NULL, "
+                "unreadable_at = NULL, last_error = NULL",
                 (session_id, transcript_path, project_key),
             )
         return {"status": "queued", "session_id": session_id}
 
-    async def inbox_review(self, limit: int = 2, max_chars: int = 30_000, min_chars: int = 1_500) -> dict[str, Any]:
+    def _read_transcript(self, transcript_path: str, max_chars: int) -> str:
+        """Blocking (path resolution and file reads): call through a worker thread."""
+        path = inbox.map_path(transcript_path, self.s.host_transcripts_dir, self.s.transcripts_dir)
+        return inbox.excerpt(path, max_chars)
+
+    async def inbox_review(
+        self,
+        limit: int = 2,
+        max_chars: int = 30_000,
+        min_chars: int = 1_500,
+        retry_unreadable: bool = False,
+        dismiss_unreadable: bool = False,
+    ) -> dict[str, Any]:
         items: list[dict[str, Any]] = []
         skipped = 0
+        missing = 0
         async with self.pool.connection() as conn:
-            rows = await (
+            if dismiss_unreadable:
                 await conn.execute(
-                    "SELECT session_id, transcript_path, project_key, queued_at FROM inbox "
-                    "WHERE reviewed_at IS NULL ORDER BY queued_at LIMIT 50"
+                    "UPDATE inbox SET reviewed_at = now() WHERE reviewed_at IS NULL AND unreadable_at IS NOT NULL"
                 )
-            ).fetchall()
-            for r in rows:
-                if len(items) >= limit:
+            elif retry_unreadable:
+                await conn.execute(
+                    "UPDATE inbox SET unreadable_at = NULL, last_error = NULL WHERE reviewed_at IS NULL AND unreadable_at IS NOT NULL"
+                )
+            # Keep going through batches until `limit` sessions are found or the inbox runs out:
+            # a batch made only of short or unreadable sessions must not end daydream's phase 1.
+            while len(items) < limit:
+                rows = await (
+                    await conn.execute(
+                        "SELECT session_id, transcript_path, project_key, queued_at FROM inbox "
+                        "WHERE reviewed_at IS NULL AND unreadable_at IS NULL AND NOT (session_id = ANY(%s)) "
+                        "ORDER BY queued_at LIMIT 50",
+                        ([i["session_id"] for i in items],),
+                    )
+                ).fetchall()
+                if not rows:
                     break
-                try:
-                    path = inbox.map_path(r["transcript_path"], self.s.host_transcripts_dir, self.s.transcripts_dir)
-                    text = inbox.excerpt(path, max_chars)
-                except (OSError, inbox.TranscriptPathError) as exc:
-                    log.warning("inbox %s unreadable: %s", r["session_id"], exc)
-                    text = ""
-                if len(text) < min_chars:
-                    await conn.execute("UPDATE inbox SET reviewed_at = now() WHERE session_id = %s", (r["session_id"],))
-                    skipped += 1
-                    continue
-                items.append(
-                    {
-                        "session_id": r["session_id"],
-                        "scope": f"project:{r['project_key']}" if r["project_key"] else "global",
-                        "queued_at": _iso(r["queued_at"]),
-                        "transcript": text,
-                    }
-                )
-            remaining = (await (await conn.execute("SELECT count(*) AS n FROM inbox WHERE reviewed_at IS NULL")).fetchone())["n"]
-        return {
+                for r in rows:
+                    if len(items) >= limit:
+                        break
+                    try:
+                        text = await anyio.to_thread.run_sync(self._read_transcript, r["transcript_path"], max_chars)
+                    except FileNotFoundError as exc:
+                        # The transcript is gone (Claude Code prunes old ones): nothing to retry.
+                        await conn.execute(
+                            "UPDATE inbox SET reviewed_at = now(), last_error = %s WHERE session_id = %s",
+                            (f"FileNotFoundError: {exc}"[:500], r["session_id"]),
+                        )
+                        missing += 1
+                        continue
+                    except (OSError, ValueError) as exc:  # inbox.TranscriptPathError is a ValueError
+                        # Not the session's fault (usually the transcripts mount or MEMD_HOST_TRANSCRIPTS_DIR):
+                        # park it with the reason instead of dropping it.
+                        log.warning("inbox %s unreadable: %s", r["session_id"], exc)
+                        await conn.execute(
+                            "UPDATE inbox SET unreadable_at = now(), last_error = %s WHERE session_id = %s",
+                            (f"{type(exc).__name__}: {exc}"[:500], r["session_id"]),
+                        )
+                        continue
+                    if len(text) < min_chars:
+                        await conn.execute("UPDATE inbox SET reviewed_at = now() WHERE session_id = %s", (r["session_id"],))
+                        skipped += 1
+                        continue
+                    items.append(
+                        {
+                            "session_id": r["session_id"],
+                            "scope": f"project:{r['project_key']}" if r["project_key"] else "global",
+                            "queued_at": _iso(r["queued_at"]),
+                            "transcript": text,
+                        }
+                    )
+            counts = await _inbox_counts(conn)
+            examples = []
+            if counts["unreadable"]:
+                examples = await (await conn.execute(
+                    "SELECT session_id, last_error AS error FROM inbox WHERE reviewed_at IS NULL AND unreadable_at IS NOT NULL "
+                    "ORDER BY unreadable_at DESC LIMIT 3"
+                )).fetchall()
+        out: dict[str, Any] = {
             "sessions": items,
             "auto_skipped_short_sessions": skipped,
-            "pending_after_these": max(0, remaining - len(items)),
+            "skipped_missing_transcripts": missing,
+            "pending_after_these": max(0, counts["pending"] - len(items)),
             "next_step": "Extract durable user/feedback/project/reference facts, save or update them, then call memd_inbox_done with these session_ids.",
         }
+        if counts["unreadable"]:
+            out["unreadable_sessions"] = counts["unreadable"]
+            out["unreadable_examples"] = [dict(e) for e in examples]
+            out["unreadable_hint"] = (
+                "These transcripts could not be read and are parked, not lost. Tell the user (usually the "
+                "transcripts mount or MEMD_HOST_TRANSCRIPTS_DIR is wrong). After a fix, call "
+                "memd_review_inbox(retry_unreadable=true); if the user doesn't want them, "
+                "memd_review_inbox(dismiss_unreadable=true)."
+            )
+        return out
 
     async def inbox_done(self, session_ids: list[str]) -> dict[str, Any]:
         async with self.pool.connection() as conn:
@@ -618,43 +847,69 @@ class Memd:
             return root
         max_pages = self.s.crawl_max_pages if max_pages is None else max(0, min(int(max_pages), 500))
         depth = self.s.crawl_depth if depth is None else max(0, min(int(depth), 3))
-        seen = {ingest.normalize_url(url), root["url"]}
-        base = ingest.subpage_base(root["url"])
+        try:
+            root_url = ingest.normalize_url(root["url"])
+        except ingest.IngestError:
+            root_url = root["url"]
+        seen = {ingest.normalize_url(url), root_url}
+        # Links are compared after normalize_url (lower-cased host), so derive the base from the
+        # normalized URL too, or a mixed-case or explicit-port redirect target matches nothing.
+        base = ingest.subpage_base(root_url)
         # A section's landing page (e.g. /v2.15/rancher-manager) often links only to its
         # siblings (/v2.15/getting-started/...). With nothing below it, look one level up.
         if not any(self._is_candidate(link, base, seen) for link in links):
             up = ingest.parent_base(base)
             if up and any(self._is_candidate(link, up, seen) for link in links):
                 base = up
-        queue = deque((link, 1) for link in links) if depth else deque()
         counts: Counter[str] = Counter()
         pages: list[dict[str, Any]] = []
         failed: list[dict[str, str]] = []
         over_limit = 0
-        while queue:
-            link, level = queue.popleft()
-            try:
-                link = ingest.normalize_url(link)
-            except ingest.IngestError:
-                continue
-            if link in seen or not ingest.is_subpage(link, base):
-                continue
-            seen.add(link)
-            if len(pages) + len(failed) >= max_pages:
-                over_limit += 1
-                continue
-            try:
-                res, sub = await self._ingest_one(
-                    link, scope, tags, None, refresh, parent_id=root["document_id"], want_links=level < depth
-                )
-            except MemdError as exc:
-                failed.append({"url": link, "error": str(exc)[:300]})
-                continue
-            seen.add(res["url"])
-            counts[res["status"]] += 1
-            pages.append({"title": res["title"], "url": res["url"], "status": res["status"], "chunks": res["chunks"]})
-            if level < depth:
-                queue.extend((s, level + 1) for s in sub)
+        # Breadth-first, one level at a time; pages within a level are fetched and embedded
+        # concurrently (bounded), since one slow host would otherwise serialise the whole crawl.
+        limiter = anyio.CapacityLimiter(CRAWL_CONCURRENCY)
+        level_links = list(links) if depth else []
+        for level in range(1, depth + 1):
+            batch: list[str] = []
+            for link in level_links:
+                try:
+                    link = ingest.normalize_url(link)
+                except ingest.IngestError:
+                    continue
+                if link in seen or not ingest.is_subpage(link, base):
+                    continue
+                seen.add(link)
+                if len(pages) + len(failed) + len(batch) >= max_pages:
+                    over_limit += 1
+                    continue
+                batch.append(link)
+            results: list[Any] = [None] * len(batch)
+
+            async def one(i: int, link: str, want_links: bool) -> None:
+                async with limiter:
+                    try:
+                        results[i] = await self._ingest_one(
+                            link, scope, tags, None, refresh, parent_id=root["document_id"], want_links=want_links
+                        )
+                    except MemdError as exc:
+                        results[i] = exc
+                    except Exception as exc:  # one bad page must not abort the others
+                        log.exception("sub-page %s failed", link)
+                        results[i] = exc
+
+            async with anyio.create_task_group() as tg:
+                for i, link in enumerate(batch):
+                    tg.start_soon(one, i, link, level < depth)
+            level_links = []
+            for link, res in zip(batch, results):
+                if isinstance(res, BaseException):
+                    failed.append({"url": link, "error": f"{str(res) or type(res).__name__}"[:300]})
+                    continue
+                page, sub = res
+                seen.add(page["url"])
+                counts[page["status"]] += 1
+                pages.append({"title": page["title"], "url": page["url"], "status": page["status"], "chunks": page["chunks"]})
+                level_links.extend(sub)
         root["subpages"] = {
             "under": base,
             "depth": depth,
@@ -741,7 +996,9 @@ class Memd:
         if not text.strip():
             raise MemdError("refused: no readable text was extracted from the page")
         content_hash = hashlib.sha256(text.encode()).hexdigest()
-        final_url, title = fetched["final_url"], (fetched.get("title") or fetched["final_url"]).strip()[:500]
+        final_url = fetched["final_url"]
+        title, title_redactions = guard.redact((fetched.get("title") or final_url).strip()[:500])
+        redactions += title_redactions
 
         async with self.pool.connection() as conn:
             if not existing:
@@ -770,9 +1027,41 @@ class Memd:
         embs = await self._embed_passages([f"{c.heading_path}\n{c.text}" if c.heading_path else c.text for c in chunks])
 
         meta = (final_url, title, fetched.get("content_type", ""), content_hash, fetched.get("etag"), fetched.get("last_modified"), text, redactions, links)
+        try:
+            doc_id, status = await self._store_document(existing, meta, url, scope, tags, note, parent_id, chunks, embs)
+        except psycopg.errors.UniqueViolation:
+            # Another concurrent ingest (two sub-page links that redirect to the same page)
+            # stored this page first: report it rather than failing.
+            async with self.pool.connection() as conn:
+                row = await (await conn.execute(
+                    "SELECT id, (SELECT count(*) FROM chunks c WHERE c.document_id = d.id) AS nchunks "
+                    "FROM documents d WHERE final_url = %s AND scope = %s",
+                    (final_url, scope),
+                )).fetchone()
+            if not row:
+                raise
+            return {
+                "status": "unchanged", "document_id": str(row["id"]), "title": title,
+                "url": final_url, "chunks": row["nchunks"],
+            }, links
+        return {
+            "status": status,
+            "document_id": str(doc_id),
+            "title": title,
+            "url": final_url,
+            "content_type": fetched.get("content_type"),
+            "chunks": len(chunks),
+            "redactions": redactions,
+            "excerpt": ingest.wrap_untrusted(final_url, title, chunks[0].heading_path, chunks[0].text[:400]),
+            "suggestion": "Offer to save a short `reference` memory (what the page covers and why it matters) that names this URL.",
+        }, links
+
+    async def _store_document(self, existing, meta, url, scope, tags, note, parent_id, chunks, embs):
         async with self.pool.connection() as conn, conn.transaction():
             if existing:
                 doc_id = existing["id"]
+                # Serialise concurrent refreshes of one document (its chunks are replaced below).
+                await conn.execute("SELECT 1 FROM documents WHERE id = %s FOR UPDATE", (doc_id,))
                 await conn.execute(
                     "INSERT INTO document_versions (document_id, text, content_hash, fetched_at) "
                     "SELECT id, text, content_hash, fetched_at FROM documents WHERE id = %s",
@@ -803,23 +1092,14 @@ class Memd:
                     "INSERT INTO chunks (document_id, ord, heading_path, text, embedding) VALUES (%s, %s, %s, %s, %s)",
                     [(doc_id, i, c.heading_path, c.text, e) for i, (c, e) in enumerate(zip(chunks, embs))],
                 )
-        return {
-            "status": status,
-            "document_id": str(doc_id),
-            "title": title,
-            "url": final_url,
-            "content_type": fetched.get("content_type"),
-            "chunks": len(chunks),
-            "redactions": redactions,
-            "excerpt": ingest.wrap_untrusted(final_url, title, chunks[0].heading_path, chunks[0].text[:400]),
-            "suggestion": "Offer to save a short `reference` memory (what the page covers and why it matters) that names this URL.",
-        }, links
+        return doc_id, status
 
     async def doc_search(self, query: str, scope: str | None = None, k: int = 5) -> list[dict[str, Any]]:
         hits = await self._search(query, scope, ("doc",), max(1, min(k, 25)))
         return [self._hit_out(h, 0) for h in hits]
 
     async def doc_get(self, document_id: str, chunks: list[int] | None = None) -> dict[str, Any]:
+        document_id = _check_uuid(document_id)
         async with self.pool.connection() as conn:
             doc = await (
                 await conn.execute(
@@ -856,6 +1136,8 @@ class Memd:
         }
 
     async def doc_list(self, scope: str | None = None, tag: str | None = None, status: str = "active") -> list[dict[str, Any]]:
+        if status not in ("active", "archived"):
+            raise MemdError("status must be active or archived")
         conds, args = ["d.status = %s::doc_status"], [status]
         if scope:
             check_scope(scope)
@@ -882,6 +1164,7 @@ class Memd:
         ]
 
     async def doc_forget(self, document_id: str, include_subpages: bool = True) -> dict[str, Any]:
+        document_id = _check_uuid(document_id)
         async with self.pool.connection() as conn, conn.transaction():
             cur = await conn.execute(
                 "UPDATE documents SET status='archived' WHERE id = %s::uuid AND status='active'", (document_id,)
@@ -904,7 +1187,8 @@ class Memd:
                     "(SELECT count(*) FROM memories WHERE status='archived') AS archived, "
                     "(SELECT count(*) FROM documents WHERE status='active') AS documents, "
                     "(SELECT count(*) FROM chunks) AS chunks, "
-                    "(SELECT count(*) FROM inbox WHERE reviewed_at IS NULL) AS inbox_pending, "
+                    "(SELECT count(*) FROM inbox WHERE reviewed_at IS NULL AND unreadable_at IS NULL) AS inbox_pending, "
+                    "(SELECT count(*) FROM inbox WHERE reviewed_at IS NULL AND unreadable_at IS NOT NULL) AS inbox_unreadable, "
                     "(SELECT max(version) FROM schema_migrations) AS schema"
                 )
             ).fetchone()

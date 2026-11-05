@@ -7,7 +7,11 @@
 
 Reads the hook payload (JSON) on stdin and calls memd's /api/rpc. Fails open: if memd
 is unreachable or anything goes wrong, it prints a one-line note to stderr and exits 0,
-so Claude Code is never blocked by memd.
+so Claude Code is never blocked by memd. At session start it also tells the session.
+
+Project key: the git repository's directory name (worktrees use the main checkout's),
+or the directory's own name outside a repository. `git config memd.key <name>` in a
+repository overrides it.
 
 Environment (all optional):
     MEMD_RPC_URL     default http://127.0.0.1:7811/api/rpc
@@ -16,81 +20,268 @@ Environment (all optional):
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import subprocess
 import sys
+import threading
+import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
 RPC_URL = os.environ.get("MEMD_RPC_URL", "http://127.0.0.1:7811/api/rpc")
 TOKEN_FILE = os.environ.get("MEMD_TOKEN_FILE", "/opt/memd/secrets/api_token")
-# Per-event time budget (seconds). The prompt hook runs before every message, so keep it short.
+# Per-event time budget (seconds) for the whole hook run, git lookup included; enforced by
+# running the work in a thread (see run). Each must stay under the matching `timeout` in
+# ~/.claude/settings.json (10 / 5 / 10), with room for Python start-up.
 TIMEOUTS = {"session-start": 5, "prompt": 3, "session-end": 5}
+GIT_TIMEOUT = 1.0
+# Same rule as Memd.hook_prompt (memd/service.py): keep the two in step. Checking it here
+# saves the git call and the HTTP round trip for prompts the server would ignore anyway.
+MIN_PROMPT_CHARS = 15
+PROMPT_MAX_CHARS = 2000  # the server only embeds this much
+# Talk to memd directly: never send the bearer token through an http_proxy from the environment.
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 EVENT_NAMES = {"session-start": "SessionStart", "prompt": "UserPromptSubmit"}
+_KEY_CHARS = re.compile(r"[^A-Za-z0-9._-]+")
+# Last identity resolved per directory, used when git doesn't answer in time.
+CACHE_FILE = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "memd" / "identity.json"
+CACHE_MAX = 500
 
 
-def project_key(cwd: str | None) -> str | None:
-    """The git repository's directory name for `cwd`, else the directory's own name.
+class GitUnavailable(Exception):
+    """git timed out or could not run: the answer is unknown, not negative."""
 
-    Returns None for the home directory (or no cwd), which memd treats as global scope.
-    """
-    if not cwd:
-        return None
-    path = Path(cwd)
+
+def _git(cwd: str, *args: str, deadline: float) -> str | None:
+    """stdout of a git command, or None when git exits non-zero (not a repo, key not set)."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise GitUnavailable("git time budget used up")
     try:
-        top = subprocess.run(
-            ["git", "-C", cwd, "rev-parse", "--show-toplevel"],
-            capture_output=True, text=True, timeout=2, check=True,
-        ).stdout.strip()
-        if top:
-            path = Path(top)
-    except (OSError, subprocess.SubprocessError):
+        res = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, timeout=remaining)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise GitUnavailable(str(exc)) from exc
+    return res.stdout if res.returncode == 0 else None
+
+
+def _normalize_remote(url: str) -> str:
+    """Comparable form of a remote URL: host/path, without credentials, scheme, port, `.git` or case."""
+    url = url.strip()
+    m = re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://([^/]*)(.*)$", url)
+    if m:  # scheme://[user[:password]@]host[:port]/path
+        host = re.sub(r":\d*$", "", m.group(1).rsplit("@", 1)[-1])
+        path = m.group(2)
+    elif re.match(r"^[^/:]+:", url):  # scp-style [user@]host:path (no port syntax)
+        hostpart, _, path = url.partition(":")
+        host = hostpart.rsplit("@", 1)[-1]
+    else:  # a local path used as a remote
+        host, path = "", url
+    path = re.sub(r"(\.git)?/*$", "", path.strip("/"))
+    return f"{host}/{path}".lower()
+
+
+def _id(kind: str, value: str) -> str:
+    return hashlib.sha256(f"{kind}:{value}".encode()).hexdigest()[:32]
+
+
+def _sanitize(name: str) -> str | None:
+    return _KEY_CHARS.sub("-", name).strip("-")[:200] or None
+
+
+def _load_cache() -> dict:
+    try:
+        data = json.loads(CACHE_FILE.read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_cache(cwd: str, ident: tuple[str | None, list[str]]) -> None:
+    cache = _load_cache()
+    if cache.get(cwd) == list(ident):
+        return
+    cache.pop(cwd, None)
+    cache[cwd] = list(ident)
+    while len(cache) > CACHE_MAX:
+        cache.pop(next(iter(cache)))
+    try:
+        CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = CACHE_FILE.with_suffix(f".{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(cache))
+        os.replace(tmp, CACHE_FILE)
+    except OSError:
         pass
-    if path == Path.home() or path == Path("/"):
-        return None
-    key = re.sub(r"[^A-Za-z0-9._-]+", "-", path.name).strip("-")
-    return key[:200] or None
 
 
-def rpc(op: str, args: dict, timeout: float):
+def project_identity(cwd: str | None, timeout: float = GIT_TIMEOUT) -> tuple[str | None, list[str]]:
+    """(key, repo_ids) for `cwd`; see _identity. When git doesn't answer in time, the last
+    answer for this directory is reused, and without one no project key is sent: a guess
+    (such as the bare directory name) could land in another repository's scope."""
+    if not cwd:
+        return None, []
+    try:
+        ident = _identity(cwd, timeout)
+    except GitUnavailable:
+        cached = _load_cache().get(cwd)
+        if isinstance(cached, list) and len(cached) == 2 and isinstance(cached[1], list):
+            return cached[0], cached[1]
+        return None, []
+    _save_cache(cwd, ident)
+    return ident
+
+
+def _identity(cwd: str, timeout: float) -> tuple[str | None, list[str]]:
+    """(key, repo_ids) for `cwd`.
+
+    key is the git repository's directory name (linked worktrees map to the main checkout via
+    the common .git directory), else the directory's own name. repo_ids are hashes of the
+    origin URL and of the checkout's path that memd uses to tell apart repositories with the
+    same name; sending both lets memd recognise a repository whose remote or location changed.
+    repo_ids is empty when the key was set with `git config memd.key`: then memd uses the key
+    as given. Returns (None, []) for the home directory, which memd treats as global scope.
+    Raises GitUnavailable when git doesn't answer in time.
+    """
+    deadline = time.monotonic() + timeout
+    path = Path(cwd)
+    out = _git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir", "--show-toplevel", deadline=deadline)
+    if out is None:  # not a git repository: the directory is the project
+        config = ""
+    else:
+        common, top = (out.splitlines() + ["", ""])[:2]
+        # <repo>/.git is the usual layout; anything else (submodules, unusual GIT_DIRs)
+        # falls back to the work tree's own top level.
+        path = Path(common).parent if Path(common).name == ".git" else Path(top or cwd)
+        config = _git(cwd, "config", "--get-regexp", r"^(remote\.origin\.url|memd\.key)$", deadline=deadline) or ""
+    if path in (Path.home(), Path("/")):
+        return None, []
+    settings = dict(line.split(" ", 1) for line in config.splitlines() if " " in line)
+    if settings.get("memd.key", "").strip():
+        return _sanitize(settings["memd.key"].strip()), []
+    key = _sanitize(path.name)
+    if not key:
+        return None, []
+    ids = []
+    if settings.get("remote.origin.url", "").strip():
+        ids.append(_id("remote", _normalize_remote(settings["remote.origin.url"])))
+    ids.append(_id("path", str(path.resolve())))
+    return key, ids
+
+
+def rpc(op: str, args: dict, deadline: float, newer: dict | None = None):
+    """Call an RPC op. `newer` holds arguments an older server may not accept: if it rejects
+    them as unknown, the call is repeated without them, so the hook keeps working on a
+    rolled-back image."""
+    try:
+        return _rpc(op, {**args, **(newer or {})}, deadline)
+    except RuntimeError as exc:
+        if newer and "unknown arguments" in str(exc):
+            return _rpc(op, args, deadline)
+        raise
+
+
+def _rpc(op: str, args: dict, deadline: float):
     token = Path(TOKEN_FILE).read_text().strip()
     if not token:
         raise RuntimeError(f"{TOKEN_FILE} is empty")
+    timeout = deadline - time.monotonic()
+    if timeout <= 0:
+        raise TimeoutError("time budget used up before the RPC call")
     req = urllib.request.Request(
         RPC_URL,
         data=json.dumps({"op": op, "args": args}).encode(),
         headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        body = json.load(resp)
+    try:
+        with _OPENER.open(req, timeout=timeout) as resp:
+            body = json.load(resp)
+    except urllib.error.HTTPError as exc:
+        # /api/rpc reports errors with a 4xx/5xx status and a JSON {"error": ...} body.
+        try:
+            detail = json.load(exc).get("error")
+        except Exception:
+            detail = None
+        raise RuntimeError(f"HTTP {exc.code}: {detail or exc.reason}") from None
     if "error" in body:
         raise RuntimeError(body["error"])
     return body["result"]
 
 
+_out_lock = threading.Lock()
+_finished = False
+
+
 def emit_context(event: str, text: str) -> None:
-    if text:
+    """Print the hook output once; ignored after the time budget has run out."""
+    global _finished
+    if not text:
+        return
+    with _out_lock:
+        if _finished:
+            return
+        _finished = True
         print(json.dumps({"hookSpecificOutput": {"hookEventName": EVENT_NAMES[event], "additionalContext": text}}))
+        sys.stdout.flush()
 
 
-def main(event: str) -> None:
-    payload = json.load(sys.stdin)
+def main(event: str, payload: dict, deadline: float) -> None:
     session_id = payload.get("session_id")
-    key = project_key(payload.get("cwd"))
-    timeout = TIMEOUTS[event]
+    prompt = (payload.get("prompt") or "").strip()
+    transcript = payload.get("transcript_path")
+    if event == "prompt" and (len(prompt) < MIN_PROMPT_CHARS or prompt.startswith("/")):
+        return
+    if event == "session-end" and not (session_id and transcript):
+        return
+
+    key, repo_ids = project_identity(payload.get("cwd"), min(GIT_TIMEOUT, deadline - time.monotonic()))
+    base = {"project_key": key, "session_id": session_id}
+    newer = {"repo_ids": repo_ids}
 
     if event == "session-start":
-        emit_context(event, rpc("hook_session_start", {"project_key": key, "session_id": session_id}, timeout))
+        emit_context(event, rpc("hook_session_start", base, deadline, {**newer, "source": payload.get("source")}))
     elif event == "prompt":
-        prompt = payload.get("prompt") or ""
-        emit_context(event, rpc("hook_prompt", {"prompt": prompt, "project_key": key, "session_id": session_id}, timeout))
+        emit_context(event, rpc("hook_prompt", {**base, "prompt": prompt[:PROMPT_MAX_CHARS]}, deadline, newer))
     elif event == "session-end":
-        transcript = payload.get("transcript_path")
-        if session_id and transcript:
-            rpc("inbox_add", {"session_id": session_id, "transcript_path": transcript, "project_key": key}, timeout)
+        rpc("inbox_add", {**base, "transcript_path": transcript}, deadline, newer)
+
+
+def _fail(event: str, note: str) -> None:
+    print(note, file=sys.stderr)
+    if event == "session-start":
+        # stderr from a hook that exits 0 isn't shown, so say it where the session sees it;
+        # otherwise a rotated token or a stopped stack goes unnoticed for days.
+        emit_context(
+            event,
+            f"<memd-status>memd is unavailable this session ({note}). Memory tools and recall may not "
+            "work; tell the user once so they can check the memd stack.</memd-status>",
+        )
+
+
+def run(event: str) -> None:
+    deadline = time.monotonic() + TIMEOUTS[event]
+    payload = json.load(sys.stdin)
+    errors: list[BaseException] = []
+
+    def work() -> None:
+        try:
+            main(event, payload, deadline)
+        except BaseException as exc:  # reported by the main thread
+            errors.append(exc)
+
+    # urllib's timeout applies per socket operation, so a slow server could keep a request
+    # alive well past the budget. The thread lets the hook give up on time regardless.
+    worker = threading.Thread(target=work, daemon=True)
+    worker.start()
+    worker.join(max(0.0, deadline - time.monotonic()))
+    if worker.is_alive():
+        _fail(event, f"memd hook ({event}) skipped: no answer within {TIMEOUTS[event]} s")
+    elif errors:
+        exc = errors[0]
+        _fail(event, f"memd hook ({event}) skipped: {type(exc).__name__}: {str(exc)[:200]}")
 
 
 if __name__ == "__main__":
@@ -98,7 +289,8 @@ if __name__ == "__main__":
         print(f"usage: {sys.argv[0]} {{{'|'.join(TIMEOUTS)}}}", file=sys.stderr)
         sys.exit(0)
     try:
-        main(sys.argv[1])
+        run(sys.argv[1])
     except Exception as exc:  # fail open: memd must never block Claude Code
-        print(f"memd hook ({sys.argv[1]}) skipped: {type(exc).__name__}: {str(exc)[:200]}", file=sys.stderr)
-    sys.exit(0)
+        _fail(sys.argv[1], f"memd hook ({sys.argv[1]}) skipped: {type(exc).__name__}: {str(exc)[:200]}")
+    sys.stdout.flush()
+    os._exit(0)  # don't wait for a worker thread still stuck on the network
