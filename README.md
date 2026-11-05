@@ -1,0 +1,235 @@
+# memd
+
+A local-only memory service for Claude Code. memd is an MCP server, running in
+Docker, that stores memories and ingested web documents in PostgreSQL with
+pgvector, so the same memory is available from every project.
+
+- **Memories**: short typed facts (`user`, `feedback`, `project`, `reference`),
+  scoped `global` or `project:<key>`. They're versioned, linked with `[[name]]`,
+  deduplicated by similarity, and archived (soft-deleted) rather than removed.
+- **Documents**: web pages and PDFs fetched by URL, including their sub-pages,
+  then chunked, embedded and searchable. Fetched content is treated as untrusted
+  and wrapped as such when it's returned to the model.
+- **Search**: hybrid keyword (Postgres full-text) and semantic (bge-small
+  embeddings) search, merged with reciprocal-rank fusion.
+- **Secret guard**: memories that contain credential-shaped strings are refused,
+  and secrets in ingested documents are redacted (`memd/guard.py`).
+- **Transcript inbox**: past Claude Code sessions can be queued for review and
+  turned into memories. memd reads `~/.claude/projects` through a read-only mount.
+
+## Architecture
+
+```
+ Claude Code ──HTTP (Bearer)──► memd :7811 (127.0.0.1 only)
+                                  │  /mcp       MCP streamable HTTP
+                                  │  /api/rpc   JSON RPC for hooks / CLI
+                                  │  /healthz   unauthenticated
+                                  │
+                 db-net (internal)│             fetch-net (internal)
+                                  ▼                     ▼
+                         memd-db (pgvector)     memd-fetch :8080 ──egress──► internet
+```
+
+| Service      | Image                    | Role |
+|--------------|--------------------------|------|
+| `memd`       | `memd` (`Dockerfile`)    | MCP server, RPC API, embeddings (fastembed / ONNX on CPU, model baked in, runs offline) |
+| `memd-fetch` | `memd-fetch` (`Dockerfile.fetch`) | Fetches URLs under an address policy and extracts Markdown and links (trafilatura, pypdf) |
+| `memd-db`    | `pgvector/pgvector:pg17` | Storage; schema migrations are applied by `memd` at startup |
+
+All containers run as a non-root uid with `no-new-privileges`. `memd` and
+`memd-fetch` also have read-only root filesystems and drop all capabilities.
+`memd-fetch` refuses loopback, link-local and cloud-metadata addresses and the
+host's Docker networks. Private addresses are refused too, unless allowlisted
+in `fetch.yaml`.
+
+## Repository layout
+
+```
+memd/                 MCP server package (server.py: tools and HTTP app; service.py: logic)
+  migrations/         numbered SQL migrations, applied in order at startup
+  requirements.txt    direct dependencies
+  constraints.txt     full pinned dependency set
+memd_fetch/           URL fetcher service (policy.py: address policy)
+Dockerfile            memd image
+Dockerfile.fetch      memd-fetch image
+deploy/compose.yaml   source of /opt/memd/compose.yaml
+fetch.yaml.example    memd-fetch address policy template
+```
+
+## Installation
+
+Prerequisites: Docker Engine with the Compose v2 plugin, and about 1.8 GB of
+RAM for the three containers' memory limits. Runtime state lives in `/opt/memd`
+and the stack runs as your own uid/gid, so it can read your transcripts.
+
+### 1. Build the images
+
+From the repository root:
+
+```bash
+TAG=$(date +%Y%m%d%H%M%S)
+docker build -t memd:$TAG -t memd:latest .
+docker build -f Dockerfile.fetch -t memd-fetch:$TAG -t memd-fetch:latest .
+```
+
+The memd build downloads the embedding model (`BAAI/bge-small-en-v1.5`, about
+65 MB) into the image. Nothing is downloaded at runtime.
+
+### 2. Prepare `/opt/memd`
+
+```bash
+sudo install -d -o "$(id -u)" -g "$(id -g)" -m 750 /opt/memd
+cd /opt/memd
+install -d -m 700 secrets pgdata
+( umask 077
+  python3 -c 'import secrets; print(secrets.token_urlsafe(32), end="")' > secrets/api_token
+  python3 -c 'import secrets; print(secrets.token_urlsafe(32), end="")' > secrets/db_password )
+chmod 400 secrets/*
+install -m 644 ~/buckets/memd/fetch.yaml.example fetch.yaml
+install -m 640 ~/buckets/memd/deploy/compose.yaml compose.yaml
+```
+
+If your uid/gid isn't 1002, record it for compose:
+
+```bash
+printf 'MEMD_UID=%s\nMEMD_GID=%s\n' "$(id -u)" "$(id -g)" > /opt/memd/.env
+```
+
+Optional `.env` settings: `MEMD_TAG` (image tag, default `latest`) and
+`MEMD_HOST_TRANSCRIPTS_DIR` (default `$HOME/.claude/projects`).
+
+### 3. Start the stack
+
+```bash
+cd /opt/memd
+docker compose up -d
+docker compose ps                        # all three should become (healthy)
+curl -s http://127.0.0.1:7811/healthz    # {"status":"ok","version":"0.1.0"}
+```
+
+On first start, the memd logs show `applied migration 001_init.sql` and
+`002_subpages.sql`, then `memd 0.1.0 ready`.
+
+### 4. Register with Claude Code
+
+```bash
+claude mcp add --scope user --transport http memd http://127.0.0.1:7811/mcp \
+  --header "Authorization: Bearer $(cat /opt/memd/secrets/api_token)"
+```
+
+This stores the token in your Claude Code config (`~/.claude.json`). Rotating
+`secrets/api_token` means re-running this command.
+
+### 5. Allow internal hosts (optional)
+
+By default, memd-fetch reaches only public addresses on ports 80 and 443. To
+ingest internal sites, add them to `/opt/memd/fetch.yaml`:
+
+```yaml
+allow_hosts:
+  - wiki.example.com
+  - git.example.com:8443
+allow_cidrs: []
+```
+
+Then run `docker compose restart memd-fetch`.
+
+## Usage
+
+The MCP tools are listed below; the server also sends usage instructions to the
+client when it connects.
+
+| Tool | Purpose |
+|------|---------|
+| `memory_search`, `memory_get`, `memory_list` | Find and read memories (search also covers document chunks) |
+| `memory_save`, `memory_update`, `memory_forget` | Create, edit (with history) and archive memories |
+| `memory_review_inbox`, `memory_inbox_done` | Review queued session transcripts |
+| `memory_ingest_url` | Ingest a page or PDF and its sub-pages |
+| `doc_search`, `doc_get`, `doc_list`, `doc_forget` | Work with ingested documents |
+
+### Ingesting multi-page sites
+
+`memory_ingest_url` follows links on the same host whose path is under the start
+page. If the start page links to nothing below its own path (a common pattern
+for section landing pages), it looks one level up. The defaults are depth 1 and
+at most 25 sub-pages. The `depth` (max 3) and `max_pages` (max 500) arguments
+override them, as do `MEMD_CRAWL_DEPTH` and `MEMD_CRAWL_MAX_PAGES`. The result
+reports `subpages.count`, the sub-pages that failed, and
+`not_followed_over_limit` (matching links skipped because of the limit). Pages
+already ingested are skipped unless `refresh=true`.
+
+### RPC API
+
+`POST /api/rpc` with `{"op": "<op>", "args": {...}}` and the same Bearer token
+exposes the service directly, for hooks and scripts. Ops: `save`, `get`,
+`update`, `forget`, `list`, `history`, `restore`, `search`, `ingest_url`,
+`doc_search`, `doc_get`, `doc_list`, `doc_forget`, `inbox_add`,
+`inbox_review`, `inbox_done`, `hook_session_start`, `hook_prompt`, `stats`.
+
+```bash
+curl -s -X POST http://127.0.0.1:7811/api/rpc \
+  -H "Authorization: Bearer $(cat /opt/memd/secrets/api_token)" \
+  -H 'Content-Type: application/json' -d '{"op":"stats"}'
+```
+
+`hook_session_start` and `hook_prompt` return the `<memd-context>` and
+`<memd-recall>` blocks meant for Claude Code's SessionStart and UserPromptSubmit
+hooks. `inbox_add` queues a finished session's transcript for review. The hook
+scripts that called these ops were lost in the 2026-11-05 wipe and aren't in
+this repository yet.
+
+### Configuration
+
+memd reads its settings from the environment (`memd/config.py`):
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `MEMD_LISTEN_PORT` | `7811` | HTTP port |
+| `MEMD_DB_HOST` / `_PORT` / `_NAME` / `_USER` | `127.0.0.1` / `5432` / `memd` / `memd` | Database |
+| `MEMD_DB_PASSWORD[_FILE]`, `MEMD_API_TOKEN[_FILE]` | none | Secrets (the `_FILE` form is used in compose) |
+| `MEMD_FETCH_URL` | `http://memd-fetch-internal:8080` | memd-fetch endpoint |
+| `MEMD_MODEL` | `BAAI/bge-small-en-v1.5` | Embedding model (must match the one baked into the image) |
+| `MEMD_EMBEDDER` | `fastembed` | `fake` gives deterministic vectors for tests |
+| `MEMD_HOOK_MIN_SIM_MEMORY` / `_DOC` | `0.65` / `0.70` | Similarity thresholds for prompt-hook recall |
+| `MEMD_DEDUP_THRESHOLD` | `0.95` | Similarity above which `memory_save` refuses a near-duplicate |
+| `MEMD_MAX_CHUNKS`, `MEMD_MAX_TEXT_BYTES` | `400`, `1000000` | Per-document limits |
+| `MEMD_CRAWL_DEPTH`, `MEMD_CRAWL_MAX_PAGES` | `1`, `25` | Sub-page crawl defaults |
+
+memd-fetch reads `MEMD_FETCH_POLICY` (the path to `fetch.yaml`) and `MEMD_FETCH_PORT`.
+
+## Operations
+
+**Upgrade:** build new images (step 1), then run `docker compose up -d` in
+`/opt/memd`. Migrations run automatically, under an advisory lock.
+
+**Back up:** `/opt/memd` isn't backed up by anything else; that's how the
+database was lost on 2026-11-05. Dump it regularly to a location outside
+`/opt/memd`:
+
+```bash
+docker exec memd-memd-db-1 pg_dump -U memd -Fc memd > ~/backups/memd-$(date +%F).dump
+```
+
+Restore into an empty database with
+`docker exec -i memd-memd-db-1 pg_restore -U memd -d memd < file.dump`.
+
+**Logs:** `docker compose logs -f memd`. Each container keeps up to 3 × 10 MB of
+JSON logs.
+
+**Troubleshooting**
+
+- `401 unauthorized`: the token in the client doesn't match `secrets/api_token`.
+- `421` / `Invalid Host header`: the MCP endpoint accepts only `127.0.0.1`,
+  `localhost` and `[::1]` (DNS-rebinding protection).
+- An ingest returns `blocked_address` / `blocked_host`: the target resolves to
+  a private or internal address. Add it to `allow_hosts` in `fetch.yaml`.
+- memd stays `starting`: the first start loads the model and runs migrations,
+  and its health check allows 60 s. Check `docker compose logs memd`.
+
+## History
+
+The repository was restored on 2026-11-05 from the last local images
+(`*:20261104172441`) after `/opt/memd` and the working copy were wiped. The
+Dockerfiles and compose file are reconstructions, verified to produce images
+with identical `/app` contents, package sets and model files. The test suite,
+the hook scripts and the original `fetch.yaml` allowlist weren't recovered.
