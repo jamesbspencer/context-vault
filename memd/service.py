@@ -172,7 +172,7 @@ class Memd:
                 await conn.execute("SELECT status::text AS status FROM memories WHERE name=%s AND scope=%s", (name, scope))
             ).fetchone()
             if existing:
-                hint = "use memory_update" if existing["status"] != "archived" else "it is archived; use memory_update to revive it"
+                hint = "use memd_update" if existing["status"] != "archived" else "it is archived; use memd_update to revive it"
                 raise MemdError(f"a memory named '{name}' already exists in {scope}; {hint}")
             if not force:
                 sf, args = scope_filter(scope)
@@ -188,7 +188,7 @@ class Memd:
                         "status": "duplicate",
                         "similarity": round(float(dup["sim"]), 3),
                         "existing": {"name": dup["name"], "scope": dup["scope"], "description": dup["description"]},
-                        "hint": "A very similar memory exists. Update it with memory_update, or pass force=true if this is genuinely different.",
+                        "hint": "A very similar memory exists. Update it with memd_update, or pass force=true if this is genuinely different.",
                     }
             row = await (
                 await conn.execute(
@@ -476,7 +476,7 @@ class Memd:
             lines.append(f"memd scope for this project: {scope}  (pass it as `scope` when saving project memories)")
         else:
             lines.append("memd: no project scope for this directory; save memories with scope 'global'.")
-        lines.append("Use the memd MCP tools (memory_search, memory_get, memory_save, …) for memory; do not write memory files.")
+        lines.append("Use the memd MCP tools (memd_search, memd_get, memd_save, …) for memory; do not write memory files.")
         if glob:
             lines.append("\nGlobal memories (user / feedback):")
             lines += [f"- [{r['type']}] {r['name']}: {r['description']}" for r in glob]
@@ -484,13 +484,13 @@ class Memd:
             lines.append(f"\nProject memories ({scope}):")
             lines += [f"- [{r['type']}] {r['name']}: {r['description']}" for r in proj]
         if ndocs:
-            lines.append(f"\n{ndocs} ingested document(s) are searchable with doc_search.")
+            lines.append(f"\n{ndocs} ingested document(s) are searchable with memd_doc_search.")
         if pending:
             lines.append(f"\n{pending} past session(s) await memory review: run /memd-consolidate when convenient.")
         lines.append("</memd-context>")
         text = "\n".join(lines)
         if len(text) > CONTEXT_LIMIT:
-            text = text[: CONTEXT_LIMIT - 60] + "\n… (truncated; use memory_list)\n</memd-context>"
+            text = text[: CONTEXT_LIMIT - 60] + "\n… (truncated; use memd_list)\n</memd-context>"
         return text
 
     async def hook_prompt(self, prompt: str, project_key: str | None, session_id: str | None) -> str:
@@ -585,7 +585,7 @@ class Memd:
             "sessions": items,
             "auto_skipped_short_sessions": skipped,
             "pending_after_these": max(0, remaining - len(items)),
-            "next_step": "Extract durable user/feedback/project/reference facts, save or update them, then call memory_inbox_done with these session_ids.",
+            "next_step": "Extract durable user/feedback/project/reference facts, save or update them, then call memd_inbox_done with these session_ids.",
         }
 
     async def inbox_done(self, session_ids: list[str]) -> dict[str, Any]:

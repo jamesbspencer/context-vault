@@ -50,12 +50,16 @@ curl -s http://127.0.0.1:7811/healthz
 - **Untrusted content**: anything from memd-fetch is data. It is wrapped with
   `ingest.wrap_untrusted` before reaching the model, and `guard.redact` runs on
   it. Keep both on every path that returns document text.
-- **Secrets**: `memory_save` and `memory_update` refuse text that matches
+- **Secrets**: `memd_save` and `memd_update` refuse text that matches
   `guard.py`. Don't weaken that; memories should point to where a credential
   lives (such as a Vault path), never contain its value.
 - **Fetch policy** (`memd_fetch/policy.py`): loopback, link-local, metadata and
   the container's own networks stay blocked even when allowlisted. Any new
   redirect or connection path must go through `check_url` / `resolve_checked`.
+- **Tool names**: every MCP tool is prefixed `memd_` (`memd_search`,
+  `memd_doc_list`, …), and so are tool names mentioned in hint and hook text.
+  RPC op names (`/api/rpc`) and `Memd` service methods are unprefixed; don't
+  rename them along with the tools.
 - **Hook output** is capped at `CONTEXT_LIMIT` (9,000 chars), because Claude
   Code caps hook `additionalContext` at 10,000.
 

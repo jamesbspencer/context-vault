@@ -141,15 +141,15 @@ client when it connects.
 
 | Tool | Purpose |
 |------|---------|
-| `memory_search`, `memory_get`, `memory_list` | Find and read memories (search also covers document chunks) |
-| `memory_save`, `memory_update`, `memory_forget` | Create, edit (with history) and archive memories |
-| `memory_review_inbox`, `memory_inbox_done` | Review queued session transcripts |
-| `memory_ingest_url` | Ingest a page or PDF and its sub-pages |
-| `doc_search`, `doc_get`, `doc_list`, `doc_forget` | Work with ingested documents |
+| `memd_search`, `memd_get`, `memd_list` | Find and read memories (search also covers document chunks) |
+| `memd_save`, `memd_update`, `memd_forget` | Create, edit (with history) and archive memories |
+| `memd_review_inbox`, `memd_inbox_done` | Review queued session transcripts |
+| `memd_ingest_url` | Ingest a page or PDF and its sub-pages |
+| `memd_doc_search`, `memd_doc_get`, `memd_doc_list`, `memd_doc_forget` | Work with ingested documents |
 
 ### Ingesting multi-page sites
 
-`memory_ingest_url` follows links on the same host whose path is under the start
+`memd_ingest_url` follows links on the same host whose path is under the start
 page. If the start page links to nothing below its own path (a common pattern
 for section landing pages), it looks one level up. The defaults are depth 1 and
 at most 25 sub-pages. The `depth` (max 3) and `max_pages` (max 500) arguments
@@ -191,7 +191,7 @@ memd reads its settings from the environment (`memd/config.py`):
 | `MEMD_MODEL` | `BAAI/bge-small-en-v1.5` | Embedding model (must match the one baked into the image) |
 | `MEMD_EMBEDDER` | `fastembed` | `fake` gives deterministic vectors for tests |
 | `MEMD_HOOK_MIN_SIM_MEMORY` / `_DOC` | `0.65` / `0.70` | Similarity thresholds for prompt-hook recall |
-| `MEMD_DEDUP_THRESHOLD` | `0.95` | Similarity above which `memory_save` refuses a near-duplicate |
+| `MEMD_DEDUP_THRESHOLD` | `0.95` | Similarity above which `memd_save` refuses a near-duplicate |
 | `MEMD_MAX_CHUNKS`, `MEMD_MAX_TEXT_BYTES` | `400`, `1000000` | Per-document limits |
 | `MEMD_CRAWL_DEPTH`, `MEMD_CRAWL_MAX_PAGES` | `1`, `25` | Sub-page crawl defaults |
 

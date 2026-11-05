@@ -54,7 +54,7 @@ mcp = MCPServer("memd", instructions=INSTRUCTIONS, version=__version__)
 
 
 @mcp.tool()
-async def memory_search(query: str, scope: str | None = None, type: MemoryType | None = None, k: int = 5) -> dict:
+async def memd_search(query: str, scope: str | None = None, type: MemoryType | None = None, k: int = 5) -> dict:
     """Hybrid (keyword + semantic) search over memories and ingested document chunks.
 
     scope: 'project:<key>' searches global + that project; 'global' searches global only; omit for all scopes.
@@ -63,13 +63,13 @@ async def memory_search(query: str, scope: str | None = None, type: MemoryType |
 
 
 @mcp.tool()
-async def memory_get(name: str, scope: str | None = None) -> dict:
+async def memd_get(name: str, scope: str | None = None) -> dict:
     """Full memory (body, links). Pass scope when the name exists in more than one scope."""
     return await _svc().get(name, scope)
 
 
 @mcp.tool()
-async def memory_save(
+async def memd_save(
     name: str, type: MemoryType, description: str, body: str, scope: str, force: bool = False
 ) -> dict:
     """Create a memory. name: short kebab-case slug. description: one line used for recall.
@@ -81,7 +81,7 @@ async def memory_save(
 
 
 @mcp.tool()
-async def memory_update(
+async def memd_update(
     name: str,
     reason: str,
     scope: str | None = None,
@@ -94,31 +94,31 @@ async def memory_update(
 
 
 @mcp.tool()
-async def memory_forget(name: str, reason: str, scope: str | None = None) -> dict:
+async def memd_forget(name: str, reason: str, scope: str | None = None) -> dict:
     """Archive a memory that is wrong or obsolete (soft delete; recoverable from history)."""
     return await _svc().forget(name, reason, scope)
 
 
 @mcp.tool()
-async def memory_list(scope: str | None = None, type: MemoryType | None = None) -> dict:
+async def memd_list(scope: str | None = None, type: MemoryType | None = None) -> dict:
     """Compact index of active memories (name, type, description)."""
     return {"memories": await _svc().list(scope=scope, type=type)}
 
 
 @mcp.tool()
-async def memory_review_inbox(limit: int = 2) -> dict:
+async def memd_review_inbox(limit: int = 2) -> dict:
     """Transcript excerpts of past sessions awaiting memory review (used by /memd-consolidate)."""
     return await _svc().inbox_review(limit=max(1, min(limit, 5)))
 
 
 @mcp.tool()
-async def memory_inbox_done(session_ids: list[str]) -> dict:
+async def memd_inbox_done(session_ids: list[str]) -> dict:
     """Mark reviewed sessions as done so they leave the inbox."""
     return await _svc().inbox_done(session_ids)
 
 
 @mcp.tool()
-async def memory_ingest_url(
+async def memd_ingest_url(
     url: str,
     scope: str = "global",
     tags: list[str] | None = None,
@@ -128,7 +128,7 @@ async def memory_ingest_url(
     max_pages: int | None = None,
     depth: int | None = None,
 ) -> dict:
-    """Fetch a web page or PDF, extract its text, and index it for later search (doc_search / memory_search).
+    """Fetch a web page or PDF, extract its text, and index it for later search (memd_doc_search / memd_search).
 
     By default it also ingests the page's sub-pages: links on the same host whose path is
     below the start page's path (one level deep, at most 25 pages unless max_pages/depth
@@ -142,25 +142,25 @@ async def memory_ingest_url(
 
 
 @mcp.tool()
-async def doc_search(query: str, scope: str | None = None, k: int = 5) -> dict:
+async def memd_doc_search(query: str, scope: str | None = None, k: int = 5) -> dict:
     """Search ingested document chunks only. Results are wrapped as untrusted content."""
     return {"results": await _svc().doc_search(query, scope=scope, k=k)}
 
 
 @mcp.tool()
-async def doc_get(document_id: str, chunks: list[int] | None = None) -> dict:
+async def memd_doc_get(document_id: str, chunks: list[int] | None = None) -> dict:
     """A document's metadata and the given chunk numbers (all chunks when omitted)."""
     return await _svc().doc_get(document_id, chunks)
 
 
 @mcp.tool()
-async def doc_list(scope: str | None = None, tag: str | None = None) -> dict:
+async def memd_doc_list(scope: str | None = None, tag: str | None = None) -> dict:
     """List ingested documents."""
     return {"documents": await _svc().doc_list(scope=scope, tag=tag)}
 
 
 @mcp.tool()
-async def doc_forget(document_id: str, include_subpages: bool = True) -> dict:
+async def memd_doc_forget(document_id: str, include_subpages: bool = True) -> dict:
     """Archive an ingested document so it no longer appears in search, with the sub-pages ingested from it."""
     return await _svc().doc_forget(document_id, include_subpages=include_subpages)
 
