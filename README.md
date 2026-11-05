@@ -120,7 +120,39 @@ claude mcp add --scope user --transport http memd http://127.0.0.1:7811/mcp \
 This stores the token in your Claude Code config (`~/.claude.json`). Rotating
 `secrets/api_token` means re-running this command.
 
-### 5. Allow internal hosts (optional)
+### 5. Install the Claude Code hooks
+
+`hooks/memd_hook.py` (standard library only) connects memd to every session:
+
+| Event | Command | Effect |
+|-------|---------|--------|
+| SessionStart | `memd_hook.py session-start` | Injects `<memd-context>`: the project scope, the global user and feedback memories, the project's memories, and the number of documents and pending inbox sessions |
+| UserPromptSubmit | `memd_hook.py prompt` | Injects `<memd-recall>`: up to 3 memories and 1 document chunk relevant to the prompt (prompts under 15 characters and slash commands are skipped) |
+| SessionEnd | `memd_hook.py session-end` | Queues the transcript for `/mcp__memd__daydream` |
+
+The project key is the git repository's directory name, or the working directory's
+name outside a repository; the home directory maps to global scope. The hook reads
+the token from `/opt/memd/secrets/api_token` (override with `MEMD_TOKEN_FILE`, and
+the endpoint with `MEMD_RPC_URL`). If memd is unreachable, it fails open: it exits 0
+with a one-line note on stderr.
+
+Add to `~/.claude/settings.json`, merging with any existing `hooks`:
+
+```json
+"hooks": {
+  "SessionStart":     [{"hooks": [{"type": "command", "timeout": 10,
+                         "command": "python3 /home/jspencer/buckets/memd/hooks/memd_hook.py session-start"}]}],
+  "UserPromptSubmit": [{"hooks": [{"type": "command", "timeout": 5,
+                         "command": "python3 /home/jspencer/buckets/memd/hooks/memd_hook.py prompt"}]}],
+  "SessionEnd":       [{"hooks": [{"type": "command", "timeout": 10,
+                         "command": "python3 /home/jspencer/buckets/memd/hooks/memd_hook.py session-end"}]}]
+}
+```
+
+Pipe-test one before relying on it:
+`echo '{"session_id":"t","cwd":"'"$PWD"'"}' | python3 hooks/memd_hook.py session-start`
+
+### 6. Allow internal hosts (optional)
 
 By default, memd-fetch reaches only public addresses on ports 80 and 443. To
 ingest internal sites, add them to `/opt/memd/fetch.yaml`:
@@ -185,9 +217,8 @@ curl -s -X POST http://127.0.0.1:7811/api/rpc \
 
 `hook_session_start` and `hook_prompt` return the `<memd-context>` and
 `<memd-recall>` blocks meant for Claude Code's SessionStart and UserPromptSubmit
-hooks. `inbox_add` queues a finished session's transcript for review. The hook
-scripts that called these ops were lost in the 2026-11-05 wipe and aren't in
-this repository yet.
+hooks. `inbox_add` queues a finished session's transcript for review.
+`hooks/memd_hook.py` calls all three (see installation step 5).
 
 ### Configuration
 
@@ -242,5 +273,6 @@ JSON logs.
 The repository was restored on 2026-11-05 from the last local images
 (`*:20261104172441`) after `/opt/memd` and the working copy were wiped. The
 Dockerfiles and compose file are reconstructions, verified to produce images
-with identical `/app` contents, package sets and model files. The test suite,
-the hook scripts and the original `fetch.yaml` allowlist weren't recovered.
+with identical `/app` contents, package sets and model files. The test suite
+and the original `fetch.yaml` allowlist weren't recovered. The hook script was
+rewritten the same day against the server's RPC API.
