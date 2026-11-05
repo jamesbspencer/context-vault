@@ -486,7 +486,7 @@ class Memd:
         if ndocs:
             lines.append(f"\n{ndocs} ingested document(s) are searchable with memd_doc_search.")
         if pending:
-            lines.append(f"\n{pending} past session(s) await memory review: run /memd-consolidate when convenient.")
+            lines.append(f"\n{pending} past session(s) await memory review: run /mcp__memd__daydream when convenient.")
         lines.append("</memd-context>")
         text = "\n".join(lines)
         if len(text) > CONTEXT_LIMIT:

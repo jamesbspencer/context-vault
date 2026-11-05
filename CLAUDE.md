@@ -60,6 +60,11 @@ curl -s http://127.0.0.1:7811/healthz
   `memd_doc_list`, …), and so are tool names mentioned in hint and hook text.
   RPC op names (`/api/rpc`) and `Memd` service methods are unprefixed; don't
   rename them along with the tools.
+- **Skills are MCP prompts** (`@mcp.prompt` in `server.py`), not files in
+  `~/.claude/skills`, so they ship and version with the server. Prompt names
+  are unprefixed (`daydream`), because Claude Code already exposes them as
+  `/mcp__memd__<name>`. A prompt that changes memories should apply only
+  additive edits itself and leave merges and archives for user approval.
 - **Hook output** is capped at `CONTEXT_LIMIT` (9,000 chars), because Claude
   Code caps hook `additionalContext` at 10,000.
 

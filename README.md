@@ -147,6 +147,17 @@ client when it connects.
 | `memd_ingest_url` | Ingest a page or PDF and its sub-pages |
 | `memd_doc_search`, `memd_doc_get`, `memd_doc_list`, `memd_doc_forget` | Work with ingested documents |
 
+### Prompts
+
+memd also serves MCP prompts, which Claude Code offers as slash commands:
+
+| Command | Arguments | What it does |
+|---------|-----------|--------------|
+| `/mcp__memd__daydream` | `scope` (optional: `global` or `project:<key>`), `focus` (optional theme) | **Phase 1:** works through the transcript inbox, turns durable facts from past sessions into memories (searching first, so existing ones get updated instead of duplicated) and marks the sessions done. **Phase 2:** reflects across memories to find duplicates, contradictions, stale facts and missing `[[links]]`. Links and sharper descriptions are applied directly; merges, archives and contradiction fixes are listed as proposals and wait for your approval. |
+
+The session-start hook text suggests `/mcp__memd__daydream` whenever sessions are
+waiting in the inbox.
+
 ### Ingesting multi-page sites
 
 `memd_ingest_url` follows links on the same host whose path is under the start
