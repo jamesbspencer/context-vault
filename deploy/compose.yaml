@@ -66,6 +66,8 @@ services:
     <<: *hardening
     image: pgvector/pgvector:pg17@sha256:7d0a41464797aeb9862dfdc0bbf1526b82cfd324cdd8036df19e3545f4a9ccb8
     command: ["postgres", "-c", "shared_buffers=128MB", "-c", "work_mem=8MB", "-c", "max_connections=30"]
+    # Runs as a non-root uid, so Postgres needs no capabilities.
+    cap_drop: [ALL]
     mem_limit: 512m
     environment:
       POSTGRES_USER: memd
