@@ -1,0 +1,11 @@
+mcp==2.3.0
+starlette==1.10.0
+uvicorn==0.54.0
+anyio==4.16.0
+httpx==0.28.1
+fastembed==0.9.1
+onnxruntime==1.31.1
+numpy==2.5.4
+psycopg[binary]==3.3.8
+psycopg-pool==3.3.3
+pgvector==0.5.1

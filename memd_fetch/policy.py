@@ -1,0 +1,183 @@
+"""Address policy: which URLs and IPs memd-fetch may connect to."""
+
+from __future__ import annotations
+
+import ipaddress
+import socket
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable
+from urllib.parse import urlsplit
+
+import yaml
+
+IP = ipaddress.IPv4Address | ipaddress.IPv6Address
+Resolver = Callable[[str, int], list[str]]
+
+_BLOCKED_SUFFIXES = (".local", ".internal", ".localhost", ".localdomain", ".home.arpa")
+
+# Never reachable, even when allowlisted.
+_ALWAYS_BLOCKED = [
+    ipaddress.ip_network(n)
+    for n in (
+        "0.0.0.0/8",
+        "127.0.0.0/8",
+        "169.254.0.0/16",  # link-local, incl. cloud metadata 169.254.169.254
+        "224.0.0.0/4",
+        "240.0.0.0/4",
+        "255.255.255.255/32",
+        "::/128",
+        "::1/128",
+        "fe80::/10",
+        "ff00::/8",
+        "fd00:ec2::254/128",
+    )
+]
+
+
+class PolicyError(Exception):
+    def __init__(self, message: str, code: str = "blocked"):
+        super().__init__(message)
+        self.code = code
+
+
+@dataclass
+class Policy:
+    allow_hosts: dict[str, set[int]] = field(default_factory=dict)  # host -> extra allowed ports
+    allow_cidrs: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = field(default_factory=list)
+    max_bytes: int = 10 * 1024 * 1024
+    max_text_bytes: int = 1_000_000
+    connect_timeout: float = 10.0
+    total_timeout: float = 30.0
+    max_redirects: int = 5
+    # Container-local networks and gateways: never reachable (the Docker host, sibling containers).
+    local_networks: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = field(default_factory=list)
+
+    def host_allowed(self, host: str) -> bool:
+        return host in self.allow_hosts
+
+
+def _parse_host_entry(entry: str) -> tuple[str, int | None]:
+    entry = entry.strip().lower()
+    if entry.startswith("[") and "]" in entry:  # [v6]:port
+        host, _, rest = entry[1:].partition("]")
+        return host, int(rest[1:]) if rest.startswith(":") else None
+    if entry.count(":") == 1:
+        host, port = entry.split(":")
+        return host, int(port)
+    return entry, None
+
+
+def load(path: str | Path | None, local_networks=None) -> Policy:
+    data = {}
+    if path and Path(path).exists():
+        data = yaml.safe_load(Path(path).read_text()) or {}
+    allow_hosts: dict[str, set[int]] = {}
+    for entry in data.get("allow_hosts") or []:
+        host, port = _parse_host_entry(str(entry))
+        allow_hosts.setdefault(host, set())
+        if port:
+            allow_hosts[host].add(port)
+    limits = data.get("limits") or {}
+    return Policy(
+        allow_hosts=allow_hosts,
+        allow_cidrs=[ipaddress.ip_network(str(c), strict=False) for c in data.get("allow_cidrs") or []],
+        max_bytes=int(limits.get("max_bytes", 10 * 1024 * 1024)),
+        max_text_bytes=int(limits.get("max_text_bytes", 1_000_000)),
+        connect_timeout=float(limits.get("connect_timeout", 10)),
+        total_timeout=float(limits.get("total_timeout", 30)),
+        max_redirects=int(limits.get("max_redirects", 5)),
+        local_networks=list(local_networks or []),
+    )
+
+
+def container_networks(route_file: str = "/proc/net/route") -> list[ipaddress.IPv4Network]:
+    """The container's own IPv4 networks and default gateway (the Docker host), from the routing table."""
+    nets: list[ipaddress.IPv4Network] = []
+    try:
+        lines = Path(route_file).read_text().splitlines()[1:]
+    except OSError:
+        return nets
+    for line in lines:
+        cols = line.split()
+        if len(cols) < 8:
+            continue
+        dest, gw, mask = (ipaddress.IPv4Address(bytes.fromhex(c)[::-1]) for c in (cols[1], cols[2], cols[7]))
+        if int(dest) == 0:
+            if int(gw):
+                nets.append(ipaddress.ip_network(f"{gw}/32"))
+        else:
+            nets.append(ipaddress.ip_network(f"{dest}/{mask}", strict=False))
+    return nets
+
+
+def system_resolver(host: str, port: int) -> list[str]:
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise PolicyError(f"cannot resolve {host}: {exc}", "dns_error") from exc
+    return list(dict.fromkeys(info[4][0] for info in infos))
+
+
+def check_url(policy: Policy, url: str) -> tuple[str, str, int]:
+    """Validate scheme, host and port. Returns (scheme, host, port)."""
+    parts = urlsplit(url)
+    scheme = parts.scheme.lower()
+    if scheme not in ("http", "https"):
+        raise PolicyError(f"scheme {scheme or '(none)'!r} is not allowed", "bad_scheme")
+    if parts.username or parts.password:
+        raise PolicyError("URLs with credentials are not allowed", "bad_url")
+    host = (parts.hostname or "").rstrip(".").lower()
+    if not host:
+        raise PolicyError("URL has no host", "bad_url")
+    try:
+        port = parts.port or (443 if scheme == "https" else 80)
+    except ValueError as exc:
+        raise PolicyError(f"invalid port: {exc}", "bad_url") from exc
+
+    allowed = policy.host_allowed(host)
+    if port not in (80, 443) and port not in policy.allow_hosts.get(host, set()):
+        raise PolicyError(f"port {port} is not allowed (only 80 and 443 unless allowlisted with the host)", "blocked_port")
+    try:
+        ipaddress.ip_address(host)
+        is_ip = True
+    except ValueError:
+        is_ip = False
+    if not is_ip and not allowed:
+        if host == "localhost" or host.endswith(_BLOCKED_SUFFIXES):
+            raise PolicyError(f"host {host} is internal", "blocked_host")
+        if "." not in host:
+            raise PolicyError(f"single-label host {host} is internal", "blocked_host")
+    return scheme, host, port
+
+
+def check_ip(policy: Policy, host: str, ip_str: str) -> None:
+    ip: IP = ipaddress.ip_address(ip_str.split("%")[0])
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    for net in _ALWAYS_BLOCKED:
+        if ip.version == net.version and ip in net:
+            raise PolicyError(f"{host} resolves to {ip}, which is never allowed", "blocked_address")
+    for net in policy.local_networks:
+        if ip.version == net.version and ip in net:
+            raise PolicyError(f"{host} resolves to {ip} on the container's own network", "blocked_address")
+    if ip.is_global:
+        return
+    if policy.host_allowed(host):
+        return
+    if any(ip.version == n.version and ip in n for n in policy.allow_cidrs):
+        return
+    raise PolicyError(
+        f"{host} resolves to internal address {ip}; add the host to allow_hosts in fetch.yaml to permit it",
+        "blocked_address",
+    )
+
+
+def resolve_checked(policy: Policy, host: str, port: int, resolver: Resolver = system_resolver) -> str:
+    """Resolve `host` and check every address; return the first (the one to connect to)."""
+    ips = resolver(host, port)
+    if not ips:
+        raise PolicyError(f"{host} has no addresses", "dns_error")
+    for ip in ips:
+        check_ip(policy, host, ip)
+    return ips[0]

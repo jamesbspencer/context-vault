@@ -1,0 +1,87 @@
+# Reconstructed 2026-11-05 from `docker inspect` of the memd-memd-* containers
+# after /opt/memd/compose.yaml was lost.
+#
+# Installed as /opt/memd/compose.yaml and run from there; this repo copy is
+# the version-controlled source. Paths are relative to /opt/memd:
+#   secrets/api_token, secrets/db_password   (mode 0400, owned by MEMD_UID)
+#   pgdata/                                  (owned by MEMD_UID)
+#   fetch.yaml                               (copy of fetch.yaml.example)
+#
+# Images are built from the repo root, not here:
+#   docker build -t memd:latest . && docker build -f Dockerfile.fetch -t memd-fetch:latest .
+name: memd
+
+x-hardening: &hardening
+  user: "${MEMD_UID:-1002}:${MEMD_GID:-1002}"
+  restart: unless-stopped
+  security_opt: ["no-new-privileges:true"]
+  logging:
+    driver: json-file
+    options: { max-size: "10m", max-file: "3" }
+
+services:
+  memd:
+    <<: *hardening
+    image: memd:${MEMD_TAG:-latest}
+    read_only: true
+    cap_drop: [ALL]
+    tmpfs: [/tmp]
+    mem_limit: 1g
+    ports: ["127.0.0.1:7811:7811"]
+    environment:
+      MEMD_DB_HOST: memd-db
+      MEMD_DB_NAME: memd
+      MEMD_DB_USER: memd
+      MEMD_DB_PASSWORD_FILE: /run/secrets/db_password
+      MEMD_API_TOKEN_FILE: /run/secrets/api_token
+      MEMD_FETCH_URL: http://memd-fetch-internal:8080
+      MEMD_TRANSCRIPTS_DIR: /transcripts
+      MEMD_HOST_TRANSCRIPTS_DIR: ${MEMD_HOST_TRANSCRIPTS_DIR:-${HOME}/.claude/projects}
+    volumes:
+      - ${MEMD_HOST_TRANSCRIPTS_DIR:-${HOME}/.claude/projects}:/transcripts:ro
+      - ./secrets/api_token:/run/secrets/api_token:ro
+      - ./secrets/db_password:/run/secrets/db_password:ro
+    networks: [db-net, fetch-net, egress]
+    depends_on:
+      memd-db: { condition: service_healthy }
+      memd-fetch: { condition: service_healthy }
+
+  memd-fetch:
+    <<: *hardening
+    image: memd-fetch:${MEMD_TAG:-latest}
+    read_only: true
+    cap_drop: [ALL]
+    tmpfs: [/tmp]
+    mem_limit: 256m
+    environment:
+      MEMD_FETCH_POLICY: /etc/memd-fetch/fetch.yaml
+    volumes:
+      - ./fetch.yaml:/etc/memd-fetch/fetch.yaml:ro
+    networks:
+      egress: {}
+      fetch-net:
+        aliases: [memd-fetch-internal]
+
+  memd-db:
+    <<: *hardening
+    image: pgvector/pgvector:pg17@sha256:7d0a41464797aeb9862dfdc0bbf1526b82cfd324cdd8036df19e3545f4a9ccb8
+    command: ["postgres", "-c", "shared_buffers=128MB", "-c", "work_mem=8MB", "-c", "max_connections=30"]
+    mem_limit: 512m
+    environment:
+      POSTGRES_USER: memd
+      POSTGRES_DB: memd
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+    volumes:
+      - ./secrets/db_password:/run/secrets/db_password:ro
+      - ./pgdata:/var/lib/postgresql/data
+    networks: [db-net]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U memd -d memd"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+networks:
+  db-net: { internal: true }
+  fetch-net: { internal: true }
+  egress: {}

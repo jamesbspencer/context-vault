@@ -1,0 +1,21 @@
+# memd-fetch address policy. Copy to $MEMD_DATA_DIR/fetch.yaml.
+# Reconstructed from memd_fetch/policy.py; the original fetch.yaml was lost and
+# its allowlist contents are unknown.
+#
+# By default only public (globally routable) addresses on ports 80/443 are
+# reachable. Loopback, link-local/metadata and the container's own networks are
+# always blocked, even when allowlisted.
+
+# Internal hosts to permit, optionally with an extra port: "wiki.example.com",
+# "git.example.com:8443", "[2001:db8::1]:8080".
+allow_hosts: []
+
+# Private ranges to permit for any host that resolves into them.
+allow_cidrs: []
+
+limits:
+  max_bytes: 10485760        # raw response size
+  max_text_bytes: 1000000    # extracted text size
+  connect_timeout: 10        # seconds
+  total_timeout: 30          # seconds
+  max_redirects: 5
