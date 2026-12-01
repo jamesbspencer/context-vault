@@ -37,6 +37,10 @@ services:
       MEMD_FETCH_URL: http://memd-fetch-internal:8080
       MEMD_TRANSCRIPTS_DIR: /transcripts
       MEMD_HOST_TRANSCRIPTS_DIR: ${MEMD_HOST_TRANSCRIPTS_DIR:-${HOME}/.claude/projects}
+      # Stricter than the code defaults (0.65 / 0.70): fewer marginal recalls in every session's context.
+      # Memory stays at 0.68 because useful matches score ~0.69 (0.72 dropped them).
+      MEMD_HOOK_MIN_SIM_MEMORY: "0.68"
+      MEMD_HOOK_MIN_SIM_DOC: "0.78"
     volumes:
       - ${MEMD_HOST_TRANSCRIPTS_DIR:-${HOME}/.claude/projects}:/transcripts:ro
       - ./secrets/api_token:/run/secrets/api_token:ro
