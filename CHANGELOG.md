@@ -4,6 +4,8 @@ Notable changes to `memd` (`context-vault`).
 
 ## Unreleased
 
+- **Multi-client documentation**:
+  - Added [docs/clients.md](docs/clients.md) with setup guides for Claude Code, Gemini CLI / Antigravity, Codex CLI / ChatGPT, Ollama MCP frontends, and custom `/api/rpc` scripts.
 - **API, reliability, and security hardening**:
   - Tightened `/api/rpc` request/argument validation (`400` on malformed body/`op`/`args` and `ValueError`, `type`/`kinds` validation in `list`/`search`, and `type`-filtered `memd_search` now queries memories only).
   - Clamped `inbox_review` (`limit`, `max_chars`, `min_chars`), env-configured crawl limits (validated before DB writes), and validated/short-circuited `chunks=[]` in `doc_get`.

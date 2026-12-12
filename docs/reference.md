@@ -2,7 +2,7 @@
 
 Technical reference for `memd` MCP tools, HTTP/RPC endpoints, `memd-fetch`
 policy, secret guard rules, and PostgreSQL schema. See [README.md](../README.md)
-for architecture and installation.
+for architecture and installation, and [clients.md](clients.md) for client setup.
 
 ## MCP Tools
 

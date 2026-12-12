@@ -2,11 +2,13 @@
 
 Instructions for coding agents working in this repository.
 
-`memd` is a local-only memory service for Claude Code: an MCP server (`memd/`),
-a URL fetcher (`memd_fetch/`), a hook script (`hooks/memd_hook.py`), and
-pgvector storage, run with Docker Compose from `/opt/memd`. See
-[README.md](README.md) for architecture and installation, and
-[docs/reference.md](docs/reference.md) for API, policy, and schema details.
+`memd` is a local-only memory service for Claude Code and other MCP/RPC clients:
+an MCP server (`memd/`), a URL fetcher (`memd_fetch/`), a hook script
+(`hooks/memd_hook.py`), and pgvector storage, run with Docker Compose from
+`/opt/memd`. See [README.md](README.md) for architecture and installation,
+[docs/clients.md](docs/clients.md) for client setup (Claude Code, Gemini,
+Codex/ChatGPT, Ollama, RPC scripts), and [docs/reference.md](docs/reference.md)
+for API, policy, and schema details.
 
 ## Project conventions
 
