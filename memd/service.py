@@ -80,6 +80,12 @@ def _check_uuid(value: str) -> str:
         raise MemdError(f"not a document id: {str(value)[:80]!r}") from None
 
 
+def _clamp_int(value: Any, name: str, lo: int, hi: int | None = None) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise MemdError(f"{name} must be an integer")
+    return max(lo, min(value, hi)) if hi is not None else max(lo, value)
+
+
 def _iso(dt: datetime | None) -> str | None:
     return dt.isoformat() if dt else None
 
@@ -319,7 +325,9 @@ class Memd:
                 sf, sargs = scope_filter(scope)
                 conds.append(sf)
                 args += sargs
-        if type:
+        if type is not None:
+            if type not in TYPES:
+                raise MemdError(f"type must be one of {', '.join(TYPES)}")
             conds.append("type = %s::memory_type")
             args.append(type)
         async with self.pool.connection() as conn:
@@ -413,6 +421,8 @@ class Memd:
         if the query is already embedded, and count_access=False for automatic recall."""
         if scope:
             check_scope(scope)
+        if type is not None and type not in TYPES:
+            raise MemdError(f"type must be one of {', '.join(TYPES)}")
         if qvec is None:
             qvec = await self._embed_query(query)
         if conn is None:
@@ -493,8 +503,13 @@ class Memd:
     async def search(
         self, query: str, scope: str | None = None, type: str | None = None, k: int = 5, kinds: list[str] | None = None
     ) -> list[dict[str, Any]]:
-        kinds_t = tuple(kinds or ("memory", "doc"))
-        hits = await self._search(query, scope, kinds_t, max(1, min(k, 25)), type=type)
+        if kinds is not None:
+            if not isinstance(kinds, (list, tuple)) or not kinds or not all(isinstance(x, str) for x in kinds) or not (set(kinds) <= {"memory", "doc"}):
+                raise MemdError("kinds must be a non-empty list of 'memory' and/or 'doc'")
+            kinds_t = tuple(kinds)
+        else:
+            kinds_t = ("memory",) if type is not None else ("memory", "doc")
+        hits = await self._search(query, scope, kinds_t, _clamp_int(k, "k", 1, 25), type=type)
         return [self._hit_out(h) for h in hits]
 
     # ── hooks ──────────────────────────────────────────────────────────────
@@ -757,6 +772,11 @@ class Memd:
         retry_unreadable: bool = False,
         dismiss_unreadable: bool = False,
     ) -> dict[str, Any]:
+        limit = _clamp_int(limit, "limit", 1, 5)
+        max_chars = _clamp_int(max_chars, "max_chars", 1, 500_000)
+        min_chars = _clamp_int(min_chars, "min_chars", 0)
+        if max_chars < min_chars:
+            raise MemdError("max_chars must be >= min_chars")
         items: list[dict[str, Any]] = []
         skipped = 0
         async with self.pool.connection() as conn:
@@ -860,11 +880,12 @@ class Memd:
         page's path (see ingest.subpage_base). Each one is fetched through memd-fetch,
         so the address policy applies to it exactly as to the start page.
         """
+        if follow:
+            max_pages = _clamp_int(self.s.crawl_max_pages if max_pages is None else max_pages, "max_pages", 0, 500)
+            depth = _clamp_int(self.s.crawl_depth if depth is None else depth, "depth", 0, 3)
         root, links = await self._ingest_one(url, scope, tags, note, refresh, want_links=follow)
         if not follow:
             return root
-        max_pages = self.s.crawl_max_pages if max_pages is None else max(0, min(int(max_pages), 500))
-        depth = self.s.crawl_depth if depth is None else max(0, min(int(depth), 3))
         try:
             root_url = ingest.normalize_url(root["url"])
         except ingest.IngestError:
@@ -1135,11 +1156,14 @@ class Memd:
         return doc_id, status
 
     async def doc_search(self, query: str, scope: str | None = None, k: int = 5) -> list[dict[str, Any]]:
-        hits = await self._search(query, scope, ("doc",), max(1, min(k, 25)))
+        hits = await self._search(query, scope, ("doc",), _clamp_int(k, "k", 1, 25))
         return [self._hit_out(h, 0) for h in hits]
 
     async def doc_get(self, document_id: str, chunks: list[int] | None = None) -> dict[str, Any]:
         document_id = _check_uuid(document_id)
+        if chunks is not None:
+            if not isinstance(chunks, list) or not all(isinstance(c, int) and not isinstance(c, bool) for c in chunks):
+                raise MemdError("chunks must be a list of integers")
         async with self.pool.connection() as conn:
             doc = await (
                 await conn.execute(
@@ -1151,12 +1175,15 @@ class Memd:
             ).fetchone()
             if not doc:
                 raise MemdError(f"no document {document_id}")
-            q = "SELECT ord, heading_path, text FROM chunks WHERE document_id = %s"
-            args: list[Any] = [doc["id"]]
-            if chunks:
-                q += " AND ord = ANY(%s)"
-                args.append(chunks)
-            rows = await (await conn.execute(q + " ORDER BY ord", args)).fetchall()
+            if chunks == []:
+                rows = []
+            else:
+                q = "SELECT ord, heading_path, text FROM chunks WHERE document_id = %s"
+                args: list[Any] = [doc["id"]]
+                if chunks is not None:
+                    q += " AND ord = ANY(%s::int[])"
+                    args.append(chunks)
+                rows = await (await conn.execute(q + " ORDER BY ord", args)).fetchall()
         return {
             "document_id": str(doc["id"]),
             "title": doc["title"],

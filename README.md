@@ -55,10 +55,12 @@ memd/                 MCP server package (server.py: tools and HTTP app; service
 memd_fetch/           URL fetcher service (policy.py: address policy)
 hooks/
   memd_hook.py        Claude Code lifecycle hook script (stdlib only)
+tests/                unit test suite (pytest, no DB or model required)
 docs/
   reference.md        MCP tool signatures, RPC API, fetch policy, and DB schema
 Dockerfile            memd image
 Dockerfile.fetch      memd-fetch image
+.dockerignore         Docker build context exclusions
 deploy/compose.yaml   source of /opt/memd/compose.yaml
 fetch.yaml.example    memd-fetch address policy template
 AGENTS.md             instructions for coding agents working in this repo
@@ -301,6 +303,6 @@ JSON logs.
 The repository was restored on 2026-11-05 from the last local images
 (`*:20261104172441`) after `/opt/memd` and the working copy were wiped. The
 Dockerfiles and compose file are reconstructions, verified to produce images
-with identical `/app` contents, package sets and model files. The test suite
-and the original `fetch.yaml` allowlist weren't recovered. The hook script was
-rewritten the same day against the server's RPC API.
+with identical `/app` contents, package sets and model files. The original test suite and `fetch.yaml` allowlist weren't recovered; a new unit
+test suite now lives in `tests/`. The hook script was rewritten the same day
+against the server's RPC API.

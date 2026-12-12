@@ -49,11 +49,19 @@ def _do_fetch(url: str, etag: str | None, last_modified: str | None) -> dict:
 async def fetch_endpoint(request: Request) -> JSONResponse:
     try:
         payload = await request.json()
-        url = str(payload["url"])
+        if not isinstance(payload, dict) or not isinstance(payload.get("url"), str):
+            raise TypeError("body must be a JSON object with string url")
+        url = payload["url"]
+        etag = payload.get("etag")
+        last_modified = payload.get("last_modified")
+        if (etag is not None and not isinstance(etag, str)) or (
+            last_modified is not None and not isinstance(last_modified, str)
+        ):
+            raise TypeError("etag and last_modified must be strings")
     except (ValueError, KeyError, TypeError):
         return JSONResponse({"error": "body must be JSON with a url", "code": "bad_request"}, status_code=400)
     try:
-        result = await run_in_threadpool(_do_fetch, url, payload.get("etag"), payload.get("last_modified"))
+        result = await run_in_threadpool(_do_fetch, url, etag, last_modified)
     except PolicyError as exc:
         log.warning("blocked %s: %s", url, exc)
         return JSONResponse({"error": str(exc), "code": exc.code}, status_code=403)

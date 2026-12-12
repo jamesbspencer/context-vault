@@ -173,6 +173,8 @@ def fetch(
                 if isinstance(cause, PolicyError):
                     raise cause
                 raise FetchError(f"connection failed: {exc}", "connect_error") from exc
+            except httpcore.NetworkError as exc:
+                raise FetchError(f"network error: {exc}", "network_error") from exc
             except httpcore.ProtocolError as exc:
                 raise FetchError(f"protocol error: {exc}", "protocol_error") from exc
         raise FetchError(f"more than {policy.max_redirects} redirects", "too_many_redirects")

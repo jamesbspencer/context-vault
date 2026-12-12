@@ -91,13 +91,16 @@ def load(path: str | Path | None, local_networks=None) -> Policy:
     )
 
 
-def container_networks(route_file: str = "/proc/net/route") -> list[ipaddress.IPv4Network]:
-    """The container's own IPv4 networks and default gateway (the Docker host), from the routing table."""
-    nets: list[ipaddress.IPv4Network] = []
+def container_networks(
+    route_file: str = "/proc/net/route",
+    ipv6_route_file: str = "/proc/net/ipv6_route",
+) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
+    """The container's own IPv4/IPv6 networks and default gateways (the Docker host), from the routing tables."""
+    nets: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
     try:
         lines = Path(route_file).read_text().splitlines()[1:]
     except OSError:
-        return nets
+        lines = []
     for line in lines:
         cols = line.split()
         if len(cols) < 8:
@@ -108,6 +111,29 @@ def container_networks(route_file: str = "/proc/net/route") -> list[ipaddress.IP
                 nets.append(ipaddress.ip_network(f"{gw}/32"))
         else:
             nets.append(ipaddress.ip_network(f"{dest}/{mask}", strict=False))
+    try:
+        v6_lines = Path(ipv6_route_file).read_text().splitlines()
+    except OSError:
+        v6_lines = []
+    for line in v6_lines:
+        cols = line.split()
+        if len(cols) < 10:
+            continue
+        # /proc/net/ipv6_route: dest prefix_len src src_len next_hop metric ref use flags iface
+        try:
+            dest6 = ipaddress.IPv6Address(bytes.fromhex(cols[0]))
+            prefix = int(cols[1], 16)
+            gw6 = ipaddress.IPv6Address(bytes.fromhex(cols[4]))
+            flags = int(cols[8], 16)
+            if not (flags & 0x1) or (flags & 0x200):  # skip down (!RTF_UP) or reject (RTF_REJECT) routes
+                continue
+            if int(gw6) or (flags & 0x2):  # gateway route (RTF_GATEWAY): block gateway, not remote dest
+                if int(gw6):
+                    nets.append(ipaddress.ip_network(f"{gw6}/128"))
+            elif prefix > 0 and not dest6.is_loopback and not dest6.is_multicast:
+                nets.append(ipaddress.ip_network(f"{dest6}/{prefix}", strict=False))
+        except ValueError:
+            continue
     return nets
 
 

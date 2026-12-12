@@ -275,11 +275,20 @@ RPC_OPS = {
 
 
 async def rpc(request: Request) -> JSONResponse:
+    op = "?"
     try:
         payload = await request.json()
-        op, args = payload["op"], payload.get("args") or {}
-        if op not in RPC_OPS or not isinstance(args, dict):
-            return JSONResponse({"error": f"unknown op {op!r}"}, status_code=404)
+        if not isinstance(payload, dict):
+            return JSONResponse({"error": "request body must be a JSON object"}, status_code=400)
+        raw_op = payload["op"]
+        if not isinstance(raw_op, str):
+            return JSONResponse({"error": "op must be a string"}, status_code=400)
+        if raw_op not in RPC_OPS:
+            return JSONResponse({"error": f"unknown op {raw_op!r}"}, status_code=404)
+        op = raw_op
+        args = {} if payload.get("args") is None else payload.get("args")
+        if not isinstance(args, dict):
+            return JSONResponse({"error": "args must be a JSON object"}, status_code=400)
         fn = getattr(_svc(), RPC_OPS[op])
         allowed = inspect.signature(fn).parameters
         unknown = set(args) - set(allowed)
@@ -289,18 +298,18 @@ async def rpc(request: Request) -> JSONResponse:
         return JSONResponse({"result": result})
     except MemdError as exc:
         return JSONResponse({"error": str(exc)}, status_code=400)
-    except (KeyError, TypeError, json.JSONDecodeError) as exc:
+    except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
         return JSONResponse({"error": f"bad request: {exc}"}, status_code=400)
     except (psycopg.errors.DataError, psycopg.errors.IntegrityError) as exc:
         # Bad input the service didn't catch, or a conflicting concurrent write.
         # Class and SQLSTATE only: the message and its DETAIL can echo the rejected values.
-        log.info("rpc %s rejected by the database: %s", payload.get("op"), exc)
+        log.info("rpc %s rejected by the database: %s", op, exc)
         return JSONResponse(
             {"error": f"database rejected the request ({type(exc).__name__}, SQLSTATE {exc.sqlstate or '?'})"},
             status_code=400,
         )
     except psycopg.Error as exc:
-        log.exception("rpc %s failed", payload.get("op") if isinstance(payload, dict) else "?")
+        log.exception("rpc %s failed", op)
         return JSONResponse({"error": f"database error: {type(exc).__name__}"}, status_code=500)
 
 
@@ -342,13 +351,13 @@ def build_app(settings: config.Settings):
     async def lifespan(app):
         await db.migrate(settings.dsn)
         pool = await db.open_pool(settings.dsn)
-        embedder = await anyio.to_thread.run_sync(
-            embed.create, settings.embedder, settings.model_name, settings.model_dir
-        )
-        await anyio.to_thread.run_sync(embedder.query, "warm up")
-        state.memd = Memd(settings, pool, embedder)
-        log.info("memd %s ready", __version__)
         try:
+            embedder = await anyio.to_thread.run_sync(
+                embed.create, settings.embedder, settings.model_name, settings.model_dir
+            )
+            await anyio.to_thread.run_sync(embedder.query, "warm up")
+            state.memd = Memd(settings, pool, embedder)
+            log.info("memd %s ready", __version__)
             async with mcp_app.router.lifespan_context(mcp_app):
                 yield
         finally:
