@@ -25,7 +25,7 @@ services:
     image: memd:${MEMD_TAG:-latest}
     read_only: true
     cap_drop: [ALL]
-    tmpfs: [/tmp]
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=64m"]
     mem_limit: 1g
     ports: ["127.0.0.1:7811:7811"]
     environment:
@@ -55,7 +55,7 @@ services:
     image: memd-fetch:${MEMD_TAG:-latest}
     read_only: true
     cap_drop: [ALL]
-    tmpfs: [/tmp]
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=64m"]
     mem_limit: 256m
     environment:
       MEMD_FETCH_POLICY: /etc/memd-fetch/fetch.yaml
@@ -72,6 +72,7 @@ services:
     command: ["postgres", "-c", "shared_buffers=128MB", "-c", "work_mem=8MB", "-c", "max_connections=30"]
     # Runs as a non-root uid, so Postgres needs no capabilities.
     cap_drop: [ALL]
+    shm_size: 128m
     mem_limit: 512m
     environment:
       POSTGRES_USER: memd

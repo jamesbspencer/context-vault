@@ -15,7 +15,7 @@ ARG MEMD_MODEL
 RUN /venv/bin/python -c "from fastembed import TextEmbedding; TextEmbedding(model_name='${MEMD_MODEL}', cache_dir='/models')" \
  && chmod -R a+rX /models
 COPY memd /app/memd
-RUN rm -f /app/memd/constraints.txt \
+RUN rm -f /app/memd/requirements.txt /app/memd/constraints.txt \
  && find /app -name __pycache__ -prune -exec rm -rf {} + \
  && chmod -R a+rX /app
 

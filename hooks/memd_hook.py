@@ -27,6 +27,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -113,13 +114,28 @@ def _save_cache(cwd: str, ident: tuple[str | None, list[str]]) -> None:
     cache[cwd] = list(ident)
     while len(cache) > CACHE_MAX:
         cache.pop(next(iter(cache)))
+    tmp_path: Path | None = None
     try:
-        CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
-        tmp = CACHE_FILE.with_suffix(f".{os.getpid()}.tmp")
-        tmp.write_text(json.dumps(cache))
-        os.replace(tmp, CACHE_FILE)
+        CACHE_FILE.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(CACHE_FILE.parent, 0o700)
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=CACHE_FILE.parent,
+            prefix=".identity.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(json.dumps(cache))
+        os.replace(tmp_path, CACHE_FILE)
+        tmp_path = None
     except OSError:
-        pass
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def project_identity(
@@ -239,12 +255,18 @@ def emit_context(event: str, text: str) -> None:
     global _finished
     if not text:
         return
-    with _out_lock:
+    if not _out_lock.acquire(timeout=0.5):
+        return
+    try:
         if _finished:
             return
         _finished = True
         print(json.dumps({"hookSpecificOutput": {"hookEventName": EVENT_NAMES[event], "additionalContext": text}}))
         sys.stdout.flush()
+    except OSError:
+        pass
+    finally:
+        _out_lock.release()
 
 
 def main(event: str, payload: dict, deadline: float) -> None:
@@ -274,7 +296,10 @@ def main(event: str, payload: dict, deadline: float) -> None:
 
 
 def _fail(event: str, note: str) -> None:
-    print(note, file=sys.stderr)
+    try:
+        print(note, file=sys.stderr)
+    except OSError:
+        pass
     if event == "session-start":
         # stderr from a hook that exits 0 isn't shown, so say it where the session sees it;
         # otherwise a rotated token or a stopped stack goes unnoticed for days.
@@ -320,8 +345,9 @@ if __name__ == "__main__":
     # indefinitely: a worker stuck writing to a full pipe must not keep the hook alive.
     if _out_lock.acquire(timeout=0.5):
         _finished = True
-        try:
-            sys.stdout.flush()
-        except Exception:
-            pass
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                stream.flush()
+            except Exception:
+                pass
     os._exit(0)  # don't wait for a worker thread still stuck on the network

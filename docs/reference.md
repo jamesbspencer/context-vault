@@ -2,7 +2,7 @@
 
 Technical reference for `memd` MCP tools, HTTP/RPC endpoints, `memd-fetch`
 policy, secret guard rules, and PostgreSQL schema. See [README.md](../README.md)
-for architecture and installation.
+for architecture and installation, and [clients.md](clients.md) for client setup.
 
 ## MCP Tools
 
@@ -17,7 +17,7 @@ headers).
 
 | Tool | Parameters | Description |
 |------|------------|-------------|
-| `memd_search` | `query: str`, `scope?: str`, `type?: MemoryType`, `k: int = 5` (clamped `1..25`) | Hybrid full-text + semantic search (RRF) over memories and ingested document chunks. `project:<key>` searches global + that project; `global` searches global only; omitted searches all scopes. |
+| `memd_search` | `query: str`, `scope?: str`, `type?: MemoryType`, `k: int = 5` (clamped `1..25`) | Hybrid full-text + semantic search (RRF) over memories and ingested document chunks (`type` restricts search to memories only). `project:<key>` searches global + that project; `global` searches global only; omitted searches all scopes. |
 | `memd_get` | `name: str`, `scope?: str` | Return full memory body, metadata, and `[[name]]` links. Pass `scope` if the name exists in multiple scopes. |
 | `memd_save` | `name: str`, `type: MemoryType`, `description: str`, `body: str`, `scope: str`, `force: bool = False` | Create a memory (`name` is slugified to kebab-case `^[a-z0-9][a-z0-9-]{0,99}$`). Refuses text matching `memd/guard.py` and near-duplicates above `MEMD_DEDUP_THRESHOLD` unless `force=true`. |
 | `memd_update` | `name: str`, `reason: str`, `scope?: str`, `description?: str`, `body?: str`, `type?: MemoryType`, `status?: "active"` | Update given fields and snapshot the previous version in `memory_history`. `status="active"` revives an archived memory; use `memd_forget` to archive. |
@@ -40,7 +40,7 @@ All returned document text is redacted via `memd/guard.py` and wrapped in
 |------|------------|-------------|
 | `memd_ingest_url` | `url: str`, `scope: str = "global"`, `tags?: list[str]`, `note?: str`, `refresh: bool = False`, `follow: bool = True`, `max_pages?: int`, `depth?: int` | Fetch a web page or PDF via `memd-fetch`, chunk and embed it. With `follow=true`, crawls same-host sub-pages (default `depth=1`, `max_pages=25`; max `depth=3`, `max_pages=500`). |
 | `memd_doc_search` | `query: str`, `scope?: str`, `k: int = 5` (clamped `1..25`) | Search ingested document chunks only. |
-| `memd_doc_get` | `document_id: str`, `chunks?: list[int]` | Return document metadata and requested chunk indices (or all chunks when omitted). |
+| `memd_doc_get` | `document_id: str`, `chunks?: list[int]` | Return document metadata and requested chunk indices (pass `chunks=[]` for metadata only, or omit for all chunks). |
 | `memd_doc_list` | `scope?: str`, `tag?: str` | List active ingested documents. |
 | `memd_doc_forget` | `document_id: str`, `include_subpages: bool = True` | Archive a document (and, by default, sub-pages ingested from it). |
 
@@ -56,7 +56,7 @@ Every endpoint except `GET /healthz` requires `Authorization: Bearer <token>`.
 
 - `GET /healthz` — Returns `200 {"status": "ok", "version": "0.1.0"}` once startup finishes (returns `503 {"status": "starting"}` if `state.memd` is not yet initialized; note that under uvicorn, HTTP connections are accepted once ASGI lifespan startup completes).
 - `POST /mcp` — MCP Streamable HTTP endpoint (DNS-rebinding protection restricts `Host` and `Origin` to `127.0.0.1`, `localhost`, and `[::1]`).
-- `POST /api/rpc` — JSON RPC endpoint for hooks and scripts. Request body: `{"op": "<op>", "args": {...}}`. Returns `200 {"result": ...}`, `400 {"error": ...}` (unknown args, `MemdError`, or database validation/integrity error with class + SQLSTATE only), `404` for unknown ops, or `500` on unexpected DB errors.
+- `POST /api/rpc` — JSON RPC endpoint for hooks and scripts. Request body: `{"op": "<op>", "args": {...}}`. Returns `200 {"result": ...}`, `400 {"error": ...}` (malformed body/`op`/`args`, unknown args, `MemdError`, or database validation/integrity error with class + SQLSTATE only), `404` for unknown ops, or `500` on unexpected DB errors.
 
 ### Supported RPC Ops
 
@@ -73,9 +73,9 @@ as MCP tools.
 - `GET /healthz` — Returns `200 {"status": "ok", "version": "0.1.0"}`.
 - `POST /fetch` — Request body: `{"url": "...", "etag"?: "...", "last_modified"?: "..."}`.
   - `200`: `{"status": "ok", "final_url", "title", "content_type", "etag", "last_modified", "text", "links"}` or `{"status": "not_modified"}`.
-  - `400`: Invalid JSON or missing `url` (`code`: `bad_request`).
+  - `400`: Invalid JSON, missing/non-string `url`, or non-string `etag`/`last_modified` (`code`: `bad_request`).
   - `403`: Policy violation (`code`: `bad_scheme`, `bad_url`, `blocked_port`, `blocked_host`, `blocked_address`, `dns_error`).
-  - `422`: Fetch/extraction error (e.g. `too_large`).
+  - `422`: Fetch/extraction error (e.g. `too_large`, `network_error`).
 
 ### `fetch.yaml` Schema
 
@@ -95,7 +95,7 @@ limits:
 **Always-blocked destinations** (enforced even if allowlisted):
 - Schemes other than `http`/`https`, or URLs with embedded credentials.
 - Ports other than `80`/`443` unless explicitly paired with the host in `allow_hosts`.
-- Loopback (`127.0.0.0/8`, `::1/128`), unspecified (`0.0.0.0/8`, `::/128`), link-local and cloud metadata (`169.254.0.0/16`, `fe80::/10`, `fd00:ec2::254/128`), multicast/reserved ranges (`224.0.0.0/4`, `240.0.0.0/4`, `255.255.255.255/32`, `ff00::/8`), and the container's own Docker networks and default gateway (read from `/proc/net/route`).
+- Loopback (`127.0.0.0/8`, `::1/128`), unspecified (`0.0.0.0/8`, `::/128`), link-local and cloud metadata (`169.254.0.0/16`, `fe80::/10`, `fd00:ec2::254/128`), multicast/reserved ranges (`224.0.0.0/4`, `240.0.0.0/4`, `255.255.255.255/32`, `ff00::/8`), and the container's own IPv4/IPv6 Docker networks and default gateways (read from `/proc/net/route` and `/proc/net/ipv6_route`).
 - Non-allowlisted internal hostnames (`localhost`, single-label hosts, and `.local`, `.internal`, `.localhost`, `.localdomain`, `.home.arpa`).
 
 ## Secret Guard (`memd/guard.py`)
@@ -108,7 +108,7 @@ Memories (`memd_save`, `memd_update`) are rejected if they match any pattern bel
 - `slack-token`, `slack-webhook`
 - `vault-token` (`hv[sbr].*`)
 - `jwt`, `bearer-token`
-- `anthropic-key` (`sk-ant-*`), `openai-key` (`sk-*`)
+- `anthropic-key` (`sk-ant-*`), `openai-key` (`sk-*`, `sk-proj-*`, `sk-svcacct-*`)
 - `password-assignment` (`password|passwd|pwd|secret|api_key|access_token|client_secret` followed by `:` or `=`)
 
 ## Database Schema & Migrations

@@ -4,11 +4,24 @@ Notable changes to `memd` (`context-vault`).
 
 ## Unreleased
 
-- Replaced `CLAUDE.md` with `AGENTS.md` for agent-agnostic repository instructions.
-- Added [docs/reference.md](docs/reference.md) covering MCP tools, RPC ops, `memd-fetch` policy, secret guard patterns, and database migrations.
-- Updated [README.md](README.md) repository layout, configuration defaults, migration notes, and checkout path placeholders.
+- **Multi-client documentation**:
+  - Added [docs/clients.md](docs/clients.md) with setup guides for Claude Code, Gemini CLI / Antigravity, Codex CLI / ChatGPT, Ollama MCP frontends, and custom `/api/rpc` scripts.
+- **API, reliability, and security hardening**:
+  - Tightened `/api/rpc` request/argument validation (`400` on malformed body/`op`/`args` and `ValueError`, `type`/`kinds` validation in `list`/`search`, and `type`-filtered `memd_search` now queries memories only).
+  - Clamped `inbox_review` (`limit`, `max_chars`, `min_chars`), env-configured crawl limits (validated before DB writes), and validated/short-circuited `chunks=[]` in `doc_get`.
+  - Enabled `AsyncConnectionPool.check_connection`, guarded migration advisory-unlock in `finally`, and ensured DB pool cleanup on startup errors.
+  - Caught mid-stream `httpcore.NetworkError` in `memd-fetch` (`422`), validated `etag`/`last_modified` string types (`400`), and parsed `/proc/net/ipv6_route` in `container_networks()`.
+  - Hardened `hooks/memd_hook.py` against broken/full pipes (`0.5 s` lock timeout, `OSError` guards, stdout/stderr flush) and restricted `~/.cache/memd/identity.json` permissions (`0700`/`0600` via `NamedTemporaryFile`).
+  - Broadened `openai-key` detection in `memd/guard.py` (`sk-proj-*`, `sk-svcacct-*`, `_`/`-`, excluding `sk-ant-*`) and replaced literal invisible Unicode chars in `memd/chunker.py` with `\uXXXX` escapes.
+  - Bounded/hardened `tmpfs` mounts and added `shm_size: 128m` for `memd-db` in `deploy/compose.yaml`; added `.dockerignore` and removed `/app/memd/requirements.txt` in `Dockerfile`.
+  - Added a `pytest` unit test suite under `tests/`.
 
 ## 2026-12-12
+
+- **Documentation & agent instructions**:
+  - Replaced `CLAUDE.md` with `AGENTS.md` for agent-agnostic repository instructions.
+  - Added [docs/reference.md](docs/reference.md) covering MCP tools, RPC ops, `memd-fetch` policy, secret guard patterns, and database migrations.
+  - Updated [README.md](README.md) repository layout, configuration defaults, migration notes, and checkout path placeholders.
 
 - **Unknown project scope & hardening** (migration `006_inbox_scope_unknown.sql`):
   - `hooks/memd_hook.py` now sends `scope_unknown` when git does not respond in time and no cached identity exists; prompt recall stays in global scope and `daydream` asks before saving project facts.

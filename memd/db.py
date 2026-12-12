@@ -40,7 +40,11 @@ async def migrate(dsn: str) -> list[str]:
                 log.info("applied migration %s", f.name)
                 applied.append(f.name)
         finally:
-            await conn.execute("SELECT pg_advisory_unlock(%s)", (_MIGRATION_LOCK,))
+            if not conn.closed:
+                try:
+                    await conn.execute("SELECT pg_advisory_unlock(%s)", (_MIGRATION_LOCK,))
+                except psycopg.Error:
+                    pass
     return applied
 
 
@@ -77,6 +81,13 @@ async def _configure(conn: AsyncConnection) -> None:
 
 
 async def open_pool(dsn: str) -> AsyncConnectionPool:
-    pool = AsyncConnectionPool(dsn, min_size=1, max_size=8, configure=_configure, open=False)
+    pool = AsyncConnectionPool(
+        dsn,
+        min_size=1,
+        max_size=8,
+        configure=_configure,
+        check=AsyncConnectionPool.check_connection,
+        open=False,
+    )
     await pool.open(wait=True, timeout=30)
     return pool

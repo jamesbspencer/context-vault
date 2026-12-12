@@ -1,0 +1,73 @@
+"""Tests for memd_fetch.policy SSRF and container-network controls."""
+
+import ipaddress
+from pathlib import Path
+import pytest
+
+from memd_fetch import policy
+
+
+def test_check_url_blocks_bad_schemes_ports_and_internal_hosts():
+    pol = policy.Policy()
+    assert policy.check_url(pol, "https://example.com/docs") == ("https", "example.com", 443)
+
+    for bad_url, code in [
+        ("file:///etc/passwd", "bad_scheme"),
+        ("https://user:pass@example.com/", "bad_url"),
+        ("https://example.com:8443/", "blocked_port"),
+        ("http://localhost/healthz", "blocked_host"),
+        ("http://service.internal/", "blocked_host"),
+        ("http://memd-db/", "blocked_host"),
+    ]:
+        with pytest.raises(policy.PolicyError) as exc:
+            policy.check_url(pol, bad_url)
+        assert exc.value.code == code
+
+
+def test_check_ip_always_blocks_loopback_metadata_and_local_nets():
+    pol = policy.Policy(
+        allow_hosts={"internal.example.com": set()},
+        allow_cidrs=[ipaddress.ip_network("10.0.0.0/8")],
+        local_networks=[
+            ipaddress.ip_network("172.20.0.0/16"),
+            ipaddress.ip_network("fd12:3456::/64"),
+        ],
+    )
+    # Allowlisted private IP outside local_networks is permitted
+    policy.check_ip(pol, "internal.example.com", "10.1.2.3")
+
+    for ip_str in ("127.0.0.1", "169.254.169.254", "::1", "fe80::1", "fd00:ec2::254", "172.20.0.5", "fd12:3456::2"):
+        with pytest.raises(policy.PolicyError) as exc:
+            policy.check_ip(pol, "internal.example.com", ip_str)
+        assert exc.value.code == "blocked_address"
+
+
+def test_container_networks_parses_ipv4_and_ipv6_routes(tmp_path: Path):
+    v4 = tmp_path / "route"
+    v4.write_text(
+        "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n"
+        "eth0\t00000000\t010012AC\t0003\t0\t0\t0\t00000000\t0\t0\t0\n"
+        "eth0\t000012AC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0\n"
+    )
+    v6 = tmp_path / "ipv6_route"
+    v6.write_text(
+        # default route via fd12:3456::1 (RTF_UP | RTF_GATEWAY = 0x3)
+        "00000000000000000000000000000000 00 00000000000000000000000000000000 00 fd123456000000000000000000000001 00000064 00000001 00000000 00000003 eth0\n"
+        # non-default gateway route 2000::/3 via fd12:3456::2 (must block gw only, NOT 2000::/3)
+        "20000000000000000000000000000000 03 00000000000000000000000000000000 00 fd123456000000000000000000000002 00000064 00000001 00000000 00000003 eth0\n"
+        # local subnet fd12:3456::/64 on eth0 (RTF_UP = 0x1)
+        "fd123456000000000000000000000000 40 00000000000000000000000000000000 00 00000000000000000000000000000000 00000100 00000001 00000000 00000001 eth0\n"
+        # reject route (RTF_UP | RTF_REJECT = 0x201) and invalid prefix (0xff) must be ignored safely
+        "fd990000000000000000000000000000 40 00000000000000000000000000000000 00 00000000000000000000000000000000 00000100 00000001 00000000 00000201 eth0\n"
+        "fd880000000000000000000000000000 ff 00000000000000000000000000000000 00 00000000000000000000000000000000 00000100 00000001 00000000 00000001 eth0\n"
+        # loopback should be ignored here (covered by _ALWAYS_BLOCKED)
+        "00000000000000000000000000000001 80 00000000000000000000000000000000 00 00000000000000000000000000000000 00000000 00000001 00000000 00000001 lo\n"
+    )
+    nets = policy.container_networks(str(v4), str(v6))
+    assert ipaddress.ip_network("172.18.0.1/32") in nets
+    assert ipaddress.ip_network("172.18.0.0/16") in nets
+    assert ipaddress.ip_network("fd12:3456::1/128") in nets
+    assert ipaddress.ip_network("fd12:3456::2/128") in nets
+    assert ipaddress.ip_network("fd12:3456::/64") in nets
+    assert ipaddress.ip_network("2000::/3") not in nets
+    assert ipaddress.ip_network("fd99::/64") not in nets

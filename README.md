@@ -1,8 +1,10 @@
 # memd
 
-A local-only memory service for Claude Code. memd is an MCP server, running in
-Docker, that stores memories and ingested web documents in PostgreSQL with
-pgvector, so the same memory is available from every project.
+A local-only memory service for AI coding assistants—built for Claude Code and
+usable from any MCP Streamable HTTP or JSON-RPC client (Gemini CLI, Antigravity,
+Codex CLI, Ollama frontends, custom scripts, etc.). `memd` is an MCP server,
+running in Docker, that stores memories and ingested web documents in PostgreSQL
+with pgvector, so the same memory is available from every project and client.
 
 - **Memories**: short typed facts (`user`, `feedback`, `project`, `reference`),
   scoped `global` or `project:<key>`. They're versioned, linked with `[[name]]`,
@@ -20,7 +22,7 @@ pgvector, so the same memory is available from every project.
 ## Architecture
 
 ```
- Claude Code ──HTTP (Bearer)──► memd :7811 (127.0.0.1 only)
+ MCP / RPC clients ──HTTP (Bearer)──► memd :7811 (127.0.0.1 only)
                                   │  /mcp       MCP streamable HTTP
                                   │  /api/rpc   JSON RPC for hooks / CLI
                                   │  /healthz   unauthenticated
@@ -55,10 +57,13 @@ memd/                 MCP server package (server.py: tools and HTTP app; service
 memd_fetch/           URL fetcher service (policy.py: address policy)
 hooks/
   memd_hook.py        Claude Code lifecycle hook script (stdlib only)
+tests/                unit test suite (pytest, no DB or model required)
 docs/
+  clients.md          setup guides for Claude Code, Gemini, Codex/ChatGPT, Ollama, and RPC scripts
   reference.md        MCP tool signatures, RPC API, fetch policy, and DB schema
 Dockerfile            memd image
 Dockerfile.fetch      memd-fetch image
+.dockerignore         Docker build context exclusions
 deploy/compose.yaml   source of /opt/memd/compose.yaml
 fetch.yaml.example    memd-fetch address policy template
 AGENTS.md             instructions for coding agents working in this repo
@@ -119,7 +124,9 @@ curl -s http://127.0.0.1:7811/healthz    # {"status":"ok","version":"0.1.0"}
 On first start, the memd logs show migrations `001_init.sql` through
 `006_inbox_scope_unknown.sql` being applied, then `memd 0.1.0 ready`.
 
-### 4. Register with Claude Code
+### 4. Register with your client (Claude Code, Gemini, Codex, Ollama, etc.)
+
+For **Claude Code**:
 
 ```bash
 claude mcp add --scope user --transport http memd http://127.0.0.1:7811/mcp \
@@ -128,6 +135,10 @@ claude mcp add --scope user --transport http memd http://127.0.0.1:7811/mcp \
 
 This stores the token in your Claude Code config (`~/.claude.json`). Rotating
 `secrets/api_token` means re-running this command.
+
+For **Gemini CLI, Antigravity, OpenAI Codex CLI / ChatGPT, Ollama frontends
+(Open WebUI, Cline, Continue, Goose, OpenCode, Cursor), and custom `/api/rpc`
+scripts**, see [docs/clients.md](docs/clients.md).
 
 ### 5. Install the Claude Code hooks
 
@@ -301,6 +312,6 @@ JSON logs.
 The repository was restored on 2026-11-05 from the last local images
 (`*:20261104172441`) after `/opt/memd` and the working copy were wiped. The
 Dockerfiles and compose file are reconstructions, verified to produce images
-with identical `/app` contents, package sets and model files. The test suite
-and the original `fetch.yaml` allowlist weren't recovered. The hook script was
-rewritten the same day against the server's RPC API.
+with identical `/app` contents, package sets and model files. The original test suite and `fetch.yaml` allowlist weren't recovered; a new unit
+test suite now lives in `tests/`. The hook script was rewritten the same day
+against the server's RPC API.
