@@ -124,64 +124,17 @@ curl -s http://127.0.0.1:7811/healthz    # {"status":"ok","version":"0.1.0"}
 On first start, the memd logs show migrations `001_init.sql` through
 `006_inbox_scope_unknown.sql` being applied, then `memd 0.1.0 ready`.
 
-### 4. Register with your client (Claude Code, Gemini, Codex, Ollama, etc.)
+### 4. Connect your AI client
 
-For **Claude Code**:
+See [docs/clients.md](docs/clients.md) for client setup instructions, including:
 
-```bash
-claude mcp add --scope user --transport http memd http://127.0.0.1:7811/mcp \
-  --header "Authorization: Bearer $(cat /opt/memd/secrets/api_token)"
-```
+- **Claude Code** (MCP registration and optional `hooks/memd_hook.py` lifecycle hooks)
+- **Gemini CLI & Antigravity**
+- **OpenAI Codex CLI & ChatGPT**
+- **Ollama & local model frontends** (Open WebUI, Cline, Continue, Goose, OpenCode, Cursor)
+- **Custom `/api/rpc` scripts**
 
-This stores the token in your Claude Code config (`~/.claude.json`). Rotating
-`secrets/api_token` means re-running this command.
-
-For **Gemini CLI, Antigravity, OpenAI Codex CLI / ChatGPT, Ollama frontends
-(Open WebUI, Cline, Continue, Goose, OpenCode, Cursor), and custom `/api/rpc`
-scripts**, see [docs/clients.md](docs/clients.md).
-
-### 5. Install the Claude Code hooks
-
-`hooks/memd_hook.py` (standard library only) connects memd to every session:
-
-| Event | Command | Effect |
-|-------|---------|--------|
-| SessionStart | `memd_hook.py session-start` | Injects `<memd-context>`: the project scope, the global user and feedback memories, the project's memories, and the number of documents and pending inbox sessions |
-| UserPromptSubmit | `memd_hook.py prompt` | Injects `<memd-recall>`: up to 3 memories and 1 document chunk relevant to the prompt (prompts under 15 characters and slash commands are skipped) |
-| SessionEnd | `memd_hook.py session-end` | Queues the transcript for `/mcp__memd__daydream` |
-
-The project key is the git repository's directory name (a linked worktree uses its
-main checkout's name), or the working directory's name outside a repository; the home
-directory maps to global scope. `git config memd.key <name>` in a repository sets the
-key explicitly. Otherwise the hook also sends hashes of the origin URL and of the
-checkout's path, so memd can tell apart repositories with the same name: the first one
-registered keeps the plain key, and later ones get `<name>-<8 hex chars>`, with a note at
-session start explaining how to link them back (table `project_keys`). A repository whose
-remote changes, or whose checkout moves, keeps its key through whichever hash is unchanged. If git doesn't answer in time, the hook reuses the last key it resolved for that directory
-(`~/.cache/memd/identity.json`); without one, it tells memd the scope is unknown, so recall stays
-in global scope and a queued session is marked for daydream to ask about. The hook reads the token from `/opt/memd/secrets/api_token`
-(override with `MEMD_TOKEN_FILE`, and the endpoint with `MEMD_RPC_URL`) and never uses
-an `http_proxy`. If memd is unreachable, it fails open: it exits 0 with a one-line note
-on stderr, and at session start it also tells the session in a `<memd-status>` block.
-
-Add to `~/.claude/settings.json`, merging with any existing `hooks`. Replace
-`/path/to/checkout` with the absolute path of your clone of this repository:
-
-```json
-"hooks": {
-  "SessionStart":     [{"hooks": [{"type": "command", "timeout": 10,
-                         "command": "python3 /path/to/checkout/hooks/memd_hook.py session-start"}]}],
-  "UserPromptSubmit": [{"hooks": [{"type": "command", "timeout": 5,
-                         "command": "python3 /path/to/checkout/hooks/memd_hook.py prompt"}]}],
-  "SessionEnd":       [{"hooks": [{"type": "command", "timeout": 10,
-                         "command": "python3 /path/to/checkout/hooks/memd_hook.py session-end"}]}]
-}
-```
-
-Pipe-test one before relying on it:
-`echo '{"session_id":"t","cwd":"'"$PWD"'"}' | python3 hooks/memd_hook.py session-start`
-
-### 6. Allow internal hosts (optional)
+### 5. Allow internal hosts (optional)
 
 By default, memd-fetch reaches only public addresses on ports 80 and 443. To
 ingest internal sites, add them to `/opt/memd/fetch.yaml`:
@@ -248,7 +201,7 @@ curl -s -X POST http://127.0.0.1:7811/api/rpc \
 `hook_session_start` and `hook_prompt` return the `<memd-context>` and
 `<memd-recall>` blocks meant for Claude Code's SessionStart and UserPromptSubmit
 hooks. `inbox_add` queues a finished session's transcript for review.
-`hooks/memd_hook.py` calls all three (see installation step 5).
+`hooks/memd_hook.py` calls all three (see [docs/clients.md](docs/clients.md#claude-code-hooks)).
 
 ### Configuration
 

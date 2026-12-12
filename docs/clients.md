@@ -27,16 +27,58 @@ accepts a custom `source` string.
 
 ## Claude Code
 
+### Register the MCP server
+
 ```bash
 claude mcp add --scope user --transport http memd http://127.0.0.1:7811/mcp \
   --header "Authorization: Bearer $(cat /opt/memd/secrets/api_token)"
 ```
 
 This stores the token in `~/.claude.json` (keep mode `0600`, and re-run after
-rotating `/opt/memd/secrets/api_token`). See
-[README.md](../README.md#5-install-the-claude-code-hooks) for optional
-lifecycle hooks (`hooks/memd_hook.py`) and [Prompts](../README.md#prompts) for
+rotating `/opt/memd/secrets/api_token`). See [Prompts](../README.md#prompts) for
 `/mcp__memd__daydream`.
+
+### Claude Code hooks
+
+`hooks/memd_hook.py` (standard library only) connects `memd` to every session:
+
+| Event | Command | Effect |
+|-------|---------|--------|
+| SessionStart | `memd_hook.py session-start` | Injects `<memd-context>`: the project scope, the global user and feedback memories, the project's memories, and the number of documents and pending inbox sessions |
+| UserPromptSubmit | `memd_hook.py prompt` | Injects `<memd-recall>`: up to 3 memories and 1 document chunk relevant to the prompt (prompts under 15 characters and slash commands are skipped) |
+| SessionEnd | `memd_hook.py session-end` | Queues the transcript for `/mcp__memd__daydream` |
+
+The project key is the git repository's directory name (a linked worktree uses its
+main checkout's name), or the working directory's name outside a repository; the home
+directory maps to global scope. `git config memd.key <name>` in a repository sets the
+key explicitly. Otherwise the hook also sends hashes of the origin URL and of the
+checkout's path, so `memd` can tell apart repositories with the same name: the first one
+registered keeps the plain key, and later ones get `<name>-<8 hex chars>`, with a note at
+session start explaining how to link them back (table `project_keys`). A repository whose
+remote changes, or whose checkout moves, keeps its key through whichever hash is unchanged.
+If git doesn't answer in time, the hook reuses the last key it resolved for that directory
+(`~/.cache/memd/identity.json`); without one, it tells `memd` the scope is unknown, so recall stays
+in global scope and a queued session is marked for daydream to ask about. The hook reads the token from `/opt/memd/secrets/api_token`
+(override with `MEMD_TOKEN_FILE`, and the endpoint with `MEMD_RPC_URL`) and never uses
+an `http_proxy`. If `memd` is unreachable, it fails open: it exits 0 with a one-line note
+on stderr, and at session start it also tells the session in a `<memd-status>` block.
+
+Add to `~/.claude/settings.json`, merging with any existing `hooks`. Replace
+`/path/to/checkout` with the absolute path of your clone of this repository:
+
+```json
+"hooks": {
+  "SessionStart":     [{"hooks": [{"type": "command", "timeout": 10,
+                         "command": "python3 /path/to/checkout/hooks/memd_hook.py session-start"}]}],
+  "UserPromptSubmit": [{"hooks": [{"type": "command", "timeout": 5,
+                         "command": "python3 /path/to/checkout/hooks/memd_hook.py prompt"}]}],
+  "SessionEnd":       [{"hooks": [{"type": "command", "timeout": 10,
+                         "command": "python3 /path/to/checkout/hooks/memd_hook.py session-end"}]}]
+}
+```
+
+Pipe-test one before relying on it:
+`echo '{"session_id":"t","cwd":"'"$PWD"'"}' | python3 hooks/memd_hook.py session-start`
 
 ---
 
