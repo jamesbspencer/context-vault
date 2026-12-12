@@ -4,11 +4,14 @@ Notable changes to `memd` (`context-vault`).
 
 ## Unreleased
 
+- **Markdown snapshot export (`cli/memd_cli.py export`)**:
+  - Added `export <out_dir>` subcommand to `cli/memd_cli.py` exporting memories (`global/<name>.md` and `projects/<key>/<name>.md`) with YAML 1.2 frontmatter, links, and `[[wikilink]]` bodies (stdlib-only, path-traversal guarded, supports `--scope`, `--exact-scope`, `--status active|archived|pending_review|all`, and `--json`).
+
+## 2026-12-12
+
 - **Host CLI (`cli/memd_cli.py`)**:
   - Added stdlib-only host CLI with `doctor` (token permissions, `/healthz`, authenticated RPC stats, unreadable inbox warnings), `stats`, `list`, `search`, `get`, `history`, `restore`, and `rpc` subcommands (proxy-safe, never echoes tokens).
   - Added unit tests in `tests/test_cli.py` against a local loopback HTTP server and excluded `cli/` in `.dockerignore`.
-
-## 2026-12-12
 
 - **MCP tool annotations**:
   - Added explicit MCP `ToolAnnotations` (`title`, `readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) to all 13 `memd_*` tools in `memd/server.py` so MCP clients can safely identify read-only, idempotent, additive, destructive, and open-world operations.

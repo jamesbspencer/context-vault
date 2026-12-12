@@ -8,9 +8,9 @@ client-agnostic:
   Exposes all 13 `memd_*` tools and the `daydream` MCP prompt.
 - **JSON RPC (`http://127.0.0.1:7811/api/rpc`)** — Works with any model, SDK, or
   script (Ollama, Gemini API, OpenAI API, shell scripts) over plain HTTP JSON.
-  For interactive shell diagnostics, search, history, and `--json` scripting
-  without writing a wrapper, use the bundled [Host CLI](../README.md#host-cli)
-  (`cli/memd_cli.py`).
+  For interactive shell diagnostics, search, history, Markdown export, and
+  `--json` scripting without writing a wrapper, use the bundled
+  [Host CLI](../README.md#host-cli) (`cli/memd_cli.py`).
 
 **Claude Code–specific features:** `hooks/memd_hook.py` (automatic
 `SessionStart` / `UserPromptSubmit` / `SessionEnd` hooks) and reading

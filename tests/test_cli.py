@@ -7,9 +7,11 @@ import importlib.util
 import json
 import os
 import socket
+import stat
 import threading
 from pathlib import Path
 import pytest
+import yaml
 
 CLI_PATH = Path(__file__).resolve().parent.parent / "cli" / "memd_cli.py"
 
@@ -73,19 +75,33 @@ class _FakeMemdServer:
                         },
                     )
                 elif op == "list":
-                    self._send(
-                        200,
-                        {
-                            "result": [
-                                {
-                                    "scope": "global",
-                                    "type": "feedback",
-                                    "name": "use-pytest",
-                                    "description": "Always run pytest",
-                                }
-                            ]
-                        },
-                    )
+                    st = args.get("status", "active")
+                    rows = []
+                    if st == "active":
+                        rows = [
+                            {
+                                "scope": "global",
+                                "type": "feedback",
+                                "name": "use-pytest",
+                                "description": "Always run pytest",
+                            },
+                            {
+                                "scope": "project:demo",
+                                "type": "project",
+                                "name": "deploy-notes",
+                                "description": "Deploy: check migrations first",
+                            },
+                        ]
+                    elif st == "archived":
+                        rows = [
+                            {
+                                "scope": "global",
+                                "type": "reference",
+                                "name": "old-wiki",
+                                "description": "Retired wiki URL",
+                            }
+                        ]
+                    self._send(200, {"result": rows})
                 elif op == "search":
                     self._send(
                         200,
@@ -110,16 +126,21 @@ class _FakeMemdServer:
                         },
                     )
                 elif op == "get":
+                    scope = args.get("scope") or "global"
+                    name = args["name"]
                     self._send(
                         200,
                         {
                             "result": {
-                                "name": args["name"],
-                                "scope": "global",
-                                "type": "feedback",
-                                "status": "active",
-                                "description": "Always run pytest",
-                                "body": "Run pytest before PRs.",
+                                "name": name,
+                                "scope": scope,
+                                "type": "feedback" if scope == "global" else "project",
+                                "status": "archived" if name == "old-wiki" else "active",
+                                "description": 'Quote: "test" & colon',
+                                "source": "claude",
+                                "created_at": "2026-12-10T00:00:00Z",
+                                "updated_at": "2026-12-12T00:00:00Z",
+                                "body": "Run pytest before PRs.\n\nSee [[ci-checks]].",
                                 "links_to": ["global/ci-checks"],
                                 "linked_from": ["project:demo/deploy"],
                             }
@@ -334,3 +355,101 @@ def test_cli_validation_and_signal_exit_codes(tmp_path: Path, monkeypatch, capsy
 
     monkeypatch.setattr(cli, "cmd_stats", lambda _a: (_ for _ in ()).throw(KeyboardInterrupt()))
     assert cli.main(["stats"]) == 130
+
+
+def test_export_writes_valid_markdown_and_yaml_frontmatter(tmp_path: Path, monkeypatch, capsys):
+    cli = _load_cli()
+    tok = _write_token(tmp_path)
+    out_dir = tmp_path / "vault"
+    with _FakeMemdServer() as srv:
+        monkeypatch.setenv("MEMD_RPC_URL", srv.rpc_url)
+        monkeypatch.setenv("MEMD_TOKEN_FILE", str(tok))
+        rc = cli.main(["export", str(out_dir), "--status", "all", "--json"])
+    assert rc == 0
+    manifest = json.loads(capsys.readouterr().out)
+    assert manifest["count"] == 3
+    assert set(manifest["files"]) == {
+        "global/use-pytest.md",
+        "projects/demo/deploy-notes.md",
+        "global/old-wiki.md",
+    }
+
+    # Verify count_access=False was passed to get so exports don't inflate access_count
+    get_calls = [args for op, args in srv.calls if op == "get"]
+    assert get_calls and all(a.get("count_access") is False for a in get_calls)
+
+    # Verify 0o600 permissions, YAML frontmatter parsing, and wikilinks
+    exported = out_dir / "projects" / "demo" / "deploy-notes.md"
+    assert stat.S_IMODE(exported.stat().st_mode) == 0o600
+    text = exported.read_text(encoding="utf-8")
+    assert text.startswith("---\n")
+    _, fm_raw, body = text.split("---\n", 2)
+    fm = yaml.safe_load(fm_raw)
+    assert fm["name"] == "deploy-notes"
+    assert fm["scope"] == "project:demo"
+    assert fm["description"] == 'Quote: "test" & colon'
+    assert fm["links_to"] == ["global/ci-checks"]
+    assert "[[ci-checks]]" in body
+
+
+def test_export_yaml_escapes_control_and_line_separators():
+    cli = _load_cli()
+    tricky = "a\u0085---\u0085b\u009fc\u2028---\u2028d\u2029e"
+    md = cli.render_markdown(
+        {
+            "name": "tricky",
+            "scope": "global",
+            "type": "reference",
+            "status": "active",
+            "description": tricky,
+            "links_to": ["project:z/b", "global/a"],
+            "body": "",
+        }
+    )
+    assert md.endswith("---\n")
+    _, fm_raw, _ = md.split("---\n", 2)
+    fm = yaml.safe_load(fm_raw)
+    assert fm["description"] == tricky
+    assert fm["links_to"] == ["global/a", "project:z/b"]
+
+
+def test_export_rejects_unsafe_paths_symlinks_and_non_directory_target(tmp_path: Path, monkeypatch, capsys):
+    cli = _load_cli()
+    for bad_scope, bad_name in [
+        ("global", "../escape"),
+        ("global", "a/b"),
+        ("global", ".hidden"),
+        ("global", "trail."),
+        ("global", "CON"),
+        ("global", "bad:name"),
+        ("project:../etc", "ok"),
+        ("project:.git", "ok"),
+        ("unknown:foo", "ok"),
+        ("global", None),
+    ]:
+        with pytest.raises(cli.CLIError):
+            cli._export_relpath(bad_scope, bad_name)
+
+    tok = _write_token(tmp_path)
+    not_a_dir = tmp_path / "file.txt"
+    not_a_dir.write_text("hi", encoding="utf-8")
+    monkeypatch.setenv("MEMD_TOKEN_FILE", str(tok))
+    assert cli.main(["export", str(not_a_dir)]) == 1
+    assert "not a directory" in capsys.readouterr().err
+
+    # Dangling symlink out_dir rejected
+    dangling = tmp_path / "dangling"
+    dangling.symlink_to(tmp_path / "does-not-exist")
+    assert cli.main(["export", str(dangling)]) == 1
+    assert "dangling symlink" in capsys.readouterr().err
+
+    # Symlink component under out_dir rejected
+    out_dir = tmp_path / "vault_sym"
+    out_dir.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (out_dir / "global").symlink_to(outside)
+    with _FakeMemdServer() as srv:
+        monkeypatch.setenv("MEMD_RPC_URL", srv.rpc_url)
+        assert cli.main(["export", str(out_dir)]) == 1
+        assert "symlink" in capsys.readouterr().err

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Host CLI for memd: diagnostics (doctor), search, inspection, history, and restore.
+"""Host CLI for memd: diagnostics (doctor), search, inspection, history, restore, and export.
 
 Standard library only. Talks directly to memd's loopback HTTP API without using
 http_proxy, disables redirects and non-HTTP URL handlers, and reads the bearer
@@ -16,8 +16,10 @@ import argparse
 import json
 import math
 import os
+import re
 import stat
 import sys
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -355,6 +357,184 @@ def cmd_rpc(args: argparse.Namespace) -> int:
     return 0
 
 
+_WINDOWS_RESERVED = frozenset(
+    {"con", "prn", "aux", "nul"} | {f"com{i}" for i in range(1, 10)} | {f"lpt{i}" for i in range(1, 10)}
+)
+_WINDOWS_ILLEGAL = frozenset(':*?"<>|')
+_YAML_UNSAFE_RE = re.compile(r"[\x7f-\x9f\u2028\u2029]")
+
+
+def _safe_segment(value: Any, label: str) -> str:
+    if (
+        not isinstance(value, str)
+        or not value
+        or value in (".", "..")
+        or value.startswith(".")
+        or value.endswith((".", " "))
+        or "/" in value
+        or "\\" in value
+        or "\x00" in value
+        or any(ch in _WINDOWS_ILLEGAL or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+        or value.split(".", 1)[0].lower() in _WINDOWS_RESERVED
+    ):
+        raise CLIError(f"unsafe {label} for filesystem export: {value!r}")
+    return value
+
+
+def _export_relpath(scope: Any, name: Any) -> Path:
+    safe_name = _safe_segment(name, "memory name")
+    if scope == "global":
+        return Path("global") / f"{safe_name}.md"
+    if isinstance(scope, str) and scope.startswith("project:"):
+        key = _safe_segment(scope.removeprefix("project:"), "project key")
+        return Path("projects") / key / f"{safe_name}.md"
+    raise CLIError(f"unsupported scope for export: {scope!r}")
+
+
+def _yaml_scalar(value: Any) -> str:
+    raw = json.dumps(str(value), ensure_ascii=False)
+    return _YAML_UNSAFE_RE.sub(lambda m: f"\\u{ord(m.group(0)):04x}", raw)
+
+
+def render_markdown(mem: dict[str, Any]) -> str:
+    """Render a memory dict as Markdown with YAML 1.2 frontmatter (stdlib-only)."""
+    lines = ["---"]
+    for key in ("name", "scope", "type", "status", "description", "source", "created_at", "updated_at"):
+        val = mem.get(key)
+        if val is not None:
+            lines.append(f"{key}: {_yaml_scalar(val)}")
+    for list_key in ("links_to", "linked_from"):
+        items = mem.get(list_key) or []
+        if items:
+            lines.append(f"{list_key}:")
+            for item in sorted(items):
+                lines.append(f"  - {_yaml_scalar(item)}")
+    lines.append("---")
+    body = str(mem.get("body") or "").rstrip()
+    if body:
+        lines.append("")
+        lines.append(body)
+    return "\n".join(lines) + "\n"
+
+
+def _atomic_write_text(target: Path, content: str) -> None:
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="\n",
+            dir=target.parent,
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(content)
+        os.replace(tmp_path, target)
+        tmp_path = None
+    except OSError as exc:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise CLIError(f"failed to write {target}: {exc}") from None
+
+
+def _get_for_export(name: str, scope: str, *, token: str, timeout: float) -> dict[str, Any]:
+    """Fetch a memory without inflating access_count (falls back on older servers)."""
+    try:
+        mem = rpc_call("get", {"name": name, "scope": scope, "count_access": False}, token=token, timeout=timeout)
+    except CLIError as exc:
+        if "unknown arguments" in str(exc):
+            mem = rpc_call("get", {"name": name, "scope": scope}, token=token, timeout=timeout)
+        else:
+            raise
+    if not isinstance(mem, dict) or "name" not in mem or "scope" not in mem:
+        raise CLIError(f"unexpected get response for {scope}/{name}")
+    return mem
+
+
+def cmd_export(args: argparse.Namespace) -> int:
+    try:
+        raw_out = Path(args.out_dir).expanduser()
+        if raw_out.is_symlink() and not raw_out.exists():
+            raise CLIError(f"export target is a dangling symlink: {raw_out}")
+        out_root = raw_out.resolve()
+        if out_root.exists() and not out_root.is_dir():
+            raise CLIError(f"export target exists and is not a directory: {out_root}")
+    except (OSError, RuntimeError) as exc:
+        raise CLIError(f"cannot access export target {args.out_dir!r}: {exc}") from None
+
+    token = read_token()
+    statuses = ("active", "archived", "pending_review") if args.status == "all" else (args.status,)
+    items: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for st in statuses:
+        payload: dict[str, Any] = {"status": st}
+        if args.scope:
+            payload["scope"] = args.scope
+        if args.exact_scope:
+            payload["exact_scope"] = True
+        rows = rpc_call("list", payload, token=token, timeout=args.timeout) or []
+        for r in rows:
+            if not isinstance(r, dict) or "scope" not in r or "name" not in r:
+                raise CLIError("unexpected list entry from server")
+            key = (r["scope"], r["name"])
+            if key not in seen:
+                seen.add(key)
+                items.append(r)
+
+    # Fetch and validate all memories before mutating the export directory.
+    staged: list[tuple[Path, str]] = []
+    seen_folded: dict[str, str] = {}
+    for r in items:
+        mem = _get_for_export(r["name"], r["scope"], token=token, timeout=args.timeout)
+        if args.status != "all" and mem.get("status") not in statuses:
+            continue
+        rel = _export_relpath(mem["scope"], mem["name"])
+        rel_posix = rel.as_posix()
+        folded = rel_posix.casefold()
+        if folded in seen_folded:
+            raise CLIError(f"case-insensitive export path collision: {seen_folded[folded]!r} vs {rel_posix!r}")
+        seen_folded[folded] = rel_posix
+        staged.append((rel, render_markdown(mem)))
+
+    try:
+        out_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    except OSError as exc:
+        raise CLIError(f"cannot create export directory {out_root}: {exc}") from None
+
+    written: list[str] = []
+    for rel, content in staged:
+        cur = out_root
+        for part in rel.parts:
+            cur = cur / part
+            try:
+                if cur.is_symlink():
+                    raise CLIError(f"refusing to write through symlink: {cur}")
+            except OSError as exc:
+                raise CLIError(f"cannot inspect export path {cur}: {exc}") from None
+        target = (out_root / rel).resolve()
+        if not target.is_relative_to(out_root):
+            raise CLIError(f"export path escapes target directory: {rel}")
+        if target.exists() and target.is_dir():
+            raise CLIError(f"export file path is an existing directory: {target}")
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        except OSError as exc:
+            raise CLIError(f"cannot create directory {target.parent}: {exc}") from None
+        _atomic_write_text(target, content)
+        written.append(rel.as_posix())
+
+    if args.json:
+        _print_json({"out_dir": str(out_root), "count": len(written), "files": written})
+        return 0
+    print(f"Exported {len(written)} memories to {out_root}")
+    return 0
+
+
 def _positive_timeout(value: str) -> float:
     try:
         v = float(value)
@@ -418,6 +598,19 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("op", help="RPC op name (e.g., stats, doc_list, inbox_review)")
     sp.add_argument("args_json", nargs="?", default="{}", help="JSON object of arguments (default: '{}')")
     sp.set_defaults(func=cmd_rpc)
+
+    sp = sub.add_parser("export", help="Export memories to Markdown files with YAML frontmatter")
+    sp.add_argument("out_dir", help="Target directory for exported Markdown vault")
+    sp.add_argument("--scope", help="Filter by scope ('global' or 'project:<key>')")
+    sp.add_argument(
+        "--status",
+        default="active",
+        choices=("active", "archived", "pending_review", "all"),
+        help="Memory status to export (default: active)",
+    )
+    sp.add_argument("--exact-scope", action="store_true", help="Match only the given scope (do not include global)")
+    sp.add_argument("--json", action="store_true", help="Output JSON manifest of exported files")
+    sp.set_defaults(func=cmd_export)
 
     return p
 
