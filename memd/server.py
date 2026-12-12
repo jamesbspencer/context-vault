@@ -89,7 +89,7 @@ async def memd_update(
     description: str | None = None,
     body: str | None = None,
     type: MemoryType | None = None,
-    status: Literal["active", "archived"] | None = None,
+    status: Literal["active"] | None = None,
 ) -> dict:
     """Edit a memory (only the fields given). The previous version is kept in history.
 
@@ -197,6 +197,8 @@ Repeat until memd_review_inbox returns no sessions:
 3. For each fact, memd_search first. If a memory already covers it, memd_update it (give a reason);
    otherwise memd_save it with a short kebab-case name. Use the session's scope for project facts and
    'global' for user and feedback facts that apply everywhere. Link related memories with [[name]].
+   A session whose scope is 'unknown' came from a directory memd couldn't identify: ask the user which
+   project:<key> its project facts belong to before saving them; never default them to 'global'.
 4. Call memd_inbox_done with the session_ids you finished, even when a session held nothing worth keeping.
 If a result reports unreadable_sessions, tell the user once, with the error it gives, and ask whether to retry
 (after they fix the cause) or dismiss them; don't do either on your own.
@@ -291,7 +293,12 @@ async def rpc(request: Request) -> JSONResponse:
         return JSONResponse({"error": f"bad request: {exc}"}, status_code=400)
     except (psycopg.errors.DataError, psycopg.errors.IntegrityError) as exc:
         # Bad input the service didn't catch, or a conflicting concurrent write.
-        return JSONResponse({"error": f"{type(exc).__name__}: {exc}".strip()[:500]}, status_code=400)
+        # Class and SQLSTATE only: the message and its DETAIL can echo the rejected values.
+        log.info("rpc %s rejected by the database: %s", payload.get("op"), exc)
+        return JSONResponse(
+            {"error": f"database rejected the request ({type(exc).__name__}, SQLSTATE {exc.sqlstate or '?'})"},
+            status_code=400,
+        )
     except psycopg.Error as exc:
         log.exception("rpc %s failed", payload.get("op") if isinstance(payload, dict) else "?")
         return JSONResponse({"error": f"database error: {type(exc).__name__}"}, status_code=500)

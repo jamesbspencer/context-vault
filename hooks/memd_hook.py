@@ -24,6 +24,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -39,6 +40,8 @@ TOKEN_FILE = os.environ.get("MEMD_TOKEN_FILE", "/opt/memd/secrets/api_token")
 # ~/.claude/settings.json (10 / 5 / 10), with room for Python start-up.
 TIMEOUTS = {"session-start": 5, "prompt": 3, "session-end": 5}
 GIT_TIMEOUT = 1.0
+# Session end has budget to spare and its answer decides where the transcript's facts go.
+GIT_TIMEOUTS = {"session-start": GIT_TIMEOUT, "prompt": GIT_TIMEOUT, "session-end": 3.0}
 # Same rule as Memd.hook_prompt (memd/service.py): keep the two in step. Checking it here
 # saves the git call and the HTTP round trip for prompts the server would ignore anyway.
 MIN_PROMPT_CHARS = 15
@@ -53,11 +56,13 @@ CACHE_MAX = 500
 
 
 class GitUnavailable(Exception):
-    """git timed out or could not run: the answer is unknown, not negative."""
+    """git timed out or couldn't be started: the answer is unknown, not negative."""
 
 
 def _git(cwd: str, *args: str, deadline: float) -> str | None:
-    """stdout of a git command, or None when git exits non-zero (not a repo, key not set)."""
+    """stdout of a git command, or None when git exits non-zero (not a repository, config
+    key not set). Raises GitUnavailable when git doesn't answer: a timeout, or a failure to
+    start it (EMFILE, ENOMEM, …), which must not be mistaken for "not a repository"."""
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise GitUnavailable("git time budget used up")
@@ -117,21 +122,26 @@ def _save_cache(cwd: str, ident: tuple[str | None, list[str]]) -> None:
         pass
 
 
-def project_identity(cwd: str | None, timeout: float = GIT_TIMEOUT) -> tuple[str | None, list[str]]:
-    """(key, repo_ids) for `cwd`; see _identity. When git doesn't answer in time, the last
-    answer for this directory is reused, and without one no project key is sent: a guess
-    (such as the bare directory name) could land in another repository's scope."""
+def project_identity(
+    cwd: str | None, timeout: float = GIT_TIMEOUT, update_cache: bool = False
+) -> tuple[str | None, list[str], bool]:
+    """(key, repo_ids, unknown) for `cwd`; see _identity. When git doesn't answer in time, the
+    last answer for this directory is reused; without one, no project key is sent and
+    `unknown` is True: a guess (such as the bare directory name) could land in another
+    repository's scope. The cache is written only when update_cache is set (session start),
+    to keep the per-prompt path to one small read at most."""
     if not cwd:
-        return None, []
+        return None, [], False
     try:
-        ident = _identity(cwd, timeout)
+        key, ids = _identity(cwd, timeout)
     except GitUnavailable:
         cached = _load_cache().get(cwd)
         if isinstance(cached, list) and len(cached) == 2 and isinstance(cached[1], list):
-            return cached[0], cached[1]
-        return None, []
-    _save_cache(cwd, ident)
-    return ident
+            return cached[0], cached[1], False
+        return None, [], True
+    if update_cache:
+        _save_cache(cwd, (key, ids))
+    return key, ids, False
 
 
 def _identity(cwd: str, timeout: float) -> tuple[str | None, list[str]]:
@@ -147,14 +157,23 @@ def _identity(cwd: str, timeout: float) -> tuple[str | None, list[str]]:
     """
     deadline = time.monotonic() + timeout
     path = Path(cwd)
-    out = _git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir", "--show-toplevel", deadline=deadline)
+    if shutil.which("git") is None:  # no git at all: nothing is a repository
+        out = None
+    else:
+        out = _git(cwd, "rev-parse", "--show-toplevel", "--git-common-dir", deadline=deadline)
     if out is None:  # not a git repository: the directory is the project
         config = ""
     else:
-        common, top = (out.splitlines() + ["", ""])[:2]
-        # <repo>/.git is the usual layout; anything else (submodules, unusual GIT_DIRs)
-        # falls back to the work tree's own top level.
-        path = Path(common).parent if Path(common).name == ".git" else Path(top or cwd)
+        top, common = (out.splitlines() + ["", ""])[:2]
+        top = top or cwd
+        common_path = Path(common)
+        if not common_path.is_absolute():
+            # Relative to cwd (git >= 2.13) or to the top level (older git); one call either way.
+            common_path = Path(cwd, common) if Path(cwd, common).is_dir() else Path(top, common)
+        common_path = common_path.resolve()
+        # <repo>/.git is the usual layout (linked worktrees share it); anything else
+        # (submodules, unusual GIT_DIRs) falls back to the work tree's own top level.
+        path = common_path.parent if common_path.name == ".git" else Path(top)
         config = _git(cwd, "config", "--get-regexp", r"^(remote\.origin\.url|memd\.key)$", deadline=deadline) or ""
     if path in (Path.home(), Path("/")):
         return None, []
@@ -237,9 +256,14 @@ def main(event: str, payload: dict, deadline: float) -> None:
     if event == "session-end" and not (session_id and transcript):
         return
 
-    key, repo_ids = project_identity(payload.get("cwd"), min(GIT_TIMEOUT, deadline - time.monotonic()))
+    key, repo_ids, unknown = project_identity(
+        payload.get("cwd"), min(GIT_TIMEOUTS[event], deadline - time.monotonic() - 0.5),
+        update_cache=event == "session-start",
+    )
     base = {"project_key": key, "session_id": session_id}
-    newer = {"repo_ids": repo_ids}
+    # scope_unknown tells memd that "no key" means "couldn't tell", not "not a project": recall
+    # then stays in global scope and a queued session is marked for daydream to ask about.
+    newer = {"repo_ids": repo_ids, **({"scope_unknown": True} if unknown else {})}
 
     if event == "session-start":
         emit_context(event, rpc("hook_session_start", base, deadline, {**newer, "source": payload.get("source")}))
@@ -292,5 +316,12 @@ if __name__ == "__main__":
         run(sys.argv[1])
     except Exception as exc:  # fail open: memd must never block Claude Code
         _fail(sys.argv[1], f"memd hook ({sys.argv[1]}) skipped: {type(exc).__name__}: {str(exc)[:200]}")
-    sys.stdout.flush()
+    # Let a worker that is mid-print finish (briefly), then stop any later output. Never wait
+    # indefinitely: a worker stuck writing to a full pipe must not keep the hook alive.
+    if _out_lock.acquire(timeout=0.5):
+        _finished = True
+        try:
+            sys.stdout.flush()
+        except Exception:
+            pass
     os._exit(0)  # don't wait for a worker thread still stuck on the network

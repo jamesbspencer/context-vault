@@ -40,9 +40,11 @@ _NOT_A_PAGE = re.compile(
     r"exe|msi|dmg|pkg|deb|rpm|apk|iso|img|bin|mp3|mp4|m4a|wav|ogg|webm|mov|avi|woff2?|ttf|otf|eot)$",
     re.I,
 )
-# Last path segments that are documents rather than directories. Anything else, including
-# versioned directories such as /v2.15 or /python3.12, is treated as a directory.
-_FILE_PAGE = re.compile(r"\.(s?html?|xhtml|php\d?|aspx?|jspx?|cgi|md|txt|rst)$", re.I)
+# Last path segments that are web pages rather than directories: only extensions that are
+# unambiguous page names. Anything else is a directory (/v2.15, /3.x, /node.js, /discord.py).
+# A non-page file such as /app/page.do then has nothing below it, and ingest_url's
+# "look one level up" step finds its siblings; a PDF has no links to follow anyway.
+_FILE_PAGE = re.compile(r"\.(s?html?|xhtml|php\d?|aspx?|jspx?|md|txt|rst)$", re.I)
 
 
 def subpage_base(url: str) -> str:

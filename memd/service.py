@@ -5,7 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import re
+import time
 import uuid
 from collections import Counter
 from datetime import datetime, timezone
@@ -25,6 +27,11 @@ from .search import CANDIDATES, SIM_WEIGHT, Hit, boost, rrf, scope_filter, tsque
 log = logging.getLogger(__name__)
 
 TYPES = ("user", "feedback", "project", "reference")
+MEMORY_STATUSES = ("active", "archived", "pending_review")  # enum memory_status
+DOC_STATUSES = ("active", "archived")  # enum doc_status
+PROMPT_MAX_CHARS = 2000  # of a prompt embedded for recall; hooks/memd_hook.py sends no more
+RECALL_DOC_CHARS = 2000  # of a document chunk shown in recall
+KEY_MEMO_TTL = 60.0  # seconds; lets hand edits of project_keys take effect without a restart
 _REPO_ID = re.compile(r"^[0-9a-f]{16,64}$")
 _SCOPE = re.compile(r"^(global|project:[A-Za-z0-9._-]{1,200})$")
 _LINK = re.compile(r"\[\[([A-Za-z0-9_ -]{1,100})\]\]")
@@ -104,7 +111,7 @@ class Memd:
         self.s = settings
         self.pool = pool
         self.embedder = embedder
-        self._key_memo: dict[tuple[str, tuple[str, ...]], str] = {}
+        self._key_memo: dict[tuple[str, tuple[str, ...]], tuple[float, str]] = {}
 
     # ── embeddings (CPU-bound: off the event loop) ─────────────────────────
     async def _embed_query(self, text: str) -> np.ndarray:
@@ -256,8 +263,8 @@ class Memd:
     ) -> dict[str, Any]:
         if type is not None and type not in TYPES:
             raise MemdError(f"type must be one of {', '.join(TYPES)}")
-        if status is not None and status not in ("active", "archived", "pending_review"):
-            raise MemdError("status must be active, archived or pending_review")
+        if status is not None and status not in MEMORY_STATUSES:
+            raise MemdError(f"status must be one of {', '.join(MEMORY_STATUSES)}")
         # Embed without holding a connection, then apply under a row lock. If the memory changed
         # meanwhile (a concurrent update), start over from the new version so no edit is lost.
         for _attempt in range(3):
@@ -300,8 +307,8 @@ class Memd:
     async def list(
         self, scope: str | None = None, type: str | None = None, status: str = "active", exact_scope: bool = False
     ) -> list[dict[str, Any]]:
-        if status not in ("active", "archived", "pending_review"):
-            raise MemdError("status must be active, archived or pending_review")
+        if status not in MEMORY_STATUSES:
+            raise MemdError(f"status must be one of {', '.join(MEMORY_STATUSES)}")
         conds, args = ["status = %s::memory_status"], [status]
         if scope:
             check_scope(scope)
@@ -510,8 +517,9 @@ class Memd:
             raise MemdError("repo_ids must be a list of 16-64 hex character ids")
         repo_ids = list(dict.fromkeys(repo_ids))[:4]
         memo_key = (project_key, tuple(repo_ids))
-        if memo_key in self._key_memo:  # registrations only ever add rows, so a result stays valid
-            return self._key_memo[memo_key]
+        memo = self._key_memo.get(memo_key)
+        if memo and time.monotonic() - memo[0] < KEY_MEMO_TTL:  # saves the registry round trip per prompt
+            return memo[1]
         async with conn.transaction():
             # Serialise registrations of one name, so two new repositories can't both take it.
             await conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (project_key,))
@@ -532,7 +540,7 @@ class Memd:
                     )
         if len(self._key_memo) > 2000:
             self._key_memo.clear()
-        self._key_memo[memo_key] = key
+        self._key_memo[memo_key] = (time.monotonic(), key)
         return key
 
     async def _key_note(self, conn, requested: str | None, key: str | None) -> str | None:
@@ -575,6 +583,7 @@ class Memd:
         session_id: str | None = None,
         repo_ids: list[str] | None = None,
         source: str | None = None,
+        scope_unknown: bool = False,
     ) -> str:
         async with self.pool.connection() as conn:
             requested = project_key
@@ -608,6 +617,11 @@ class Memd:
         lines = ["<memd-context>"]
         if scope:
             lines.append(f"memd scope for this project: {scope}  (pass it as `scope` when saving project memories)")
+        elif scope_unknown:
+            lines.append(
+                "memd couldn't determine this project's scope (git was too slow to answer). Search without a scope, "
+                "and ask the user which scope to use before saving project memories."
+            )
         else:
             lines.append("memd: no project scope for this directory; save memories with scope 'global'.")
         if key_note:
@@ -635,14 +649,20 @@ class Memd:
         return text
 
     async def hook_prompt(
-        self, prompt: str, project_key: str | None, session_id: str | None, repo_ids: list[str] | None = None
+        self,
+        prompt: str,
+        project_key: str | None,
+        session_id: str | None,
+        repo_ids: list[str] | None = None,
+        scope_unknown: bool = False,
     ) -> str:
         prompt = (prompt or "").strip()
         # hooks/memd_hook.py applies the same rule (MIN_PROMPT_CHARS) before calling: keep in step.
         if len(prompt) < 15 or prompt.startswith("/"):
             return ""
         # Embed before taking a connection, then do everything on one connection.
-        qvec = await self._embed_query(prompt[:2000])
+        prompt = prompt[:PROMPT_MAX_CHARS]
+        qvec = await self._embed_query(prompt)
         async with self.pool.connection() as conn:
             project_key = await self._resolve_key(conn, project_key, repo_ids)
             exclude: set[str] = set()
@@ -651,9 +671,11 @@ class Memd:
                     await conn.execute("SELECT item_id::text AS id FROM session_injections WHERE session_id=%s", (session_id,))
                 ).fetchall()
                 exclude = {r["id"] for r in rows}
-            scope = f"project:{project_key}" if project_key else None
+            # No key normally means "not in a project" (search everything); when the hook couldn't
+            # tell, stay in global scope so another repository's project memories don't leak in.
+            scope = f"project:{project_key}" if project_key else ("global" if scope_unknown else None)
             hits = await self._search(
-                prompt[:2000],
+                prompt,
                 scope,
                 ("memory", "doc"),
                 k=10,
@@ -677,7 +699,7 @@ class Memd:
                     body = r["body"] if len(r["body"]) <= 1200 else r["body"][:1200] + " …"
                     part = f"[{r['type']}] {r['name']} ({r['scope']}): {r['description'][:500]}\n{body}"
                 else:
-                    text = r["text"] if len(r["text"]) <= 2000 else r["text"][:2000] + " …"
+                    text = r["text"] if len(r["text"]) <= RECALL_DOC_CHARS else r["text"][:RECALL_DOC_CHARS] + " …"
                     part = ingest.wrap_untrusted(r["final_url"], r["title"], r["heading_path"], text)
                 # Leave out a part that doesn't fit rather than cutting it: a cut could drop the
                 # closing tag that marks where untrusted text ends.
@@ -704,6 +726,7 @@ class Memd:
         transcript_path: str,
         project_key: str | None = None,
         repo_ids: list[str] | None = None,
+        scope_unknown: bool = False,
     ) -> dict[str, Any]:
         if not session_id or not transcript_path:
             raise MemdError("session_id and transcript_path are required")
@@ -712,11 +735,12 @@ class Memd:
         async with self.pool.connection() as conn:
             project_key = await self._resolve_key(conn, project_key, repo_ids)
             await conn.execute(
-                "INSERT INTO inbox (session_id, transcript_path, project_key) VALUES (%s, %s, %s) "
+                "INSERT INTO inbox (session_id, transcript_path, project_key, scope_unknown) VALUES (%s, %s, %s, %s) "
                 "ON CONFLICT (session_id) DO UPDATE SET transcript_path = EXCLUDED.transcript_path, "
-                "project_key = COALESCE(EXCLUDED.project_key, inbox.project_key), queued_at = now(), reviewed_at = NULL, "
-                "unreadable_at = NULL, last_error = NULL",
-                (session_id, transcript_path, project_key),
+                "project_key = COALESCE(EXCLUDED.project_key, inbox.project_key), "
+                "scope_unknown = (EXCLUDED.project_key IS NULL AND (EXCLUDED.scope_unknown OR inbox.scope_unknown)), "
+                "queued_at = now(), reviewed_at = NULL, unreadable_at = NULL, last_error = NULL",
+                (session_id, transcript_path, project_key, bool(scope_unknown and not project_key)),
             )
         return {"status": "queued", "session_id": session_id}
 
@@ -735,7 +759,6 @@ class Memd:
     ) -> dict[str, Any]:
         items: list[dict[str, Any]] = []
         skipped = 0
-        missing = 0
         async with self.pool.connection() as conn:
             if dismiss_unreadable:
                 await conn.execute(
@@ -750,7 +773,7 @@ class Memd:
             while len(items) < limit:
                 rows = await (
                     await conn.execute(
-                        "SELECT session_id, transcript_path, project_key, queued_at FROM inbox "
+                        "SELECT session_id, transcript_path, project_key, scope_unknown, queued_at FROM inbox "
                         "WHERE reviewed_at IS NULL AND unreadable_at IS NULL AND NOT (session_id = ANY(%s)) "
                         "ORDER BY queued_at LIMIT 50",
                         ([i["session_id"] for i in items],),
@@ -763,17 +786,10 @@ class Memd:
                         break
                     try:
                         text = await anyio.to_thread.run_sync(self._read_transcript, r["transcript_path"], max_chars)
-                    except FileNotFoundError as exc:
-                        # The transcript is gone (Claude Code prunes old ones): nothing to retry.
-                        await conn.execute(
-                            "UPDATE inbox SET reviewed_at = now(), last_error = %s WHERE session_id = %s",
-                            (f"FileNotFoundError: {exc}"[:500], r["session_id"]),
-                        )
-                        missing += 1
-                        continue
                     except (OSError, ValueError) as exc:  # inbox.TranscriptPathError is a ValueError
-                        # Not the session's fault (usually the transcripts mount or MEMD_HOST_TRANSCRIPTS_DIR):
-                        # park it with the reason instead of dropping it.
+                        # Never drop a session on a guess: a missing file may be pruned or may be a
+                        # wrong mount or MEMD_HOST_TRANSCRIPTS_DIR. Park it with the reason; the
+                        # user retries after a fix or dismisses (memd_review_inbox).
                         log.warning("inbox %s unreadable: %s", r["session_id"], exc)
                         await conn.execute(
                             "UPDATE inbox SET unreadable_at = now(), last_error = %s WHERE session_id = %s",
@@ -787,7 +803,10 @@ class Memd:
                     items.append(
                         {
                             "session_id": r["session_id"],
-                            "scope": f"project:{r['project_key']}" if r["project_key"] else "global",
+                            "scope": (
+                                f"project:{r['project_key']}" if r["project_key"]
+                                else "unknown" if r["scope_unknown"] else "global"
+                            ),
                             "queued_at": _iso(r["queued_at"]),
                             "transcript": text,
                         }
@@ -802,7 +821,6 @@ class Memd:
         out: dict[str, Any] = {
             "sessions": items,
             "auto_skipped_short_sessions": skipped,
-            "skipped_missing_transcripts": missing,
             "pending_after_these": max(0, counts["pending"] - len(items)),
             "next_step": "Extract durable user/feedback/project/reference facts, save or update them, then call memd_inbox_done with these session_ids.",
         }
@@ -810,8 +828,8 @@ class Memd:
             out["unreadable_sessions"] = counts["unreadable"]
             out["unreadable_examples"] = [dict(e) for e in examples]
             out["unreadable_hint"] = (
-                "These transcripts could not be read and are parked, not lost. Tell the user (usually the "
-                "transcripts mount or MEMD_HOST_TRANSCRIPTS_DIR is wrong). After a fix, call "
+                "These transcripts could not be read and are parked, not lost. Tell the user: the files may "
+                "have been deleted, or the transcripts mount or MEMD_HOST_TRANSCRIPTS_DIR may be wrong. After a fix, call "
                 "memd_review_inbox(retry_unreadable=true); if the user doesn't want them, "
                 "memd_review_inbox(dismiss_unreadable=true)."
             )
@@ -868,6 +886,7 @@ class Memd:
         # Breadth-first, one level at a time; pages within a level are fetched and embedded
         # concurrently (bounded), since one slow host would otherwise serialise the whole crawl.
         limiter = anyio.CapacityLimiter(CRAWL_CONCURRENCY)
+        reported: dict[str, int | None] = {root["url"]: None}  # final URL -> index in pages
         level_links = list(links) if depth else []
         for level in range(1, depth + 1):
             batch: list[str] = []
@@ -876,7 +895,7 @@ class Memd:
                     link = ingest.normalize_url(link)
                 except ingest.IngestError:
                     continue
-                if link in seen or not ingest.is_subpage(link, base):
+                if link in seen or link in reported or not ingest.is_subpage(link, base):
                     continue
                 seen.add(link)
                 if len(pages) + len(failed) + len(batch) >= max_pages:
@@ -906,16 +925,26 @@ class Memd:
                     failed.append({"url": link, "error": f"{str(res) or type(res).__name__}"[:300]})
                     continue
                 page, sub = res
-                seen.add(page["url"])
+                entry = {"title": page["title"], "url": page["url"], "status": page["status"], "chunks": page["chunks"]}
+                if page["url"] in reported:
+                    # Another link in this crawl redirected to the same page. Report it once,
+                    # with the status of the run that stored it.
+                    idx = reported[page["url"]]
+                    if idx is not None and pages[idx]["status"] == "unchanged" and page["status"] != "unchanged":
+                        counts[pages[idx]["status"]] -= 1
+                        counts[page["status"]] += 1
+                        pages[idx] = entry
+                    continue
+                reported[page["url"]] = len(pages)
                 counts[page["status"]] += 1
-                pages.append({"title": page["title"], "url": page["url"], "status": page["status"], "chunks": page["chunks"]})
+                pages.append(entry)
                 level_links.extend(sub)
         root["subpages"] = {
             "under": base,
             "depth": depth,
             "limit": max_pages,
             "count": len(pages),
-            "by_status": dict(counts),
+            "by_status": {k: v for k, v in counts.items() if v},
             "failed": failed,
             "not_followed_over_limit": over_limit,
             "pages": pages,
@@ -951,7 +980,8 @@ class Memd:
                 await conn.execute(
                     "SELECT id, title, final_url, etag, last_modified, content_hash, content_type, links, "
                     "status::text AS status, (SELECT count(*) FROM chunks c WHERE c.document_id = d.id) AS nchunks "
-                    "FROM documents d WHERE (url = %s OR final_url = %s) AND scope = %s LIMIT 1",
+                    "FROM documents d WHERE (url = %s OR final_url = %s) AND scope = %s "
+                    "ORDER BY (status = 'active') DESC, fetched_at DESC LIMIT 1",
                     (url, url, scope),
                 )
             ).fetchone()
@@ -1030,20 +1060,30 @@ class Memd:
         try:
             doc_id, status = await self._store_document(existing, meta, url, scope, tags, note, parent_id, chunks, embs)
         except psycopg.errors.UniqueViolation:
-            # Another concurrent ingest (two sub-page links that redirect to the same page)
-            # stored this page first: report it rather than failing.
+            # Another document already holds final_url: a concurrent ingest stored the page first
+            # (two links redirecting to it), or this document's URL now redirects to a page that
+            # is ingested as another document.
             async with self.pool.connection() as conn:
-                row = await (await conn.execute(
+                other = await (await conn.execute(
                     "SELECT id, (SELECT count(*) FROM chunks c WHERE c.document_id = d.id) AS nchunks "
                     "FROM documents d WHERE final_url = %s AND scope = %s",
                     (final_url, scope),
                 )).fetchone()
-            if not row:
-                raise
-            return {
-                "status": "unchanged", "document_id": str(row["id"]), "title": title,
-                "url": final_url, "chunks": row["nchunks"],
-            }, links
+                if not other:
+                    raise
+                if existing and existing["id"] != other["id"]:
+                    # The old copy is superseded: archive it so search and recall don't serve its
+                    # stale chunks, and so the next ingest of its URL lands on the other document.
+                    await conn.execute(
+                        "UPDATE documents SET status='archived' WHERE id = %s", (existing["id"],)
+                    )
+            out = {
+                "status": "redirected" if existing else "unchanged",
+                "document_id": str(other["id"]), "title": title, "url": final_url, "chunks": other["nchunks"],
+            }
+            if existing:
+                out["hint"] = f"{url} now resolves to {final_url}, which is ingested as this document; the old copy was archived."
+            return out, links
         return {
             "status": status,
             "document_id": str(doc_id),
@@ -1136,8 +1176,8 @@ class Memd:
         }
 
     async def doc_list(self, scope: str | None = None, tag: str | None = None, status: str = "active") -> list[dict[str, Any]]:
-        if status not in ("active", "archived"):
-            raise MemdError("status must be active or archived")
+        if status not in DOC_STATUSES:
+            raise MemdError(f"status must be one of {', '.join(DOC_STATUSES)}")
         conds, args = ["d.status = %s::doc_status"], [status]
         if scope:
             check_scope(scope)
@@ -1187,9 +1227,8 @@ class Memd:
                     "(SELECT count(*) FROM memories WHERE status='archived') AS archived, "
                     "(SELECT count(*) FROM documents WHERE status='active') AS documents, "
                     "(SELECT count(*) FROM chunks) AS chunks, "
-                    "(SELECT count(*) FROM inbox WHERE reviewed_at IS NULL AND unreadable_at IS NULL) AS inbox_pending, "
-                    "(SELECT count(*) FROM inbox WHERE reviewed_at IS NULL AND unreadable_at IS NOT NULL) AS inbox_unreadable, "
                     "(SELECT max(version) FROM schema_migrations) AS schema"
                 )
             ).fetchone()
-        return dict(row)
+            counts = await _inbox_counts(conn)
+        return {**row, "inbox_pending": counts["pending"], "inbox_unreadable": counts["unreadable"]}

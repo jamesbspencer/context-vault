@@ -48,18 +48,31 @@ _warned_iterative = False
 
 
 async def _configure(conn: AsyncConnection) -> None:
+    global _warned_iterative
     await register_vector_async(conn)
     conn.row_factory = dict_row
     # Scope and status filters are applied after the HNSW scan; without iterative scans a
-    # filtered query can get back far fewer than LIMIT rows, or none (pgvector >= 0.8).
-    try:
-        await conn.execute("SET hnsw.iterative_scan = strict_order")
-    except psycopg.Error as exc:  # pgvector < 0.8: plain (non-iterative) scans still work
-        await conn.rollback()
-        global _warned_iterative
-        if not _warned_iterative:
-            log.warning("hnsw.iterative_scan unavailable (needs pgvector >= 0.8): %s", exc)
-            _warned_iterative = True
+    # filtered query can get back far fewer than LIMIT rows, or none. They need pgvector 0.8,
+    # and an older version accepts the SET as a placeholder without error, so check the
+    # version on each new connection and fall back to plain scans if the SET fails anyway.
+    # default_version is what the server's installed pgvector files provide (the image); the
+    # SQL-level extversion only changes on ALTER EXTENSION UPDATE, which nothing runs.
+    row = await (await conn.execute(
+        "SELECT default_version AS extversion FROM pg_available_extensions WHERE name = 'vector'"
+    )).fetchone()
+    version = tuple(int(p) for p in row["extversion"].split(".")[:2] if p.isdigit()) if row else ()
+    reason = None
+    if version >= (0, 8):
+        try:
+            await conn.execute("SET hnsw.iterative_scan = strict_order")
+        except psycopg.Error as exc:
+            await conn.rollback()
+            reason = str(exc)
+    else:
+        reason = f"pgvector {row['extversion'] if row else '?'} (needs 0.8)"
+    if reason and not _warned_iterative:
+        log.warning("no iterative HNSW scans; filtered searches may return fewer rows: %s", reason)
+        _warned_iterative = True
     await conn.commit()
 
 

@@ -138,7 +138,8 @@ checkout's path, so memd can tell apart repositories with the same name: the fir
 registered keeps the plain key, and later ones get `<name>-<8 hex chars>`, with a note at
 session start explaining how to link them back (table `project_keys`). A repository whose
 remote changes, or whose checkout moves, keeps its key through whichever hash is unchanged. If git doesn't answer in time, the hook reuses the last key it resolved for that directory
-(`~/.cache/memd/identity.json`), or sends none. The hook reads the token from `/opt/memd/secrets/api_token`
+(`~/.cache/memd/identity.json`); without one, it tells memd the scope is unknown, so recall stays
+in global scope and a queued session is marked for daydream to ask about. The hook reads the token from `/opt/memd/secrets/api_token`
 (override with `MEMD_TOKEN_FILE`, and the endpoint with `MEMD_RPC_URL`) and never uses
 an `http_proxy`. If memd is unreachable, it fails open: it exits 0 with a one-line note
 on stderr, and at session start it also tells the session in a `<memd-status>` block.
@@ -183,7 +184,7 @@ client when it connects.
 |------|---------|
 | `memd_search`, `memd_get`, `memd_list` | Find and read memories (search also covers document chunks) |
 | `memd_save`, `memd_update`, `memd_forget` | Create, edit (with history; `status=active` revives an archived one) and archive memories |
-| `memd_review_inbox`, `memd_inbox_done` | Review queued session transcripts. Transcripts memd can't read are parked with the error, not dropped; `memd_review_inbox(retry_unreadable=true)` requeues them after a fix and `dismiss_unreadable=true` drops them. Transcripts that no longer exist are skipped |
+| `memd_review_inbox`, `memd_inbox_done` | Review queued session transcripts. Transcripts memd can't read are parked with the error, not dropped; `memd_review_inbox(retry_unreadable=true)` requeues them after a fix and `dismiss_unreadable=true` drops them |
 | `memd_ingest_url` | Ingest a page or PDF and its sub-pages |
 | `memd_doc_search`, `memd_doc_get`, `memd_doc_list`, `memd_doc_forget` | Work with ingested documents |
 
