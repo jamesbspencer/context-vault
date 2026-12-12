@@ -7,9 +7,13 @@ fetcher (`memd_fetch/`) and pgvector storage, run with Docker Compose from
 ## Project conventions
 
 - Personal project, not tracked in Jira: branches are `feature/<slug>`, commits
-  are `<type>(memd): <subject>` with a body explaining why. The global rules
-  still apply: GPG-signed commits, and no commit, push or PR without explicit
-  approval for that step.
+  are `<type>(memd): <subject>` with a body explaining why. No commit, push or
+  PR without explicit approval for that step.
+- The repo is public (`github.com/jamesbspencer/context-vault`). Commits here
+  are **unsigned** by the user's decision (2026-12-12), an exception to the
+  global GPG rule, and use the GitHub no-reply email set in the repo's local
+  git config. Don't re-enable signing or commit with the work email, and keep
+  work identifiers and workstation details out of commits and docs.
 - `deploy/compose.yaml` is the source of `/opt/memd/compose.yaml`. Edit the repo
   copy, then install it with `install -m 640 deploy/compose.yaml /opt/memd/compose.yaml`.
   Never leave changes only in `/opt/memd`; that's how the original was lost.

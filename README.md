@@ -143,16 +143,17 @@ remote changes, or whose checkout moves, keeps its key through whichever hash is
 an `http_proxy`. If memd is unreachable, it fails open: it exits 0 with a one-line note
 on stderr, and at session start it also tells the session in a `<memd-status>` block.
 
-Add to `~/.claude/settings.json`, merging with any existing `hooks`:
+Add to `~/.claude/settings.json`, merging with any existing `hooks`. Replace
+`/path/to/checkout` with the absolute path of your clone of this repository:
 
 ```json
 "hooks": {
   "SessionStart":     [{"hooks": [{"type": "command", "timeout": 10,
-                         "command": "python3 /home/jspencer/buckets/memd/hooks/memd_hook.py session-start"}]}],
+                         "command": "python3 /path/to/checkout/hooks/memd_hook.py session-start"}]}],
   "UserPromptSubmit": [{"hooks": [{"type": "command", "timeout": 5,
-                         "command": "python3 /home/jspencer/buckets/memd/hooks/memd_hook.py prompt"}]}],
+                         "command": "python3 /path/to/checkout/hooks/memd_hook.py prompt"}]}],
   "SessionEnd":       [{"hooks": [{"type": "command", "timeout": 10,
-                         "command": "python3 /home/jspencer/buckets/memd/hooks/memd_hook.py session-end"}]}]
+                         "command": "python3 /path/to/checkout/hooks/memd_hook.py session-end"}]}]
 }
 ```
 
