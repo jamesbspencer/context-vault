@@ -64,6 +64,8 @@ docs/
 Dockerfile            memd image
 Dockerfile.fetch      memd-fetch image
 .dockerignore         Docker build context exclusions
+pyproject.toml        ruff lint and pytest configuration
+.github/workflows/    GitHub Actions PR lint and unit test workflow
 deploy/compose.yaml   source of /opt/memd/compose.yaml
 fetch.yaml.example    memd-fetch address policy template
 AGENTS.md             instructions for coding agents working in this repo

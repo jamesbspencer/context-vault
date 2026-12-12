@@ -7,7 +7,7 @@ import hmac
 import inspect
 import json
 import logging
-from typing import Any, Literal
+from typing import Literal
 
 import anyio
 import psycopg

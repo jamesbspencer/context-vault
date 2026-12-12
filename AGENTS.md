@@ -41,9 +41,12 @@ curl -s http://127.0.0.1:7811/healthz
 - To exercise the API, POST to `/api/rpc` (`{"op": "...", "args": {...}}`) or
   `/mcp` with `Authorization: Bearer $(cat /opt/memd/secrets/api_token)`.
   Read the token into a variable; never echo or log it.
-- **Unit tests** live in `tests/` (`PYTHONPATH=. pytest`, no database or ONNX
-  model required). `MEMD_EMBEDDER=fake` provides deterministic embeddings for
-  writing additional tests.
+- **Lint & unit tests**: `ruff check .` (configured in `pyproject.toml`) and
+  `pytest` (`tests/`, no database or ONNX model required). Both run
+  automatically on pull requests and pushes to `main` via
+  `.github/workflows/ci.yml` alongside Compose/YAML and markdown link checks.
+  `MEMD_EMBEDDER=fake` provides deterministic embeddings for writing additional
+  tests.
 - Python is 3.12 in the images. If `/tmp` is mounted `noexec`, place any local
   venv under `~/.venvs/memd`.
 

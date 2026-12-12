@@ -98,7 +98,7 @@ async def fetch(
     try:
         data = resp.json()
     except ValueError:
-        raise IngestError(f"memd-fetch returned HTTP {resp.status_code} with no JSON body")
+        raise IngestError(f"memd-fetch returned HTTP {resp.status_code} with no JSON body") from None
     if resp.status_code != 200:
         raise IngestError(f"{data.get('code', 'fetch_failed')}: {data.get('error', 'unknown error')}")
     return data

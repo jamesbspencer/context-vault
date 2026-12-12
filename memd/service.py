@@ -5,12 +5,11 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import os
 import re
 import time
 import uuid
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any
 
 import anyio
@@ -925,23 +924,23 @@ class Memd:
                 batch.append(link)
             results: list[Any] = [None] * len(batch)
 
-            async def one(i: int, link: str, want_links: bool) -> None:
+            async def one(i: int, link: str, want_links: bool, out: list[Any]) -> None:
                 async with limiter:
                     try:
-                        results[i] = await self._ingest_one(
+                        out[i] = await self._ingest_one(
                             link, scope, tags, None, refresh, parent_id=root["document_id"], want_links=want_links
                         )
                     except MemdError as exc:
-                        results[i] = exc
+                        out[i] = exc
                     except Exception as exc:  # one bad page must not abort the others
                         log.exception("sub-page %s failed", link)
-                        results[i] = exc
+                        out[i] = exc
 
             async with anyio.create_task_group() as tg:
                 for i, link in enumerate(batch):
-                    tg.start_soon(one, i, link, level < depth)
+                    tg.start_soon(one, i, link, level < depth, results)
             level_links = []
-            for link, res in zip(batch, results):
+            for link, res in zip(batch, results, strict=True):
                 if isinstance(res, BaseException):
                     failed.append({"url": link, "error": f"{str(res) or type(res).__name__}"[:300]})
                     continue
@@ -1151,7 +1150,7 @@ class Memd:
             async with conn.cursor() as cur:
                 await cur.executemany(
                     "INSERT INTO chunks (document_id, ord, heading_path, text, embedding) VALUES (%s, %s, %s, %s, %s)",
-                    [(doc_id, i, c.heading_path, c.text, e) for i, (c, e) in enumerate(zip(chunks, embs))],
+                    [(doc_id, i, c.heading_path, c.text, e) for i, (c, e) in enumerate(zip(chunks, embs, strict=True))],
                 )
         return doc_id, status
 
