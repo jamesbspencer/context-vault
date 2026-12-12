@@ -24,6 +24,7 @@ fetch.yaml.example
 *.md
 LICENSE
 docs/
+cli/
 hooks/
 deploy/
 tests/

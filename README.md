@@ -55,6 +55,8 @@ memd/                 MCP server package (server.py: tools and HTTP app; service
   requirements.txt    direct dependencies
   constraints.txt     full pinned dependency set
 memd_fetch/           URL fetcher service (policy.py: address policy)
+cli/
+  memd_cli.py         host CLI (doctor, stats, search, get, list, history, restore, rpc; stdlib only)
 hooks/
   memd_hook.py        Claude Code lifecycle hook script (stdlib only)
 tests/                unit test suite (pytest, no DB or model required)
@@ -185,6 +187,30 @@ override them, as do `MEMD_CRAWL_DEPTH` and `MEMD_CRAWL_MAX_PAGES`. The result
 reports `subpages.count`, the sub-pages that failed, and
 `not_followed_over_limit` (matching links skipped because of the limit). Pages
 already ingested are skipped unless `refresh=true`.
+
+### Host CLI
+
+`cli/memd_cli.py` (standard library only, bypasses `http_proxy`, never echoes
+the token) wraps `/healthz` and `/api/rpc` for local diagnostics and
+administration:
+
+```bash
+python3 cli/memd_cli.py doctor                      # check token perms, /healthz, auth & inbox
+python3 cli/memd_cli.py stats                       # memory, doc, and inbox counts
+python3 cli/memd_cli.py search "pgvector" -k 5      # hybrid search
+python3 cli/memd_cli.py list --scope global         # list memories
+python3 cli/memd_cli.py get <name>                  # print full memory & links
+python3 cli/memd_cli.py history <name>              # view version history
+python3 cli/memd_cli.py restore <name> <version>    # restore a prior version
+python3 cli/memd_cli.py rpc doc_list '{}'           # call any RPC op
+```
+
+Every subcommand except `doctor` and `rpc` accepts `--json` for scripting; pass
+`--timeout <seconds>` before the subcommand to override the 10 s default, and
+run `python3 cli/memd_cli.py <cmd> --help` for filter flags (`--scope`,
+`--type`, `--status`, `--exact-scope`). `cli/memd_cli.py` is executable and can
+be symlinked onto `PATH` (e.g., `~/.local/bin/memd`). Override the endpoint or
+token path with `MEMD_RPC_URL` and `MEMD_TOKEN_FILE`.
 
 ### RPC API
 

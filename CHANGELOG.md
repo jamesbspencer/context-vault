@@ -4,10 +4,14 @@ Notable changes to `memd` (`context-vault`).
 
 ## Unreleased
 
-- **MCP tool annotations**:
-  - Added explicit MCP `ToolAnnotations` (`title`, `readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) to all 13 `memd_*` tools in `memd/server.py` so MCP clients can safely identify read-only, idempotent, additive, destructive, and open-world operations.
+- **Host CLI (`cli/memd_cli.py`)**:
+  - Added stdlib-only host CLI with `doctor` (token permissions, `/healthz`, authenticated RPC stats, unreadable inbox warnings), `stats`, `list`, `search`, `get`, `history`, `restore`, and `rpc` subcommands (proxy-safe, never echoes tokens).
+  - Added unit tests in `tests/test_cli.py` against a local loopback HTTP server and excluded `cli/` in `.dockerignore`.
 
 ## 2026-12-12
+
+- **MCP tool annotations**:
+  - Added explicit MCP `ToolAnnotations` (`title`, `readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) to all 13 `memd_*` tools in `memd/server.py` so MCP clients can safely identify read-only, idempotent, additive, destructive, and open-world operations.
 
 - **CI & PR lint checks**:
   - Added `.github/workflows/ci.yml` running Ruff (`E`, `F`, `W`, `B`, ignoring `E501`), Docker Compose & `fetch.yaml.example` policy validation, Markdown link/anchor verification, and `pytest` unit tests on every PR and push to `main`.
