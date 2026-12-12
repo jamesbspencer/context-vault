@@ -1,6 +1,8 @@
 .git/
+.github/
 .gitignore
 .dockerignore
+pyproject.toml
 .venv/
 **/__pycache__/
 **/*.pyc
@@ -12,7 +14,7 @@
 **/*.egg-info/
 **/.env
 **/.env.*
-secrets/
+**/secrets/
 pgdata/
 fetch.yaml
 fetch.yaml.example

@@ -4,8 +4,15 @@ Notable changes to `memd` (`context-vault`).
 
 ## Unreleased
 
+- **CI & PR lint checks**:
+  - Added `.github/workflows/ci.yml` running Ruff (`E`, `F`, `W`, `B`, ignoring `E501`), Docker Compose & `fetch.yaml.example` policy validation, Markdown link/anchor verification, and `pytest` unit tests on every PR and push to `main`.
+  - Added `pyproject.toml` for `ruff` and `pytest` configuration, excluded `.github/` and `pyproject.toml` in `.dockerignore`, and cleaned up minor lint findings (`F401`, `B023`, `B904`, `B905`).
+
+## 2026-12-12
+
 - **Multi-client documentation**:
-  - Added [docs/clients.md](docs/clients.md) with setup guides for Claude Code, Gemini CLI / Antigravity, Codex CLI / ChatGPT, Ollama MCP frontends, and custom `/api/rpc` scripts.
+  - Added [docs/clients.md](docs/clients.md) with setup guides for Claude Code (MCP + hooks), Gemini CLI / Antigravity, Codex CLI / ChatGPT, Ollama MCP frontends, and custom `/api/rpc` scripts.
+  - Moved Claude Code setup and hooks out of [README.md](README.md) into [docs/clients.md](docs/clients.md) and removed the `History` section from [README.md](README.md).
 - **API, reliability, and security hardening**:
   - Tightened `/api/rpc` request/argument validation (`400` on malformed body/`op`/`args` and `ValueError`, `type`/`kinds` validation in `list`/`search`, and `type`-filtered `memd_search` now queries memories only).
   - Clamped `inbox_review` (`limit`, `max_chars`, `min_chars`), env-configured crawl limits (validated before DB writes), and validated/short-circuited `chunks=[]` in `doc_get`.
@@ -15,9 +22,6 @@ Notable changes to `memd` (`context-vault`).
   - Broadened `openai-key` detection in `memd/guard.py` (`sk-proj-*`, `sk-svcacct-*`, `_`/`-`, excluding `sk-ant-*`) and replaced literal invisible Unicode chars in `memd/chunker.py` with `\uXXXX` escapes.
   - Bounded/hardened `tmpfs` mounts and added `shm_size: 128m` for `memd-db` in `deploy/compose.yaml`; added `.dockerignore` and removed `/app/memd/requirements.txt` in `Dockerfile`.
   - Added a `pytest` unit test suite under `tests/`.
-
-## 2026-12-12
-
 - **Documentation & agent instructions**:
   - Replaced `CLAUDE.md` with `AGENTS.md` for agent-agnostic repository instructions.
   - Added [docs/reference.md](docs/reference.md) covering MCP tools, RPC ops, `memd-fetch` policy, secret guard patterns, and database migrations.

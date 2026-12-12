@@ -171,7 +171,7 @@ def fetch(
                 # GuardedBackend raises PolicyError, which httpcore may wrap; surface the policy reason.
                 cause = exc.__cause__ or exc.__context__
                 if isinstance(cause, PolicyError):
-                    raise cause
+                    raise cause from None
                 raise FetchError(f"connection failed: {exc}", "connect_error") from exc
             except httpcore.NetworkError as exc:
                 raise FetchError(f"network error: {exc}", "network_error") from exc

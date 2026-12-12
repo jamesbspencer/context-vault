@@ -1,0 +1,135 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  lint:
+    name: Lint & Validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Install lint tools
+        run: pip install --no-cache-dir ruff==0.11.4 pyyaml==6.0.3
+
+      - name: Ruff lint
+        run: ruff check .
+
+      - name: Validate Compose & fetch policy
+        run: |
+          docker compose -f deploy/compose.yaml config --quiet
+          PYTHONPATH=. python3 -c 'from memd_fetch import policy; policy.load("fetch.yaml.example")'
+
+      - name: Check Markdown links and anchors
+        run: |
+          python3 - <<'EOF'
+          import collections
+          import pathlib
+          import re
+          import subprocess
+          import sys
+          from urllib.parse import unquote
+
+          root = pathlib.Path(".").resolve()
+          docs = [
+              pathlib.Path(p)
+              for p in subprocess.check_output(["git", "ls-files", "*.md"], text=True).splitlines()
+              if pathlib.Path(p).exists()
+          ]
+
+          _FENCE = re.compile(r"^\s*(```|~~~)")
+          _HEADING = re.compile(r"^#{1,6}\s+(.+?)\s*#*\s*$")
+          _SCHEME = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
+
+          def strip_fences(text: str) -> str:
+              out, in_fence = [], False
+              for line in text.splitlines():
+                  if _FENCE.match(line):
+                      in_fence = not in_fence
+                      continue
+                  if not in_fence:
+                      out.append(line)
+              return "\n".join(out)
+
+          def slugify(heading: str) -> str:
+              heading = re.sub(r"[^\w\s-]", "", heading.strip().lower())
+              return re.sub(r"\s", "-", heading)
+
+          stripped = {d.resolve(): strip_fences(d.read_text()) for d in docs}
+          headings: dict[pathlib.Path, set[str]] = {}
+          for d_res, text in stripped.items():
+              counts: collections.Counter[str] = collections.Counter()
+              slugs: set[str] = set()
+              for line in text.splitlines():
+                  m = _HEADING.match(line)
+                  if not m:
+                      continue
+                  base = slugify(m.group(1))
+                  n = counts[base]
+                  counts[base] += 1
+                  slugs.add(base if n == 0 else f"{base}-{n}")
+              headings[d_res] = slugs
+
+          errors: list[str] = []
+          for d in docs:
+              text = re.sub(r"`[^`]+`", "", stripped[d.resolve()])
+              for m in re.finditer(r"\[[^\]]+\]\(([^)]+)\)", text):
+                  target = m.group(1).strip()
+                  if target.startswith("<") and ">" in target:
+                      target = target[1 : target.index(">")]
+                  else:
+                      target = target.split()[0] if target else ""
+                  if not target or _SCHEME.match(target):
+                      continue
+                  path_part, _, anchor = target.partition("#")
+                  path_part = unquote(path_part)
+                  resolved = (d.parent / path_part).resolve() if path_part else d.resolve()
+                  if not resolved.is_relative_to(root):
+                      errors.append(f"Link escapes repo root in {d}: {target}")
+                  elif not resolved.exists():
+                      errors.append(f"Broken link in {d}: {target}")
+                  elif anchor and resolved in headings and anchor not in headings[resolved]:
+                      errors.append(f"Broken anchor in {d}: {target}")
+
+          if errors:
+              print("\n".join(errors), file=sys.stderr)
+              sys.exit(1)
+          print(f"Verified links and anchors across {len(docs)} markdown files.")
+          EOF
+
+  test:
+    name: Unit Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Install test dependencies
+        run: pip install --no-cache-dir pytest==8.3.5 pyyaml==6.0.3
+
+      - name: Run unit tests
+        run: pytest -v
