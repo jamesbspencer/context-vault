@@ -36,24 +36,33 @@ pgvector, so the same memory is available from every project.
 | `memd-fetch` | `memd-fetch` (`Dockerfile.fetch`) | Fetches URLs under an address policy and extracts Markdown and links (trafilatura, pypdf) |
 | `memd-db`    | `pgvector/pgvector:pg17` | Storage; schema migrations are applied by `memd` at startup |
 
-All containers run as a non-root uid with `no-new-privileges`. `memd` and
-`memd-fetch` also have read-only root filesystems and drop all capabilities.
-`memd-fetch` refuses loopback, link-local and cloud-metadata addresses and the
-host's Docker networks. Private addresses are refused too, unless allowlisted
-in `fetch.yaml`.
+All containers run as a non-root uid with `no-new-privileges` and drop all
+capabilities (`cap_drop: [ALL]`). `memd` and `memd-fetch` also have read-only
+root filesystems. In `deploy/compose.yaml`, `memd` is also attached to `egress`
+because Docker requires a non-internal network to publish `127.0.0.1:7811`,
+though `memd` runs offline (`HF_HUB_OFFLINE=1`) and routes all URL fetches
+through `memd-fetch`. `memd-fetch` refuses loopback, link-local and
+cloud-metadata addresses and the host's Docker networks. Private addresses are
+refused too, unless allowlisted in `fetch.yaml`.
 
 ## Repository layout
 
 ```
 memd/                 MCP server package (server.py: tools and HTTP app; service.py: logic)
-  migrations/         numbered SQL migrations, applied in order at startup
+  migrations/         numbered SQL migrations (001–006), applied in order at startup
   requirements.txt    direct dependencies
   constraints.txt     full pinned dependency set
 memd_fetch/           URL fetcher service (policy.py: address policy)
+hooks/
+  memd_hook.py        Claude Code lifecycle hook script (stdlib only)
+docs/
+  reference.md        MCP tool signatures, RPC API, fetch policy, and DB schema
 Dockerfile            memd image
 Dockerfile.fetch      memd-fetch image
 deploy/compose.yaml   source of /opt/memd/compose.yaml
 fetch.yaml.example    memd-fetch address policy template
+AGENTS.md             instructions for coding agents working in this repo
+CHANGELOG.md          notable changes and schema migrations
 ```
 
 ## Installation
@@ -85,8 +94,8 @@ install -d -m 700 secrets pgdata
   python3 -c 'import secrets; print(secrets.token_urlsafe(32), end="")' > secrets/api_token
   python3 -c 'import secrets; print(secrets.token_urlsafe(32), end="")' > secrets/db_password )
 chmod 400 secrets/*
-install -m 644 ~/buckets/memd/fetch.yaml.example fetch.yaml
-install -m 640 ~/buckets/memd/deploy/compose.yaml compose.yaml
+install -m 644 /path/to/checkout/fetch.yaml.example fetch.yaml
+install -m 640 /path/to/checkout/deploy/compose.yaml compose.yaml
 ```
 
 If your uid/gid isn't 1002, record it for compose:
@@ -107,8 +116,8 @@ docker compose ps                        # all three should become (healthy)
 curl -s http://127.0.0.1:7811/healthz    # {"status":"ok","version":"0.1.0"}
 ```
 
-On first start, the memd logs show `applied migration 001_init.sql` and
-`002_subpages.sql`, then `memd 0.1.0 ready`.
+On first start, the memd logs show migrations `001_init.sql` through
+`006_inbox_scope_unknown.sql` being applied, then `memd 0.1.0 ready`.
 
 ### 4. Register with Claude Code
 
@@ -178,7 +187,8 @@ Then run `docker compose restart memd-fetch`.
 ## Usage
 
 The MCP tools are listed below; the server also sends usage instructions to the
-client when it connects.
+client when it connects. See [docs/reference.md](docs/reference.md) for full
+parameters, RPC ops, `memd-fetch` policy options, and database schema.
 
 | Tool | Purpose |
 |------|---------|
@@ -235,18 +245,21 @@ memd reads its settings from the environment (`memd/config.py`):
 
 | Variable | Default | Meaning |
 |----------|---------|---------|
-| `MEMD_LISTEN_PORT` | `7811` | HTTP port |
+| `MEMD_LISTEN_HOST` / `_PORT` | `0.0.0.0` / `7811` | HTTP bind host and port |
 | `MEMD_DB_HOST` / `_PORT` / `_NAME` / `_USER` | `127.0.0.1` / `5432` / `memd` / `memd` | Database |
 | `MEMD_DB_PASSWORD[_FILE]`, `MEMD_API_TOKEN[_FILE]` | none | Secrets (the `_FILE` form is used in compose) |
 | `MEMD_FETCH_URL` | `http://memd-fetch-internal:8080` | memd-fetch endpoint |
 | `MEMD_MODEL` | `BAAI/bge-small-en-v1.5` | Embedding model (must match the one baked into the image) |
+| `MEMD_MODEL_DIR` | none (`/models` in image) | Local cache directory for the baked-in model |
 | `MEMD_EMBEDDER` | `fastembed` | `fake` gives deterministic vectors for tests |
-| `MEMD_HOOK_MIN_SIM_MEMORY` / `_DOC` | `0.65` / `0.70` | Similarity thresholds for prompt-hook recall |
+| `MEMD_TRANSCRIPTS_DIR` | `/transcripts` | Container path where Claude Code transcripts are mounted |
+| `MEMD_HOST_TRANSCRIPTS_DIR` | none (`$HOME/.claude/projects` in compose) | Host path prefix rewritten to `MEMD_TRANSCRIPTS_DIR` when reading queued transcripts |
+| `MEMD_HOOK_MIN_SIM_MEMORY` / `_DOC` | `0.65` / `0.70` (`0.68` / `0.78` in compose) | Similarity thresholds for prompt-hook recall |
 | `MEMD_DEDUP_THRESHOLD` | `0.95` | Similarity above which `memd_save` refuses a near-duplicate |
 | `MEMD_MAX_CHUNKS`, `MEMD_MAX_TEXT_BYTES` | `400`, `1000000` | Per-document limits |
 | `MEMD_CRAWL_DEPTH`, `MEMD_CRAWL_MAX_PAGES` | `1`, `25` | Sub-page crawl defaults |
 
-memd-fetch reads `MEMD_FETCH_POLICY` (the path to `fetch.yaml`) and `MEMD_FETCH_PORT`.
+memd-fetch reads `MEMD_FETCH_POLICY` (default `/etc/memd-fetch/fetch.yaml`) and `MEMD_FETCH_PORT` (default `8080`).
 
 ## Operations
 
@@ -261,8 +274,14 @@ database was lost on 2026-11-05. Dump it regularly to a location outside
 docker exec memd-memd-db-1 pg_dump -U memd -Fc memd > ~/backups/memd-$(date +%F).dump
 ```
 
-Restore into an empty database with
-`docker exec -i memd-memd-db-1 pg_restore -U memd -d memd < file.dump`.
+Restore into an empty database (stop `memd` first so startup migrations don't
+initialize the schema before the restore):
+
+```bash
+docker compose stop memd
+docker exec -i memd-memd-db-1 pg_restore -U memd -d memd < file.dump
+docker compose start memd
+```
 
 **Logs:** `docker compose logs -f memd`. Each container keeps up to 3 × 10 MB of
 JSON logs.

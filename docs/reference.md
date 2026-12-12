@@ -1,0 +1,126 @@
+# memd Reference
+
+Technical reference for `memd` MCP tools, HTTP/RPC endpoints, `memd-fetch`
+policy, secret guard rules, and PostgreSQL schema. See [README.md](../README.md)
+for architecture and installation.
+
+## MCP Tools
+
+All MCP tools are served over Streamable HTTP at `POST /mcp` (authenticated with
+`Authorization: Bearer <token>` and restricted to loopback `Host`/`Origin`
+headers).
+
+`MemoryType` is one of `user`, `feedback`, `project`, or `reference`.
+`scope` is either `global` or `project:<key>` (matching `^project:[A-Za-z0-9._-]{1,200}$`).
+
+### Memories
+
+| Tool | Parameters | Description |
+|------|------------|-------------|
+| `memd_search` | `query: str`, `scope?: str`, `type?: MemoryType`, `k: int = 5` (clamped `1..25`) | Hybrid full-text + semantic search (RRF) over memories and ingested document chunks. `project:<key>` searches global + that project; `global` searches global only; omitted searches all scopes. |
+| `memd_get` | `name: str`, `scope?: str` | Return full memory body, metadata, and `[[name]]` links. Pass `scope` if the name exists in multiple scopes. |
+| `memd_save` | `name: str`, `type: MemoryType`, `description: str`, `body: str`, `scope: str`, `force: bool = False` | Create a memory (`name` is slugified to kebab-case `^[a-z0-9][a-z0-9-]{0,99}$`). Refuses text matching `memd/guard.py` and near-duplicates above `MEMD_DEDUP_THRESHOLD` unless `force=true`. |
+| `memd_update` | `name: str`, `reason: str`, `scope?: str`, `description?: str`, `body?: str`, `type?: MemoryType`, `status?: "active"` | Update given fields and snapshot the previous version in `memory_history`. `status="active"` revives an archived memory; use `memd_forget` to archive. |
+| `memd_forget` | `name: str`, `reason: str`, `scope?: str` | Soft-delete (archive) a memory. Snapshot is kept in `memory_history`. |
+| `memd_list` | `scope?: str`, `type?: MemoryType` | Compact index of active memories (`name`, `type`, `description`). |
+
+### Transcript Inbox
+
+| Tool | Parameters | Description |
+|------|------------|-------------|
+| `memd_review_inbox` | `limit: int = 2` (clamped `1..5`), `retry_unreadable: bool = False`, `dismiss_unreadable: bool = False` | Return transcript excerpts of pending sessions for review. Unreadable transcripts are parked with their error; `retry_unreadable=true` requeues them and `dismiss_unreadable=true` drops them. |
+| `memd_inbox_done` | `session_ids: list[str]` | Mark reviewed sessions as done so they leave the inbox. |
+
+### Documents
+
+All returned document text is redacted via `memd/guard.py` and wrapped in
+`<memd-document trust="untrusted">` (`memd/ingest.py`).
+
+| Tool | Parameters | Description |
+|------|------------|-------------|
+| `memd_ingest_url` | `url: str`, `scope: str = "global"`, `tags?: list[str]`, `note?: str`, `refresh: bool = False`, `follow: bool = True`, `max_pages?: int`, `depth?: int` | Fetch a web page or PDF via `memd-fetch`, chunk and embed it. With `follow=true`, crawls same-host sub-pages (default `depth=1`, `max_pages=25`; max `depth=3`, `max_pages=500`). |
+| `memd_doc_search` | `query: str`, `scope?: str`, `k: int = 5` (clamped `1..25`) | Search ingested document chunks only. |
+| `memd_doc_get` | `document_id: str`, `chunks?: list[int]` | Return document metadata and requested chunk indices (or all chunks when omitted). |
+| `memd_doc_list` | `scope?: str`, `tag?: str` | List active ingested documents. |
+| `memd_doc_forget` | `document_id: str`, `include_subpages: bool = True` | Archive a document (and, by default, sub-pages ingested from it). |
+
+### MCP Prompts
+
+| Prompt | Claude Code command | Parameters | Purpose |
+|--------|---------------------|------------|---------|
+| `daydream` | `/mcp__memd__daydream` | `scope?: str`, `focus?: str` | Phase 1: drain the transcript inbox into durable memories. Phase 2: reflect across memories to add `[[links]]`/sharper descriptions directly and propose merges, archives, and contradiction fixes for approval. |
+
+## HTTP & RPC API (`memd`, `:7811`)
+
+Every endpoint except `GET /healthz` requires `Authorization: Bearer <token>`.
+
+- `GET /healthz` — Returns `200 {"status": "ok", "version": "0.1.0"}` once startup finishes (returns `503 {"status": "starting"}` if `state.memd` is not yet initialized; note that under uvicorn, HTTP connections are accepted once ASGI lifespan startup completes).
+- `POST /mcp` — MCP Streamable HTTP endpoint (DNS-rebinding protection restricts `Host` and `Origin` to `127.0.0.1`, `localhost`, and `[::1]`).
+- `POST /api/rpc` — JSON RPC endpoint for hooks and scripts. Request body: `{"op": "<op>", "args": {...}}`. Returns `200 {"result": ...}`, `400 {"error": ...}` (unknown args, `MemdError`, or database validation/integrity error with class + SQLSTATE only), `404` for unknown ops, or `500` on unexpected DB errors.
+
+### Supported RPC Ops
+
+`save`, `get`, `update`, `forget`, `list`, `history`, `restore`, `search`,
+`hook_session_start`, `hook_prompt`, `inbox_add`, `inbox_review`, `inbox_done`,
+`ingest_url`, `doc_search`, `doc_get`, `doc_list`, `doc_forget`, `stats`.
+
+Note that `history`, `restore`, `hook_session_start`, `hook_prompt`, `inbox_add`,
+and `stats` are exposed on `/api/rpc` (for hooks and administration) rather than
+as MCP tools.
+
+## `memd-fetch` API & Policy (`:8080`, internal only)
+
+- `GET /healthz` — Returns `200 {"status": "ok", "version": "0.1.0"}`.
+- `POST /fetch` — Request body: `{"url": "...", "etag"?: "...", "last_modified"?: "..."}`.
+  - `200`: `{"status": "ok", "final_url", "title", "content_type", "etag", "last_modified", "text", "links"}` or `{"status": "not_modified"}`.
+  - `400`: Invalid JSON or missing `url` (`code`: `bad_request`).
+  - `403`: Policy violation (`code`: `bad_scheme`, `bad_url`, `blocked_port`, `blocked_host`, `blocked_address`, `dns_error`).
+  - `422`: Fetch/extraction error (e.g. `too_large`).
+
+### `fetch.yaml` Schema
+
+See [fetch.yaml.example](../fetch.yaml.example) for a starter file.
+
+```yaml
+allow_hosts: []      # e.g. "wiki.example.com", "git.example.com:8443", "[2001:db8::1]:8080"
+allow_cidrs: []      # private CIDR ranges permitted for any host resolving into them
+limits:
+  max_bytes: 10485760      # raw response size limit (10 MiB)
+  max_text_bytes: 1000000  # extracted text size limit (1 MB)
+  connect_timeout: 10      # seconds
+  total_timeout: 30        # seconds
+  max_redirects: 5
+```
+
+**Always-blocked destinations** (enforced even if allowlisted):
+- Schemes other than `http`/`https`, or URLs with embedded credentials.
+- Ports other than `80`/`443` unless explicitly paired with the host in `allow_hosts`.
+- Loopback (`127.0.0.0/8`, `::1/128`), unspecified (`0.0.0.0/8`, `::/128`), link-local and cloud metadata (`169.254.0.0/16`, `fe80::/10`, `fd00:ec2::254/128`), multicast/reserved ranges (`224.0.0.0/4`, `240.0.0.0/4`, `255.255.255.255/32`, `ff00::/8`), and the container's own Docker networks and default gateway (read from `/proc/net/route`).
+- Non-allowlisted internal hostnames (`localhost`, single-label hosts, and `.local`, `.internal`, `.localhost`, `.localdomain`, `.home.arpa`).
+
+## Secret Guard (`memd/guard.py`)
+
+Memories (`memd_save`, `memd_update`) are rejected if they match any pattern below; ingested documents have matches replaced with `[REDACTED:<kind>]`:
+
+- `private-key` (PEM private key blocks)
+- `aws-access-key-id`, `aws-secret-access-key`
+- `github-token` (`gh[pousr]_*`, `github_pat_*`)
+- `slack-token`, `slack-webhook`
+- `vault-token` (`hv[sbr].*`)
+- `jwt`, `bearer-token`
+- `anthropic-key` (`sk-ant-*`), `openai-key` (`sk-*`)
+- `password-assignment` (`password|passwd|pwd|secret|api_key|access_token|client_secret` followed by `:` or `=`)
+
+## Database Schema & Migrations
+
+Migrations in `memd/migrations/` run automatically at startup under a PostgreSQL
+advisory lock and are recorded in `schema_migrations`.
+
+| Migration | Summary |
+|-----------|---------|
+| `001_init.sql` | Core tables (`memories`, `memory_history`, `links`, `inbox`, `documents`, `document_versions`, `chunks`, `session_injections`), `vector(384)` HNSW cosine indexes, and generated `tsvector` GIN indexes. |
+| `002_subpages.sql` | Adds `links` and `parent_id` columns to `documents` for sub-page crawling. |
+| `003_project_keys.sql` | Adds `project_keys` table to disambiguate repositories with colliding directory names using opaque hashes. |
+| `004_project_key_aliases.sql` | Allows multiple `repo_id` hashes per project key (origin-URL hash and path hash) so moving a checkout or changing a remote preserves the key. |
+| `005_inbox_unreadable.sql` | Adds `unreadable_at` and `last_error` to `inbox` so unreadable transcripts are parked instead of dropped. |
+| `006_inbox_scope_unknown.sql` | Adds `scope_unknown` boolean to `inbox` so sessions whose git identity could not be resolved prompt for scope during `daydream`. |
