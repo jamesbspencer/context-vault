@@ -74,6 +74,10 @@ curl -s http://127.0.0.1:7811/healthz
   `memd_doc_list`, …), as are tool names mentioned in hint and hook text. RPC
   op names (`/api/rpc`) and `Memd` service methods are unprefixed; do not
   rename them along with the tools.
+- **Tool annotations**: every `@mcp.tool` in `memd/server.py` must declare
+  explicit `annotations=_ann(...)` (`title` and all four MCP hint booleans) so
+  clients never fall back to worst-case defaults; enforced by
+  `tests/test_mcp_annotations.py`.
 - **Skills are MCP prompts** (`@mcp.prompt` in `memd/server.py`), not local
   skill files, so they ship and version with the server. Prompt names are
   unprefixed (`daydream`), because Claude Code exposes them as

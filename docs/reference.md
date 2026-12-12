@@ -8,7 +8,16 @@ for architecture and installation, and [clients.md](clients.md) for client setup
 
 All MCP tools are served over Streamable HTTP at `POST /mcp` (authenticated with
 `Authorization: Bearer <token>` and restricted to loopback `Host`/`Origin`
-headers).
+headers). Every tool declares all five MCP `ToolAnnotations` fields explicitly
+(`title`, `readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`,
+with unset flags explicitly `false`): read-only lookup tools (`memd_search`,
+`memd_get`, `memd_list`, `memd_doc_search`, `memd_doc_get`, `memd_doc_list`) set
+`readOnlyHint=true` and `idempotentHint=true`; `memd_inbox_done` sets
+`idempotentHint=true`; `memd_forget`, `memd_doc_forget`, and `memd_review_inbox`
+(which can irreversibly drop parked sessions via `dismiss_unreadable=true`) set
+`destructiveHint=true`; `memd_update` keeps `destructiveHint=false` because
+prior versions are preserved in `memory_history`; and `memd_ingest_url` sets
+`openWorldHint=true`.
 
 `MemoryType` is one of `user`, `feedback`, `project`, or `reference`.
 `scope` is either `global` or `project:<key>` (matching `^project:[A-Za-z0-9._-]{1,200}$`).
