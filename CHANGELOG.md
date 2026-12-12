@@ -4,12 +4,14 @@ Notable changes to `memd` (`context-vault`).
 
 ## Unreleased
 
-- **CI & PR lint checks**:
-  - Added `.github/workflows/ci.yml` running Ruff (`E`, `F`, `W`, `B`, ignoring `E501`), Docker Compose & `fetch.yaml.example` policy validation, Markdown link/anchor verification, and `pytest` unit tests on every PR and push to `main`.
-  - Added `pyproject.toml` for `ruff` and `pytest` configuration, excluded `.github/` and `pyproject.toml` in `.dockerignore`, and cleaned up minor lint findings (`F401`, `B023`, `B904`, `B905`).
+- **MCP tool annotations**:
+  - Added explicit MCP `ToolAnnotations` (`title`, `readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) to all 13 `memd_*` tools in `memd/server.py` so MCP clients can safely identify read-only, idempotent, additive, destructive, and open-world operations.
 
 ## 2026-12-12
 
+- **CI & PR lint checks**:
+  - Added `.github/workflows/ci.yml` running Ruff (`E`, `F`, `W`, `B`, ignoring `E501`), Docker Compose & `fetch.yaml.example` policy validation, Markdown link/anchor verification, and `pytest` unit tests on every PR and push to `main`.
+  - Added `pyproject.toml` for `ruff` and `pytest` configuration, excluded `.github/` and `pyproject.toml` in `.dockerignore`, and cleaned up minor lint findings (`F401`, `B023`, `B904`, `B905`).
 - **Multi-client documentation**:
   - Added [docs/clients.md](docs/clients.md) with setup guides for Claude Code (MCP + hooks), Gemini CLI / Antigravity, Codex CLI / ChatGPT, Ollama MCP frontends, and custom `/api/rpc` scripts.
   - Moved Claude Code setup and hooks out of [README.md](README.md) into [docs/clients.md](docs/clients.md) and removed the `History` section from [README.md](README.md).
