@@ -74,8 +74,9 @@ Every endpoint except `GET /healthz` requires `Authorization: Bearer <token>`.
 `ingest_url`, `doc_search`, `doc_get`, `doc_list`, `doc_forget`, `stats`.
 
 Note that `history`, `restore`, `hook_session_start`, `hook_prompt`, `inbox_add`,
-and `stats` are exposed on `/api/rpc` (for hooks and administration) rather than
-as MCP tools.
+and `stats` are exposed on `/api/rpc` (for hooks and administration; see
+[Host CLI](../README.md#host-cli) for `cli/memd_cli.py`) rather than as MCP
+tools.
 
 ## `memd-fetch` API & Policy (`:8080`, internal only)
 

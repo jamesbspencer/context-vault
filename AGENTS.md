@@ -4,11 +4,11 @@ Instructions for coding agents working in this repository.
 
 `memd` is a local-only memory service for Claude Code and other MCP/RPC clients:
 an MCP server (`memd/`), a URL fetcher (`memd_fetch/`), a hook script
-(`hooks/memd_hook.py`), and pgvector storage, run with Docker Compose from
-`/opt/memd`. See [README.md](README.md) for architecture and installation,
-[docs/clients.md](docs/clients.md) for client setup (Claude Code, Gemini,
-Codex/ChatGPT, Ollama, RPC scripts), and [docs/reference.md](docs/reference.md)
-for API, policy, and schema details.
+(`hooks/memd_hook.py`), a host CLI (`cli/memd_cli.py`), and pgvector storage,
+run with Docker Compose from `/opt/memd`. See [README.md](README.md) for
+architecture and installation, [docs/clients.md](docs/clients.md) for client
+setup (Claude Code, Gemini, Codex/ChatGPT, Ollama, RPC scripts), and
+[docs/reference.md](docs/reference.md) for API, policy, and schema details.
 
 ## Project conventions
 
@@ -38,8 +38,10 @@ curl -s http://127.0.0.1:7811/healthz
   Embedding smoke test:
   `from memd import embed; print(len(embed.create("fastembed", "BAAI/bge-small-en-v1.5", "/models").query("x")))`
   should print `384`.
-- To exercise the API, POST to `/api/rpc` (`{"op": "...", "args": {...}}`) or
-  `/mcp` with `Authorization: Bearer $(cat /opt/memd/secrets/api_token)`.
+- To exercise the API or check stack health/auth quickly, run
+  `python3 cli/memd_cli.py doctor` (or `stats`, `search`, `history`, `restore`,
+  `rpc`). Raw requests can also POST to `/api/rpc` (`{"op": "...", "args": {...}}`)
+  or `/mcp` with `Authorization: Bearer $(cat /opt/memd/secrets/api_token)`.
   Read the token into a variable; never echo or log it.
 - **Lint & unit tests**: `ruff check .` (configured in `pyproject.toml`) and
   `pytest` (`tests/`, no database or ONNX model required). Both run
@@ -94,6 +96,10 @@ curl -s http://127.0.0.1:7811/healthz
 - **Hook output** is capped at `CONTEXT_LIMIT` (`9,000` chars in
   `memd/service.py`), because Claude Code caps hook `additionalContext` at
   `10,000`.
+- **Host CLI** (`cli/memd_cli.py`): keep it standard-library only, loopback-only
+  (bypassing `http_proxy`, with redirects and non-HTTP handlers disabled), and
+  never echo or log the token. It calls `/healthz` and RPC ops (`stats`, `list`,
+  `search`, `get`, `history`, `restore`).
 
 ## Runtime state (`/opt/memd`, not in git)
 
