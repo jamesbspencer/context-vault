@@ -259,12 +259,3 @@ JSON logs.
   a private or internal address. Add it to `allow_hosts` in `fetch.yaml`.
 - memd stays `starting`: the first start loads the model and runs migrations,
   and its health check allows 60 s. Check `docker compose logs memd`.
-
-## History
-
-The repository was restored on 2026-11-05 from the last local images
-(`*:20261104172441`) after `/opt/memd` and the working copy were wiped. The
-Dockerfiles and compose file are reconstructions, verified to produce images
-with identical `/app` contents, package sets and model files. The original test suite and `fetch.yaml` allowlist weren't recovered; a new unit
-test suite now lives in `tests/`. The hook script was rewritten the same day
-against the server's RPC API.
