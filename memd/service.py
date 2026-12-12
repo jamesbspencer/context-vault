@@ -234,21 +234,26 @@ class Memd:
             await self._relink(conn, row["id"], scope, body)
         return {"status": "saved", "memory": _memory_out(row, body=False)}
 
-    async def get(self, name: str, scope: str | None = None) -> dict[str, Any]:
+    async def get(self, name: str, scope: str | None = None, count_access: bool = True) -> dict[str, Any]:
         async with self.pool.connection() as conn:
             row = await self._find(conn, name, scope)
-            await conn.execute(
-                "UPDATE memories SET access_count = access_count + 1, last_accessed_at = now() WHERE id = %s",
-                (row["id"],),
-            )
+            if count_access:
+                await conn.execute(
+                    "UPDATE memories SET access_count = access_count + 1, last_accessed_at = now() WHERE id = %s",
+                    (row["id"],),
+                )
             out_links = await (
                 await conn.execute(
-                    "SELECT m.name, m.scope FROM links l JOIN memories m ON m.id = l.dst_id WHERE l.src_id = %s", (row["id"],)
+                    "SELECT m.name, m.scope FROM links l JOIN memories m ON m.id = l.dst_id "
+                    "WHERE l.src_id = %s ORDER BY m.scope, m.name",
+                    (row["id"],),
                 )
             ).fetchall()
             in_links = await (
                 await conn.execute(
-                    "SELECT m.name, m.scope FROM links l JOIN memories m ON m.id = l.src_id WHERE l.dst_id = %s", (row["id"],)
+                    "SELECT m.name, m.scope FROM links l JOIN memories m ON m.id = l.src_id "
+                    "WHERE l.dst_id = %s ORDER BY m.scope, m.name",
+                    (row["id"],),
                 )
             ).fetchall()
         out = _memory_out(row)

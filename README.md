@@ -56,7 +56,7 @@ memd/                 MCP server package (server.py: tools and HTTP app; service
   constraints.txt     full pinned dependency set
 memd_fetch/           URL fetcher service (policy.py: address policy)
 cli/
-  memd_cli.py         host CLI (doctor, stats, search, get, list, history, restore, rpc; stdlib only)
+  memd_cli.py         host CLI (doctor, stats, search, get, list, history, restore, export, rpc; stdlib only)
 hooks/
   memd_hook.py        Claude Code lifecycle hook script (stdlib only)
 tests/                unit test suite (pytest, no DB or model required)
@@ -202,6 +202,7 @@ python3 cli/memd_cli.py list --scope global         # list memories
 python3 cli/memd_cli.py get <name>                  # print full memory & links
 python3 cli/memd_cli.py history <name>              # view version history
 python3 cli/memd_cli.py restore <name> <version>    # restore a prior version
+python3 cli/memd_cli.py export ~/backups/memd-md    # export Markdown + YAML frontmatter vault
 python3 cli/memd_cli.py rpc doc_list '{}'           # call any RPC op
 ```
 
