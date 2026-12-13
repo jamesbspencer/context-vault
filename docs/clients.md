@@ -5,7 +5,7 @@ client-agnostic:
 
 - **MCP Streamable HTTP (`http://127.0.0.1:7811/mcp`)** — Works with any client
   that supports Streamable HTTP MCP servers and custom `Authorization` headers.
-  Exposes all 13 `memd_*` tools and the `daydream` MCP prompt.
+  Exposes all 14 `memd_*` tools and the `daydream` MCP prompt.
 - **JSON RPC (`http://127.0.0.1:7811/api/rpc`)** — Works with any model, SDK, or
   script (Ollama, Gemini API, OpenAI API, shell scripts) over plain HTTP JSON.
   For interactive shell diagnostics, search, history, Markdown export, and
@@ -236,5 +236,5 @@ hits = memd_rpc("search", {"query": "database migrations", "scope": "project:my-
 
 Guard `if recall:` before injecting the `<memd-recall>` string, and format or
 serialize `hits` before adding them to your Ollama, Gemini, or OpenAI prompt.
-See [reference.md](reference.md) for all 19 RPC ops and MCP tool parameters (and
+See [reference.md](reference.md) for all 20 RPC ops and MCP tool parameters (and
 `memd/service.py` for RPC-only op signatures).

@@ -160,7 +160,7 @@ parameters, RPC ops, `memd-fetch` policy options, and database schema.
 
 | Tool | Purpose |
 |------|---------|
-| `memd_search`, `memd_get`, `memd_list` | Find and read memories (search also covers document chunks) |
+| `memd_search`, `memd_get`, `memd_list`, `memd_dream_report` | Find, read, and audit memories (`memd_dream_report` scans for near-duplicates, broken `[[links]]`, and stale facts; search also covers document chunks) |
 | `memd_save`, `memd_update`, `memd_forget` | Create, edit (with history; `status=active` revives an archived one) and archive memories |
 | `memd_review_inbox`, `memd_inbox_done` | Review queued session transcripts. Transcripts memd can't read are parked with the error, not dropped; `memd_review_inbox(retry_unreadable=true)` requeues them after a fix and `dismiss_unreadable=true` drops them |
 | `memd_ingest_url` | Ingest a page or PDF and its sub-pages |
@@ -219,7 +219,7 @@ token path with `MEMD_RPC_URL` and `MEMD_TOKEN_FILE`.
 exposes the service directly, for hooks and scripts. Ops: `save`, `get`,
 `update`, `forget`, `list`, `history`, `restore`, `search`, `ingest_url`,
 `doc_search`, `doc_get`, `doc_list`, `doc_forget`, `inbox_add`,
-`inbox_review`, `inbox_done`, `hook_session_start`, `hook_prompt`, `stats`.
+`inbox_review`, `inbox_done`, `hook_session_start`, `hook_prompt`, `dream_report`, `stats`.
 
 ```bash
 curl -s -X POST http://127.0.0.1:7811/api/rpc \

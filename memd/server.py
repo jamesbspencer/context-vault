@@ -136,6 +136,23 @@ async def memd_list(scope: str | None = None, type: MemoryType | None = None) ->
     return {"memories": await _svc().list(scope=scope, type=type)}
 
 
+@mcp.tool(annotations=_ann("Dream Report", read_only=True, idempotent=True))
+async def memd_dream_report(
+    scope: str | None = None,
+    similarity_threshold: float = 0.82,
+    max_pairs: int = 20,
+    stale_days: int = 90,
+) -> dict:
+    """Read-only consolidation pre-scan: near-duplicate memory pairs, broken [[wikilinks]], and stale memories.
+
+    scope: 'project:<key>' scans global + that project; 'global' scans global only; omit for all scopes.
+    max_pairs caps each returned list (duplicate_pairs, broken_links, stale_memories).
+    """
+    return await _svc().dream_report(
+        scope=scope, similarity_threshold=similarity_threshold, max_pairs=max_pairs, stale_days=stale_days
+    )
+
+
 @mcp.tool(annotations=_ann("Review Transcript Inbox", destructive=True))
 async def memd_review_inbox(limit: int = 2, retry_unreadable: bool = False, dismiss_unreadable: bool = False) -> dict:
     """Transcript excerpts of past sessions awaiting memory review (used by the daydream prompt).
@@ -231,8 +248,9 @@ If a result reports unreadable_sessions, tell the user once, with the error it g
 
 ## Phase 2: reflect across memories
 
-1. memd_list{scope_arg} for the index. Work through it by theme; memd_get the members of each theme and
-   memd_search for neighbours the index doesn't make obvious.
+1. Start with memd_dream_report{scope_arg} to surface near-duplicate pairs, broken [[links]], and stale
+   memories in one call. Then call memd_list{scope_arg} for the full index, working through it by theme
+   (memd_get for members of each theme, memd_search for neighbours).
 2. Look for:
    - duplicates or near-duplicates that should be one memory
    - contradictions between memories
@@ -296,6 +314,7 @@ RPC_OPS = {
     "doc_get": "doc_get",
     "doc_list": "doc_list",
     "doc_forget": "doc_forget",
+    "dream_report": "dream_report",
     "stats": "stats",
 }
 
