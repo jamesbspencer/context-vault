@@ -16,10 +16,14 @@ client-agnostic:
 `SessionStart` / `UserPromptSubmit` / `SessionEnd` hooks) and reading
 `~/.claude/projects` transcripts for the inbox are specific to Claude Code's
 hook and transcript formats. Other clients can still replicate session/prompt
-recall by calling `hook_session_start` and `hook_prompt` on `/api/rpc`. Note
-also that memories saved through MCP `memd_save` currently record
-`source="claude"`, whereas `/api/rpc` `save` defaults to `source="manual"` and
-accepts a custom `source` string.
+recall by calling `hook_session_start` and `hook_prompt` on `/api/rpc`.
+
+**Client attribution:** Memories saved through MCP `memd_save` attribute
+`source` automatically from an optional `X-Memd-Client` HTTP header, falling
+back to the MCP session's `clientInfo.name` and then `"mcp"` (normalized to a
+lowercase slug, max 64 chars). Direct `/api/rpc` `save` calls also honor
+`X-Memd-Client` when `source` is omitted or blank, defaulting to `"manual"`.
+`source` is advisory, self-asserted provenance metadata.
 
 > **Security note:** `memd` binds only to `127.0.0.1:7811`, requires
 > `Authorization: Bearer <token>` on `/mcp` and `/api/rpc`, and enforces
@@ -171,6 +175,7 @@ Generic MCP server parameters:
 | Transport | Streamable HTTP (`http`) |
 | URL | `http://127.0.0.1:7811/mcp` |
 | Header | `Authorization: Bearer <token from /opt/memd/secrets/api_token>` |
+| Optional header | `X-Memd-Client: <client-slug>` (overrides MCP `clientInfo.name` for memory `source` attribution) |
 
 **Dockerized frontends (e.g., Open WebUI):** A bridge-networked container
 cannot reach the host's `127.0.0.1:7811`, and connecting via
