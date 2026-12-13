@@ -4,10 +4,15 @@ Notable changes to `memd` (`context-vault`).
 
 ## Unreleased
 
-- **Markdown snapshot export (`cli/memd_cli.py export`)**:
-  - Added `export <out_dir>` subcommand to `cli/memd_cli.py` exporting memories (`global/<name>.md` and `projects/<key>/<name>.md`) with YAML 1.2 frontmatter, links, and `[[wikilink]]` bodies (stdlib-only, path-traversal guarded, supports `--scope`, `--exact-scope`, `--status active|archived|pending_review|all`, and `--json`).
+- **Dynamic client attribution (`memd/client.py`)**:
+  - Replaced hardcoded `source="claude"` in `memd_save` with dynamic attribution (`X-Memd-Client` HTTP header → MCP `clientInfo.name` → `"mcp"`), sanitized to a max 64-char lowercase slug (and rejecting secret-shaped values).
+  - Honored `X-Memd-Client` on `/api/rpc` `save` when `source` is omitted and sanitized `source` in `Memd.save()`.
+  - Added unit tests in `tests/test_client_attribution.py`.
 
 ## 2026-12-12
+
+- **Markdown snapshot export (`cli/memd_cli.py export`)**:
+  - Added `export <out_dir>` subcommand to `cli/memd_cli.py` exporting memories (`global/<name>.md` and `projects/<key>/<name>.md`) with YAML 1.2 frontmatter, links, and `[[wikilink]]` bodies (stdlib-only, path-traversal guarded, supports `--scope`, `--exact-scope`, `--status active|archived|pending_review|all`, and `--json`).
 
 - **Host CLI (`cli/memd_cli.py`)**:
   - Added stdlib-only host CLI with `doctor` (token permissions, `/healthz`, authenticated RPC stats, unreadable inbox warnings), `stats`, `list`, `search`, `get`, `history`, `restore`, and `rpc` subcommands (proxy-safe, never echoes tokens).

@@ -28,7 +28,7 @@ prior versions are preserved in `memory_history`; and `memd_ingest_url` sets
 |------|------------|-------------|
 | `memd_search` | `query: str`, `scope?: str`, `type?: MemoryType`, `k: int = 5` (clamped `1..25`) | Hybrid full-text + semantic search (RRF) over memories and ingested document chunks (`type` restricts search to memories only). `project:<key>` searches global + that project; `global` searches global only; omitted searches all scopes. |
 | `memd_get` | `name: str`, `scope?: str` | Return full memory body, metadata, and `[[name]]` links. Pass `scope` if the name exists in multiple scopes. |
-| `memd_save` | `name: str`, `type: MemoryType`, `description: str`, `body: str`, `scope: str`, `force: bool = False` | Create a memory (`name` is slugified to kebab-case `^[a-z0-9][a-z0-9-]{0,99}$`). Refuses text matching `memd/guard.py` and near-duplicates above `MEMD_DEDUP_THRESHOLD` unless `force=true`. |
+| `memd_save` | `name: str`, `type: MemoryType`, `description: str`, `body: str`, `scope: str`, `force: bool = False` | Create a memory (`name` is slugified to kebab-case `^[a-z0-9][a-z0-9-]{0,99}$`). Records advisory `source` from `X-Memd-Client` header → MCP `clientInfo.name` → `"mcp"` (normalized to a lowercase slug, max 64 chars). Refuses text matching `memd/guard.py` and near-duplicates above `MEMD_DEDUP_THRESHOLD` unless `force=true`. |
 | `memd_update` | `name: str`, `reason: str`, `scope?: str`, `description?: str`, `body?: str`, `type?: MemoryType`, `status?: "active"` | Update given fields and snapshot the previous version in `memory_history`. `status="active"` revives an archived memory; use `memd_forget` to archive. |
 | `memd_forget` | `name: str`, `reason: str`, `scope?: str` | Soft-delete (archive) a memory. Snapshot is kept in `memory_history`. |
 | `memd_list` | `scope?: str`, `type?: MemoryType` | Compact index of active memories (`name`, `type`, `description`). |
@@ -65,7 +65,7 @@ Every endpoint except `GET /healthz` requires `Authorization: Bearer <token>`.
 
 - `GET /healthz` — Returns `200 {"status": "ok", "version": "0.1.0"}` once startup finishes (returns `503 {"status": "starting"}` if `state.memd` is not yet initialized; note that under uvicorn, HTTP connections are accepted once ASGI lifespan startup completes).
 - `POST /mcp` — MCP Streamable HTTP endpoint (DNS-rebinding protection restricts `Host` and `Origin` to `127.0.0.1`, `localhost`, and `[::1]`).
-- `POST /api/rpc` — JSON RPC endpoint for hooks and scripts. Request body: `{"op": "<op>", "args": {...}}`. Returns `200 {"result": ...}`, `400 {"error": ...}` (malformed body/`op`/`args`, unknown args, `MemdError`, or database validation/integrity error with class + SQLSTATE only), `404` for unknown ops, or `500` on unexpected DB errors.
+- `POST /api/rpc` — JSON RPC endpoint for hooks and scripts. Request body: `{"op": "<op>", "args": {...}}`. Returns `200 {"result": ...}`, `400 {"error": ...}` (malformed body/`op`/`args`, unknown args, `MemdError`, or database validation/integrity error with class + SQLSTATE only), `404` for unknown ops, or `500` on unexpected DB errors. For `op: "save"`, `args.source` (sanitized to a lowercase slug, max 64 chars) falls back to the `X-Memd-Client` header, then `"manual"`, when omitted or blank.
 
 ### Supported RPC Ops
 

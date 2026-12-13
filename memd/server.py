@@ -12,7 +12,7 @@ from typing import Literal
 import anyio
 import psycopg
 import uvicorn
-from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 from starlette.applications import Starlette
@@ -21,6 +21,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Mount, Route
 
 from . import __version__, config, db, embed
+from .client import resolve_mcp_source, resolve_rpc_source
 from .service import Memd, MemdError
 
 log = logging.getLogger("memd")
@@ -90,14 +91,20 @@ async def memd_get(name: str, scope: str | None = None) -> dict:
 
 @mcp.tool(annotations=_ann("Save Memory"))
 async def memd_save(
-    name: str, type: MemoryType, description: str, body: str, scope: str, force: bool = False
+    name: str,
+    type: MemoryType,
+    description: str,
+    body: str,
+    scope: str,
+    force: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Create a memory. name: short kebab-case slug. description: one line used for recall.
 
     body: the fact; for feedback/project add **Why:** and **How to apply:** lines; link related memories with [[name]].
     A near-duplicate is refused with the existing memory returned: update it instead, or force=true if truly different.
     """
-    return await _svc().save(name, type, description, body, scope, source="claude", force=force)
+    return await _svc().save(name, type, description, body, scope, source=resolve_mcp_source(ctx), force=force)
 
 
 @mcp.tool(annotations=_ann("Update Memory"))
@@ -313,6 +320,12 @@ async def rpc(request: Request) -> JSONResponse:
         unknown = set(args) - set(allowed)
         if unknown:
             return JSONResponse({"error": f"unknown arguments: {', '.join(sorted(unknown))}"}, status_code=400)
+        if op == "save":
+            arg_src = args.get("source")
+            if arg_src is None or isinstance(arg_src, str):
+                resolved_src = resolve_rpc_source(arg_src, request.headers.get("x-memd-client"), default="")
+                if resolved_src:
+                    args = {**args, "source": resolved_src}
         result = await fn(**args)
         return JSONResponse({"result": result})
     except MemdError as exc:

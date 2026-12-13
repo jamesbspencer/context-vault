@@ -19,6 +19,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from psycopg_pool import AsyncConnectionPool
 
 from . import chunker, guard, inbox, ingest
+from .client import sanitize_source
 from .config import Settings
 from .embed import Embedder
 from .search import CANDIDATES, SIM_WEIGHT, Hit, boost, rrf, scope_filter, tsquery_from
@@ -193,12 +194,15 @@ class Memd:
     ) -> dict[str, Any]:
         name = slugify(name)
         check_scope(scope)
+        if source is not None and not isinstance(source, str):
+            raise MemdError("source must be a string")
         if type not in TYPES:
             raise MemdError(f"type must be one of {', '.join(TYPES)}")
         description, body = description.strip(), body.strip()
         if not description or not body:
             raise MemdError("description and body are required")
-        self._guard(name, description, body)
+        self._guard(name, description, body, source or "")
+        source = sanitize_source(source, default="manual")
         [emb] = await self._embed_passages([f"{description}\n\n{body}"])
         async with self.pool.connection() as conn, conn.transaction():
             existing = await (
