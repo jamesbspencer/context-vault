@@ -128,9 +128,11 @@ class Memd:
         return [_vec(v) for v in vecs]
 
     # ── memories ───────────────────────────────────────────────────────────
-    async def _find(self, conn, name: str, scope: str | None, lock: bool = False) -> dict[str, Any]:
+    async def _find(
+        self, conn, name: str, scope: str | None, lock: bool = False, scope_param: str = "scope"
+    ) -> dict[str, Any]:
         name = slugify(name)
-        lock_sql = " FOR UPDATE" if lock else ""
+        lock_sql = " FOR NO KEY UPDATE" if lock else ""
         if scope:
             check_scope(scope)
             cur = await conn.execute(
@@ -147,12 +149,15 @@ class Memd:
             raise MemdError(f"no memory named '{name}'")
         if len(rows) > 1:
             scopes = ", ".join(r["scope"] for r in rows)
-            raise MemdError(f"'{name}' exists in several scopes ({scopes}); pass scope")
+            raise MemdError(f"'{name}' exists in several scopes ({scopes}); pass {scope_param}")
         return rows[0]
 
     async def _relink(self, conn, mem_id, scope: str, body: str) -> None:
         await conn.execute("DELETE FROM links WHERE src_id = %s", (mem_id,))
-        for target in {slugify(t) for t in _LINK.findall(body)}:
+        targets = {
+            slug for raw in _LINK.findall(body) if (slug := re.sub(r"[^a-z0-9]+", "-", raw.lower()).strip("-")[:100])
+        }
+        for target in targets:
             cur = await conn.execute(
                 "SELECT id FROM memories WHERE name = %s AND scope IN (%s, 'global') "
                 "ORDER BY (scope = %s) DESC LIMIT 1",
@@ -317,6 +322,91 @@ class Memd:
             await self._snapshot(conn, row, f"forget: {reason}")
             await conn.execute("UPDATE memories SET status='archived', updated_at=now() WHERE id=%s", (row["id"],))
         return {"status": "archived", "name": row["name"], "scope": row["scope"]}
+
+    async def move(
+        self,
+        name: str,
+        reason: str,
+        from_scope: str | None = None,
+        to_scope: str | None = None,
+        new_name: str | None = None,
+    ) -> dict[str, Any]:
+        """Atomically re-scope and/or rename a memory in place, preserving id, history, and in-scope backlinks."""
+        if not isinstance(name, str) or not name.strip():
+            raise MemdError("name is required")
+        source_name = slugify(name)
+        if not isinstance(reason, str) or not reason.strip():
+            raise MemdError("reason is required")
+        reason = reason.strip()
+        if to_scope is None and new_name is None:
+            raise MemdError("provide to_scope and/or new_name")
+        if from_scope is not None:
+            if not isinstance(from_scope, str):
+                raise MemdError("from_scope must be a string")
+            check_scope(from_scope)
+        if to_scope is not None:
+            if not isinstance(to_scope, str):
+                raise MemdError("to_scope must be a string")
+            check_scope(to_scope)
+        target_name: str | None = None
+        if new_name is not None:
+            if not isinstance(new_name, str):
+                raise MemdError("new_name must be a string")
+            target_name = slugify(new_name)
+        self._guard(reason, to_scope or "", new_name or "", target_name or "")
+
+        async with self.pool.connection() as conn, conn.transaction():
+            row = await self._find(conn, source_name, from_scope, lock=True, scope_param="from_scope")
+            final_scope = to_scope if to_scope is not None else row["scope"]
+            final_name = target_name if target_name is not None else row["name"]
+            if (final_scope, final_name) == (row["scope"], row["name"]):
+                raise MemdError(f"no change: '{row['name']}' is already at {row['scope']}/{row['name']}")
+            conflict = await (
+                await conn.execute(
+                    "SELECT status::text AS status FROM memories WHERE scope = %s AND name = %s AND id <> %s",
+                    (final_scope, final_name, row["id"]),
+                )
+            ).fetchone()
+            if conflict:
+                extra = f" (status: {conflict['status']})" if conflict["status"] != "active" else ""
+                raise MemdError(f"a memory named '{final_name}' already exists in scope {final_scope}{extra}")
+            await self._snapshot(conn, row, f"move to {final_scope}/{final_name}: {reason}")
+            try:
+                updated = await (
+                    await conn.execute(
+                        f"UPDATE memories SET scope = %s, name = %s, updated_at = now() "
+                        f"WHERE id = %s RETURNING {_MEMORY_COLS}",
+                        (final_scope, final_name, row["id"]),
+                    )
+                ).fetchone()
+            except psycopg.errors.UniqueViolation:
+                raise MemdError(f"a memory named '{final_name}' already exists in scope {final_scope}") from None
+            await self._relink(conn, updated["id"], final_scope, updated["body"])
+            incoming = await (
+                await conn.execute(
+                    "SELECT m.id, m.scope, m.name, m.body "
+                    "FROM links l JOIN memories m ON m.id = l.src_id "
+                    "WHERE l.dst_id = %s ORDER BY m.scope, m.name",
+                    (updated["id"],),
+                )
+            ).fetchall()
+            affected_backlinks: list[str] = []
+            scope_changed = final_scope != row["scope"]
+            name_changed = final_name != row["name"]
+            for src in incoming:
+                lost_visibility = scope_changed and final_scope != "global" and src["scope"] != final_scope
+                if lost_visibility:
+                    await self._relink(conn, src["id"], src["scope"], src["body"])
+                if lost_visibility or name_changed:
+                    affected_backlinks.append(f"{src['scope']}/{src['name']}")
+        result: dict[str, Any] = {
+            "status": "moved",
+            "from": {"scope": row["scope"], "name": row["name"]},
+            "memory": _memory_out(updated, body=False),
+        }
+        if affected_backlinks:
+            result["affected_backlinks"] = affected_backlinks
+        return result
 
     async def list(
         self, scope: str | None = None, type: str | None = None, status: str = "active", exact_scope: bool = False

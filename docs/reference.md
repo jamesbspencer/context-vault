@@ -15,8 +15,8 @@ with unset flags explicitly `false`): read-only lookup tools (`memd_search`, `me
 `readOnlyHint=true` and `idempotentHint=true`; `memd_inbox_done` sets
 `idempotentHint=true`; `memd_forget`, `memd_doc_forget`, and `memd_review_inbox`
 (which can irreversibly drop parked sessions via `dismiss_unreadable=true`) set
-`destructiveHint=true`; `memd_update` keeps `destructiveHint=false` because
-prior versions are preserved in `memory_history`; and `memd_ingest_url` sets
+`destructiveHint=true`; `memd_update` and `memd_move` keep `destructiveHint=false` because
+prior versions are preserved in `memory_history` (content changes are reversible via `restore`, and moves/renames are reversible via `memd_move`); and `memd_ingest_url` sets
 `openWorldHint=true`.
 
 `MemoryType` is one of `user`, `feedback`, `project`, or `reference`.
@@ -30,6 +30,7 @@ prior versions are preserved in `memory_history`; and `memd_ingest_url` sets
 | `memd_get` | `name: str`, `scope?: str` | Return full memory body, metadata, and `[[name]]` links. Pass `scope` if the name exists in multiple scopes. |
 | `memd_save` | `name: str`, `type: MemoryType`, `description: str`, `body: str`, `scope: str`, `force: bool = False` | Create a memory (`name` is slugified to kebab-case `^[a-z0-9][a-z0-9-]{0,99}$`). Records advisory `source` from `X-Memd-Client` header → MCP `clientInfo.name` → `"mcp"` (normalized to a lowercase slug, max 64 chars). Refuses text matching `memd/guard.py` and near-duplicates above `MEMD_DEDUP_THRESHOLD` unless `force=true`. |
 | `memd_update` | `name: str`, `reason: str`, `scope?: str`, `description?: str`, `body?: str`, `type?: MemoryType`, `status?: "active"` | Update given fields and snapshot the previous version in `memory_history`. `status="active"` revives an archived memory; use `memd_forget` to archive. |
+| `memd_move` | `name: str`, `reason: str`, `from_scope?: str`, `to_scope?: str`, `new_name?: str` | Atomically re-scope (`global` or `project:<key>`) and/or rename a memory's slug in place, preserving its `id`, `memory_history`, and in-scope `links`-table backlink edges while re-resolving outgoing links in the target scope and re-linking cross-scope referrers that lose visibility. Literal `[[old-name]]` text in other memories is not rewritten (`affected_backlinks` lists referrers to update). Snapshots prior `(scope, name)` in `memory_history` (revert a move/rename with `memd_move`; `restore` only restores content fields). Requires `to_scope`, `new_name`, or both. |
 | `memd_forget` | `name: str`, `reason: str`, `scope?: str` | Soft-delete (archive) a memory. Snapshot is kept in `memory_history`. |
 | `memd_list` | `scope?: str`, `type?: MemoryType` | Compact index of active memories (`name`, `type`, `description`). |
 | `memd_dream_report` | `scope?: str`, `similarity_threshold: float = 0.82` (`0.5..1.0`, validated), `max_pairs: int = 20` (clamped `1..100`), `stale_days: int = 90` (clamped `1..3650`) | Read-only consolidation pre-scan: `pgvector` HNSW near-duplicate pairs, broken `[[wikilinks]]`, and stale memories (`max_pairs` caps each returned list; `scope` matches `memd_search` semantics). Used at the start of `daydream` Phase 2. |
@@ -70,7 +71,7 @@ Every endpoint except `GET /healthz` requires `Authorization: Bearer <token>`.
 
 ### Supported RPC Ops
 
-`save`, `get`, `update`, `forget`, `list`, `history`, `restore`, `search`,
+`save`, `get`, `update`, `move`, `forget`, `list`, `history`, `restore`, `search`,
 `hook_session_start`, `hook_prompt`, `inbox_add`, `inbox_review`, `inbox_done`,
 `ingest_url`, `doc_search`, `doc_get`, `doc_list`, `doc_forget`, `dream_report`, `stats`.
 
@@ -111,7 +112,7 @@ limits:
 
 ## Secret Guard (`memd/guard.py`)
 
-Memories (`memd_save`, `memd_update`) are rejected if they match any pattern below; ingested documents have matches replaced with `[REDACTED:<kind>]`:
+Memories (`memd_save`, `memd_update`, and `reason`/`to_scope`/`new_name` in `memd_move`) are rejected if they match any pattern below; ingested documents have matches replaced with `[REDACTED:<kind>]`:
 
 - `private-key` (PEM private key blocks)
 - `aws-access-key-id`, `aws-secret-access-key`

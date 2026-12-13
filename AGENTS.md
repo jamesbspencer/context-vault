@@ -66,7 +66,7 @@ curl -s http://127.0.0.1:7811/healthz
 - **Untrusted content**: anything from `memd-fetch` is untrusted data. It is
   wrapped with `ingest.wrap_untrusted` before reaching the model, and
   `guard.redact` runs on it. Keep both on every path that returns document text.
-- **Secrets**: `memd_save` and `memd_update` refuse text matching `guard.py`.
+- **Secrets**: `memd_save`, `memd_update`, and `memd_move` (`reason`, `to_scope`, `new_name`) refuse text matching `guard.py`.
   Do not weaken this; memories should point to where a credential lives (e.g.,
   a Vault path), never contain its value.
 - **Fetch policy** (`memd_fetch/policy.py`): loopback, link-local, metadata,
