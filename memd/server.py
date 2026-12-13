@@ -130,6 +130,24 @@ async def memd_forget(name: str, reason: str, scope: str | None = None) -> dict:
     return await _svc().forget(name, reason, scope)
 
 
+@mcp.tool(annotations=_ann("Move or Rename Memory"))
+async def memd_move(
+    name: str,
+    reason: str,
+    from_scope: str | None = None,
+    to_scope: str | None = None,
+    new_name: str | None = None,
+) -> dict:
+    """Move a memory to another scope ('global' or 'project:<key>') and/or rename its slug in place.
+
+    Preserves the memory's id, history snapshots, and in-scope backlink edges; re-resolves outgoing
+    [[links]] in the target scope and prunes/re-links cross-scope backlinks that lose visibility.
+    Literal [[old-name]] text in other memories is not rewritten (returns affected_backlinks when
+    applicable). Provide to_scope, new_name, or both.
+    """
+    return await _svc().move(name, reason, from_scope=from_scope, to_scope=to_scope, new_name=new_name)
+
+
 @mcp.tool(annotations=_ann("List Memories", read_only=True, idempotent=True))
 async def memd_list(scope: str | None = None, type: MemoryType | None = None) -> dict:
     """Compact index of active memories (name, type, description)."""
@@ -300,6 +318,7 @@ RPC_OPS = {
     "get": "get",
     "update": "update",
     "forget": "forget",
+    "move": "move",
     "list": "list",
     "history": "history",
     "restore": "restore",
