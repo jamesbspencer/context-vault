@@ -18,7 +18,7 @@ import psycopg
 from mcp.server.mcpserver.exceptions import ToolError
 from psycopg_pool import AsyncConnectionPool
 
-from . import chunker, guard, inbox, ingest
+from . import chunker, dream, guard, inbox, ingest
 from .client import sanitize_source
 from .config import Settings
 from .embed import Embedder
@@ -34,7 +34,7 @@ RECALL_DOC_CHARS = 2000  # of a document chunk shown in recall
 KEY_MEMO_TTL = 60.0  # seconds; lets hand edits of project_keys take effect without a restart
 _REPO_ID = re.compile(r"^[0-9a-f]{16,64}$")
 _SCOPE = re.compile(r"^(global|project:[A-Za-z0-9._-]{1,200})$")
-_LINK = re.compile(r"\[\[([A-Za-z0-9_ -]{1,100})\]\]")
+_LINK = dream.LINK_RE
 CRAWL_CONCURRENCY = 4  # sub-pages fetched and embedded at once
 CONTEXT_LIMIT = 9_000  # Claude Code caps hook additionalContext at 10,000 chars
 
@@ -1267,3 +1267,107 @@ class Memd:
             ).fetchone()
             counts = await _inbox_counts(conn)
         return {**row, "inbox_pending": counts["pending"], "inbox_unreadable": counts["unreadable"]}
+
+    async def dream_report(
+        self,
+        scope: str | None = None,
+        similarity_threshold: float = 0.82,
+        max_pairs: int = 20,
+        stale_days: int = 90,
+    ) -> dict[str, Any]:
+        """Read-only consolidation pre-scan: near-duplicate pairs, broken [[links]], and stale memories."""
+        if scope is not None:
+            if not isinstance(scope, str):
+                raise MemdError("scope must be a string")
+            check_scope(scope)
+        try:
+            threshold = dream.validate_similarity_threshold(similarity_threshold)
+        except ValueError as exc:
+            raise MemdError(str(exc)) from None
+        max_pairs = _clamp_int(max_pairs, "max_pairs", 1, 100)
+        stale_days = _clamp_int(stale_days, "stale_days", 1, 3650)
+
+        sf, sargs = scope_filter(scope)
+        sfa, sa_args = scope_filter(scope, "a.scope")
+        sfb, sb_args = scope_filter(scope, "b.scope")
+        max_dist = max(0.0, 1.0 - threshold)
+
+        async with self.pool.connection() as conn, conn.transaction():
+            await conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            await conn.execute("SET LOCAL statement_timeout = '10s'")
+            active_rows = await (
+                await conn.execute(
+                    "SELECT name, scope, CASE WHEN body LIKE '%%[[%%' THEN body ELSE '' END AS body "
+                    f"FROM memories WHERE status = 'active' AND {sf} ORDER BY scope, name",
+                    sargs,
+                )
+            ).fetchall()
+            # Use a LATERAL top-10 HNSW neighbor lookup per active memory (O(N log N)) and
+            # deduplicate unordered pairs with a.id < b.id outside the LATERAL.
+            pair_rows = await (
+                await conn.execute(
+                    "SELECT a.name AS a_name, a.scope AS a_scope, a.type::text AS a_type, a.description AS a_description, "
+                    "b.name AS b_name, b.scope AS b_scope, b.type::text AS b_type, b.description AS b_description, "
+                    "1 - b.dist AS sim "
+                    "FROM memories a "
+                    "CROSS JOIN LATERAL ("
+                    "  SELECT b.id, b.name, b.scope, b.type, b.description, (b.embedding <=> a.embedding) AS dist "
+                    f"  FROM memories b WHERE b.status = 'active' AND {sfb} AND b.id <> a.id "
+                    "  ORDER BY b.embedding <=> a.embedding ASC LIMIT 10"
+                    ") b "
+                    f"WHERE a.status = 'active' AND {sfa} AND a.id < b.id AND b.dist <= %s "
+                    "ORDER BY b.dist ASC, a.scope, a.name, b.scope, b.name LIMIT %s",
+                    [*sb_args, *sa_args, max_dist, max_pairs],
+                )
+            ).fetchall()
+            stale_rows = await (
+                await conn.execute(
+                    "SELECT name, scope, type::text AS type, description, updated_at, last_accessed_at, access_count "
+                    f"FROM memories WHERE status = 'active' AND {sf} "
+                    "AND updated_at < now() - make_interval(days => %s) "
+                    "AND (last_accessed_at IS NULL OR last_accessed_at < now() - make_interval(days => %s)) "
+                    "ORDER BY updated_at ASC, scope, name LIMIT %s",
+                    [*sargs, stale_days, stale_days, max_pairs],
+                )
+            ).fetchall()
+
+        active_keys = {(r["scope"], r["name"]) for r in active_rows}
+        broken_links, broken_total = dream.find_broken_links(active_rows, active_keys, limit=max_pairs)
+        return {
+            "scope": scope or "all",
+            "active_memories": len(active_rows),
+            "similarity_threshold": threshold,
+            "stale_days": stale_days,
+            "duplicate_pairs": [
+                {
+                    "a": {
+                        "name": r["a_name"],
+                        "scope": r["a_scope"],
+                        "type": r["a_type"],
+                        "description": r["a_description"],
+                    },
+                    "b": {
+                        "name": r["b_name"],
+                        "scope": r["b_scope"],
+                        "type": r["b_type"],
+                        "description": r["b_description"],
+                    },
+                    "similarity": round(float(r["sim"]), 3),
+                }
+                for r in pair_rows
+            ],
+            "broken_links": broken_links,
+            "broken_link_count": broken_total,
+            "stale_memories": [
+                {
+                    "name": r["name"],
+                    "scope": r["scope"],
+                    "type": r["type"],
+                    "description": r["description"],
+                    "updated_at": _iso(r["updated_at"]),
+                    "last_accessed_at": _iso(r["last_accessed_at"]),
+                    "access_count": r["access_count"],
+                }
+                for r in stale_rows
+            ],
+        }

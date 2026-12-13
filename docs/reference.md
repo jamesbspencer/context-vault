@@ -10,8 +10,8 @@ All MCP tools are served over Streamable HTTP at `POST /mcp` (authenticated with
 `Authorization: Bearer <token>` and restricted to loopback `Host`/`Origin`
 headers). Every tool declares all five MCP `ToolAnnotations` fields explicitly
 (`title`, `readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`,
-with unset flags explicitly `false`): read-only lookup tools (`memd_search`,
-`memd_get`, `memd_list`, `memd_doc_search`, `memd_doc_get`, `memd_doc_list`) set
+with unset flags explicitly `false`): read-only lookup tools (`memd_search`, `memd_get`, `memd_list`,
+`memd_dream_report`, `memd_doc_search`, `memd_doc_get`, `memd_doc_list`) set
 `readOnlyHint=true` and `idempotentHint=true`; `memd_inbox_done` sets
 `idempotentHint=true`; `memd_forget`, `memd_doc_forget`, and `memd_review_inbox`
 (which can irreversibly drop parked sessions via `dismiss_unreadable=true`) set
@@ -32,6 +32,7 @@ prior versions are preserved in `memory_history`; and `memd_ingest_url` sets
 | `memd_update` | `name: str`, `reason: str`, `scope?: str`, `description?: str`, `body?: str`, `type?: MemoryType`, `status?: "active"` | Update given fields and snapshot the previous version in `memory_history`. `status="active"` revives an archived memory; use `memd_forget` to archive. |
 | `memd_forget` | `name: str`, `reason: str`, `scope?: str` | Soft-delete (archive) a memory. Snapshot is kept in `memory_history`. |
 | `memd_list` | `scope?: str`, `type?: MemoryType` | Compact index of active memories (`name`, `type`, `description`). |
+| `memd_dream_report` | `scope?: str`, `similarity_threshold: float = 0.82` (`0.5..1.0`, validated), `max_pairs: int = 20` (clamped `1..100`), `stale_days: int = 90` (clamped `1..3650`) | Read-only consolidation pre-scan: `pgvector` HNSW near-duplicate pairs, broken `[[wikilinks]]`, and stale memories (`max_pairs` caps each returned list; `scope` matches `memd_search` semantics). Used at the start of `daydream` Phase 2. |
 
 ### Transcript Inbox
 
@@ -71,7 +72,7 @@ Every endpoint except `GET /healthz` requires `Authorization: Bearer <token>`.
 
 `save`, `get`, `update`, `forget`, `list`, `history`, `restore`, `search`,
 `hook_session_start`, `hook_prompt`, `inbox_add`, `inbox_review`, `inbox_done`,
-`ingest_url`, `doc_search`, `doc_get`, `doc_list`, `doc_forget`, `stats`.
+`ingest_url`, `doc_search`, `doc_get`, `doc_list`, `doc_forget`, `dream_report`, `stats`.
 
 Note that `history`, `restore`, `hook_session_start`, `hook_prompt`, `inbox_add`,
 and `stats` are exposed on `/api/rpc` (for hooks and administration; see

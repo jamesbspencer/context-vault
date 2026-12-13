@@ -4,12 +4,17 @@ Notable changes to `memd` (`context-vault`).
 
 ## Unreleased
 
+- **Server-side `memd_dream_report` tool (`memd/dream.py`, `memd/service.py`, `memd/server.py`)**:
+  - Added read-only `memd_dream_report` MCP tool and `dream_report` RPC op scanning active memories for `pgvector` near-duplicate pairs, broken `[[wikilinks]]`, and stale memories in one call.
+  - Updated `daydream` Phase 2 prompt to start with `memd_dream_report` before theme-by-theme reflection.
+  - Added unit tests in `tests/test_dream_report.py` and updated `tests/test_mcp_annotations.py` (14 tools).
+
+## 2026-12-12
+
 - **Dynamic client attribution (`memd/client.py`)**:
   - Replaced hardcoded `source="claude"` in `memd_save` with dynamic attribution (`X-Memd-Client` HTTP header → MCP `clientInfo.name` → `"mcp"`), sanitized to a max 64-char lowercase slug (and rejecting secret-shaped values).
   - Honored `X-Memd-Client` on `/api/rpc` `save` when `source` is omitted and sanitized `source` in `Memd.save()`.
   - Added unit tests in `tests/test_client_attribution.py`.
-
-## 2026-12-12
 
 - **Markdown snapshot export (`cli/memd_cli.py export`)**:
   - Added `export <out_dir>` subcommand to `cli/memd_cli.py` exporting memories (`global/<name>.md` and `projects/<key>/<name>.md`) with YAML 1.2 frontmatter, links, and `[[wikilink]]` bodies (stdlib-only, path-traversal guarded, supports `--scope`, `--exact-scope`, `--status active|archived|pending_review|all`, and `--json`).
