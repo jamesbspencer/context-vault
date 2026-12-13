@@ -22,7 +22,7 @@ x-hardening: &hardening
 services:
   memd:
     <<: *hardening
-    image: memd:${MEMD_TAG:-latest}
+    image: ${MEMD_IMAGE_PREFIX:-}memd:${MEMD_TAG:-latest}
     read_only: true
     cap_drop: [ALL]
     tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=64m"]
@@ -52,7 +52,7 @@ services:
 
   memd-fetch:
     <<: *hardening
-    image: memd-fetch:${MEMD_TAG:-latest}
+    image: ${MEMD_IMAGE_PREFIX:-}memd-fetch:${MEMD_TAG:-latest}
     read_only: true
     cap_drop: [ALL]
     tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=64m"]

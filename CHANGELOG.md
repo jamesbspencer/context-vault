@@ -4,12 +4,16 @@ Notable changes to `memd` (`context-vault`).
 
 ## Unreleased
 
+- **Manual GHCR container publish workflow (`.github/workflows/publish.yml`)**:
+  - Added a `workflow_dispatch` GitHub Actions workflow to build and publish `ghcr.io/<owner>/memd` and `ghcr.io/<owner>/memd-fetch` (`linux/amd64`) using `GITHUB_TOKEN`, pinned Docker actions, `main`-scoped GHA layer caching, validated optional `tag` (rejecting `tag=latest` in favor of `main`-only `publish_latest`), and explicit per-image OCI `title`/`description` labels.
+  - Parameterized optional `MEMD_IMAGE_PREFIX` in `deploy/compose.yaml` (empty by default for local builds) so `/opt/memd/.env` can switch between local and GHCR images without editing `compose.yaml`.
+
+## 2026-12-13
+
 - **Atomic `memd_move` & rename (`memd/service.py`, `memd/server.py`)**:
   - Added `memd_move` MCP tool and `move` RPC op (`Memd.move()`) to re-scope (`to_scope`) and/or rename (`new_name`) a memory in place inside a single transaction, preserving its `id`, `memory_history` snapshots, and in-scope `links`-table backlink edges while re-resolving outgoing links, pruning/re-linking cross-scope referrers that lose visibility, and reporting `affected_backlinks`.
   - Switched `_find(..., lock=True)` from `FOR UPDATE` to `FOR NO KEY UPDATE` to avoid `FOR KEY SHARE` FK deadlocks during `_relink()`, and skipped degenerate empty wikilinks in `_relink()`.
   - Added unit tests in `tests/test_move.py` and updated `tests/test_mcp_annotations.py` (15 tools).
-
-## 2026-12-13
 
 - **Server-side `memd_dream_report` tool (`memd/dream.py`, `memd/service.py`, `memd/server.py`)**:
   - Added read-only `memd_dream_report` MCP tool and `dream_report` RPC op scanning active memories for `pgvector` near-duplicate pairs, broken `[[wikilinks]]`, and stale memories in one call.

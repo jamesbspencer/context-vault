@@ -67,7 +67,7 @@ Dockerfile            memd image
 Dockerfile.fetch      memd-fetch image
 .dockerignore         Docker build context exclusions
 pyproject.toml        ruff lint and pytest configuration
-.github/workflows/    GitHub Actions PR lint and unit test workflow
+.github/workflows/    GitHub Actions workflows (PR lint/tests and manual GHCR container publish)
 deploy/compose.yaml   source of /opt/memd/compose.yaml
 fetch.yaml.example    memd-fetch address policy template
 AGENTS.md             instructions for coding agents working in this repo
@@ -93,6 +93,12 @@ docker build -f Dockerfile.fetch -t memd-fetch:$TAG -t memd-fetch:latest .
 The memd build downloads the embedding model (`BAAI/bge-small-en-v1.5`, about
 65 MB) into the image. Nothing is downloaded at runtime.
 
+Alternatively, you can trigger the manual **Publish Containers to GHCR** workflow
+(`.github/workflows/publish.yml`) to build `linux/amd64` images at
+`ghcr.io/<owner>/memd` and `ghcr.io/<owner>/memd-fetch`, then set
+`MEMD_IMAGE_PREFIX=ghcr.io/<owner>/` in `/opt/memd/.env` and pull them with
+`docker compose pull`.
+
 ### 2. Prepare `/opt/memd`
 
 ```bash
@@ -113,8 +119,9 @@ If your uid/gid isn't 1002, record it for compose:
 printf 'MEMD_UID=%s\nMEMD_GID=%s\n' "$(id -u)" "$(id -g)" > /opt/memd/.env
 ```
 
-Optional `.env` settings: `MEMD_TAG` (image tag, default `latest`) and
-`MEMD_HOST_TRANSCRIPTS_DIR` (default `$HOME/.claude/projects`).
+Optional `.env` settings: `MEMD_IMAGE_PREFIX` (registry prefix ending in `/`,
+e.g. `ghcr.io/<owner>/`, default empty for local builds), `MEMD_TAG` (image tag,
+default `latest`), and `MEMD_HOST_TRANSCRIPTS_DIR` (default `$HOME/.claude/projects`).
 
 ### 3. Start the stack
 

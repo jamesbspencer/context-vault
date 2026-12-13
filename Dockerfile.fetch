@@ -14,7 +14,8 @@ RUN rm -f /app/memd_fetch/requirements.txt /app/memd_fetch/constraints.txt \
  && chmod -R a+rX /app
 
 FROM ${PYTHON_IMAGE}
-LABEL org.opencontainers.image.title=memd-fetch
+LABEL org.opencontainers.image.title=memd-fetch \
+      org.opencontainers.image.description="Policy-checked URL fetcher for memd"
 COPY --from=build /venv /venv
 COPY --from=build /app /app
 ENV PATH=/venv/bin:$PATH \
