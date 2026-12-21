@@ -71,7 +71,7 @@ def load() -> Settings:
         db_user=os.environ.get("MEMD_DB_USER", "memd"),
         db_password=_read_secret("MEMD_DB_PASSWORD", "MEMD_DB_PASSWORD_FILE"),
         api_token=_read_secret("MEMD_API_TOKEN", "MEMD_API_TOKEN_FILE"),
-        listen_host=os.environ.get("MEMD_LISTEN_HOST", "0.0.0.0"),
+        listen_host=os.environ.get("MEMD_LISTEN_HOST") or "127.0.0.1",
         listen_port=_int("MEMD_LISTEN_PORT", 7811),
         fetch_url=os.environ.get("MEMD_FETCH_URL", "http://memd-fetch-internal:8080"),
         embedder=os.environ.get("MEMD_EMBEDDER", "fastembed"),

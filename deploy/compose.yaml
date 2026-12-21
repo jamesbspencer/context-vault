@@ -29,6 +29,7 @@ services:
     mem_limit: 1g
     ports: ["127.0.0.1:7811:7811"]
     environment:
+      MEMD_LISTEN_HOST: "0.0.0.0"
       MEMD_DB_HOST: memd-db
       MEMD_DB_NAME: memd
       MEMD_DB_USER: memd
