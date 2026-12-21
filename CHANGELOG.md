@@ -4,6 +4,10 @@ Notable changes to `memd` (`context-vault`).
 
 ## Unreleased
 
+- **Loopback default & offline hybrid-search eval (`memd/config.py`, `deploy/compose.yaml`, `tests/test_search_eval.py`)**:
+  - Changed the `MEMD_LISTEN_HOST` code default from `0.0.0.0` to `127.0.0.1` to prevent accidental LAN exposure when running `memd.server` outside Docker, and set `MEMD_LISTEN_HOST: "0.0.0.0"` explicitly in `deploy/compose.yaml` (where host exposure remains `127.0.0.1:7811`).
+  - Added an offline golden query evaluation test suite (`tests/test_search_eval.py`) verifying hybrid RRF ranking, `boost`, `SIM_WEIGHT`, scope isolation, and the loopback bind default without requiring PostgreSQL or an ONNX model.
+
 - **Manual GHCR container publish workflow (`.github/workflows/publish.yml`)**:
   - Added a `workflow_dispatch` GitHub Actions workflow to build and publish `ghcr.io/<owner>/memd` and `ghcr.io/<owner>/memd-fetch` (`linux/amd64`) using `GITHUB_TOKEN`, pinned Docker actions, `main`-scoped GHA layer caching, validated optional `tag` (rejecting `tag=latest` in favor of `main`-only `publish_latest`), and explicit per-image OCI `title`/`description` labels.
   - Parameterized optional `MEMD_IMAGE_PREFIX` in `deploy/compose.yaml` (empty by default for local builds) so `/opt/memd/.env` can switch between local and GHCR images without editing `compose.yaml`.

@@ -245,8 +245,8 @@ memd reads its settings from the environment (`memd/config.py`):
 
 | Variable | Default | Meaning |
 |----------|---------|---------|
-| `MEMD_LISTEN_HOST` / `_PORT` | `0.0.0.0` / `7811` | HTTP bind host and port |
-| `MEMD_DB_HOST` / `_PORT` / `_NAME` / `_USER` | `127.0.0.1` / `5432` / `memd` / `memd` | Database |
+| `MEMD_LISTEN_HOST` / `_PORT` | `127.0.0.1` / `7811` (`0.0.0.0` in compose) | HTTP bind host and port |
+| `MEMD_DB_HOST` / `_PORT` / `_NAME` / `_USER` | `127.0.0.1` / `5432` / `memd` / `memd` (`memd-db` in compose) | Database |
 | `MEMD_DB_PASSWORD[_FILE]`, `MEMD_API_TOKEN[_FILE]` | none | Secrets (the `_FILE` form is used in compose) |
 | `MEMD_FETCH_URL` | `http://memd-fetch-internal:8080` | memd-fetch endpoint |
 | `MEMD_MODEL` | `BAAI/bge-small-en-v1.5` | Embedding model (must match the one baked into the image) |
