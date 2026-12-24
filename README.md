@@ -61,7 +61,8 @@ hooks/
   memd_hook.py        Claude Code lifecycle hook script (stdlib only)
 tests/                unit test suite (pytest, no DB or model required)
 docs/
-  clients.md          setup guides for Claude Code, Gemini, Codex/ChatGPT, Ollama, and RPC scripts
+  clients.md          client reference: Claude Code, Gemini, Codex/ChatGPT, Ollama, and RPC scripts
+  claude-code.md      step-by-step Claude Code setup guide
   reference.md        MCP tool signatures, RPC API, fetch policy, and DB schema
 Dockerfile            memd image
 Dockerfile.fetch      memd-fetch image
@@ -139,7 +140,9 @@ On first start, the memd logs show migrations `001_init.sql` through
 
 See [docs/clients.md](docs/clients.md) for client setup instructions, including:
 
-- **Claude Code** (MCP registration and optional `hooks/memd_hook.py` lifecycle hooks)
+- **Claude Code** (MCP registration and optional `hooks/memd_hook.py`
+  lifecycle hooks; step-by-step guide in
+  [docs/claude-code.md](docs/claude-code.md))
 - **Gemini CLI & Antigravity**
 - **OpenAI Codex CLI & ChatGPT**
 - **Ollama & local model frontends** (Open WebUI, Cline, Continue, Goose, OpenCode, Cursor)
@@ -230,9 +233,13 @@ exposes the service directly, for hooks and scripts. Ops: `save`, `get`,
 
 ```bash
 curl -s -X POST http://127.0.0.1:7811/api/rpc \
-  -H "Authorization: Bearer $(cat /opt/memd/secrets/api_token)" \
+  -H @<(printf 'Authorization: Bearer %s\n' "$(cat /opt/memd/secrets/api_token)") \
   -H 'Content-Type: application/json' -d '{"op":"stats"}'
 ```
+
+`-H @file` (curl 7.55 or later) reads the header from a file, here a bash or zsh
+process substitution. Because `printf` is a shell builtin, the token doesn't
+appear in any process's arguments.
 
 `hook_session_start` and `hook_prompt` return the `<memd-context>` and
 `<memd-recall>` blocks meant for Claude Code's SessionStart and UserPromptSubmit

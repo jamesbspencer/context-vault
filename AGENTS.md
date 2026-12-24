@@ -6,9 +6,12 @@ Instructions for coding agents working in this repository.
 an MCP server (`memd/`), a URL fetcher (`memd_fetch/`), a hook script
 (`hooks/memd_hook.py`), a host CLI (`cli/memd_cli.py`), and pgvector storage,
 run with Docker Compose from `/opt/memd`. See [README.md](README.md) for
-architecture and installation, [docs/clients.md](docs/clients.md) for client
-setup (Claude Code, Gemini, Codex/ChatGPT, Ollama, RPC scripts), and
+architecture and installation, [docs/claude-code.md](docs/claude-code.md) for
+the step-by-step Claude Code setup, [docs/clients.md](docs/clients.md) for the
+client reference (Claude Code, Gemini, Codex/ChatGPT, Ollama, RPC scripts), and
 [docs/reference.md](docs/reference.md) for API, policy, and schema details.
+The Claude Code registration command and hook JSON appear in both
+`claude-code.md` and `clients.md`; change them together.
 
 ## Project conventions
 
