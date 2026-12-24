@@ -2,7 +2,9 @@
 
 Technical reference for `memd` MCP tools, HTTP/RPC endpoints, `memd-fetch`
 policy, secret guard rules, and PostgreSQL schema. See [README.md](../README.md)
-for architecture and installation, and [clients.md](clients.md) for client setup.
+for architecture and installation, [claude-code.md](claude-code.md) for the
+step-by-step Claude Code setup, and [clients.md](clients.md) for the client
+reference.
 
 ## MCP Tools
 

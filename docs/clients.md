@@ -34,6 +34,10 @@ lowercase slug, max 64 chars). Direct `/api/rpc` `save` calls also honor
 
 ## Claude Code
 
+For a step-by-step walkthrough, including a `CLAUDE.md` section that makes
+Claude use `memd` in place of its built-in memory files, see
+[claude-code.md](claude-code.md). This section is the reference.
+
 ### Register the MCP server
 
 ```bash
@@ -41,7 +45,9 @@ claude mcp add --scope user --transport http memd http://127.0.0.1:7811/mcp \
   --header "Authorization: Bearer $(cat /opt/memd/secrets/api_token)"
 ```
 
-This stores the token in `~/.claude.json` (keep mode `0600`, and re-run after
+The token is part of the command's arguments while it runs, so other local
+users could see it in `ps` for that moment; run it on a single-user host.
+It then stays in `~/.claude.json` (keep mode `0600`, and re-run after
 rotating `/opt/memd/secrets/api_token`). See [Prompts](../README.md#prompts) for
 `/mcp__memd__daydream`.
 
