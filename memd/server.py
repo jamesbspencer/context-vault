@@ -561,12 +561,27 @@ class BearerAuth:
         await self.app(scope, receive, send)
 
 
+DEFAULT_ALLOWED_HOSTS = ("127.0.0.1:*", "localhost:*", "[::1]:*")
+
+
+def build_allowed_hosts(extra_allowed_hosts: tuple[str, ...] = ()) -> list[str]:
+    """Return loopback Host patterns plus any validated MEMD_EXTRA_ALLOWED_HOSTS entries."""
+    hosts = list(DEFAULT_ALLOWED_HOSTS)
+    for entry in extra_allowed_hosts:
+        if entry not in hosts:
+            hosts.append(entry)
+    return hosts
+
+
 def build_app(settings: config.Settings):
+    allowed_hosts = build_allowed_hosts(settings.extra_allowed_hosts)
+    if settings.extra_allowed_hosts:
+        log.info("mcp extra allowed hosts enabled: %s", ", ".join(settings.extra_allowed_hosts))
     mcp_app = mcp.streamable_http_app(
         host=settings.listen_host,
         transport_security=TransportSecuritySettings(
             enable_dns_rebinding_protection=True,
-            allowed_hosts=["127.0.0.1:*", "localhost:*", "[::1]:*"],
+            allowed_hosts=allowed_hosts,
             allowed_origins=["http://127.0.0.1:*", "http://localhost:*", "http://[::1]:*"],
         ),
     )
@@ -601,7 +616,10 @@ def build_app(settings: config.Settings):
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    settings = config.load()
+    try:
+        settings = config.load()
+    except (ValueError, OSError) as exc:
+        raise SystemExit(f"configuration error: {exc}") from None
     if not settings.api_token:
         raise SystemExit("MEMD_API_TOKEN / MEMD_API_TOKEN_FILE is required")
     uvicorn.run(

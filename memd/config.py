@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ipaddress
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -25,6 +27,59 @@ def _float(name: str, default: float) -> float:
 
 def _int(name: str, default: int) -> int:
     return int(os.environ.get(name, default))
+
+
+_HOST_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+_HOST_PATTERN = re.compile(r"^(?:\[[0-9A-Fa-f:]+\]|[A-Za-z0-9.-]+)(?::(?:\*|[0-9]{1,5}))?\Z")
+
+
+def parse_extra_allowed_hosts(raw: str) -> tuple[str, ...]:
+    """Parse comma-separated Host allowlist entries (e.g. 'memd-internal:*').
+
+    Rejects bare wildcards, schemes, paths, userinfo, empty labels, invalid IPv6,
+    whitespace, and control chars. Canonicalizes lowercase host and numeric ports.
+    """
+    seen: list[str] = []
+    for part in raw.split(","):
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in part):
+            raise ValueError("MEMD_EXTRA_ALLOWED_HOSTS must not contain control characters")
+        entry = part.strip()
+        if not entry:
+            continue
+        if not _HOST_PATTERN.fullmatch(entry):
+            raise ValueError(f"invalid MEMD_EXTRA_ALLOWED_HOSTS entry {entry!r}")
+        if entry.startswith("["):
+            inner, _, port_part = entry[1:].rpartition("]")
+            try:
+                addr = ipaddress.IPv6Address(inner)
+            except ValueError:
+                raise ValueError(f"invalid IPv6 literal in MEMD_EXTRA_ALLOWED_HOSTS entry {entry!r}") from None
+            host_norm = f"[{addr.compressed}]"
+            port_str = port_part[1:] if port_part.startswith(":") else ""
+        elif ":" in entry:
+            host_part, port_str = entry.rsplit(":", 1)
+            labels = host_part.split(".")
+            if any(not _HOST_LABEL_RE.fullmatch(lbl) for lbl in labels):
+                raise ValueError(f"invalid hostname in MEMD_EXTRA_ALLOWED_HOSTS entry {entry!r}")
+            host_norm = host_part.lower()
+        else:
+            labels = entry.split(".")
+            if any(not _HOST_LABEL_RE.fullmatch(lbl) for lbl in labels):
+                raise ValueError(f"invalid hostname in MEMD_EXTRA_ALLOWED_HOSTS entry {entry!r}")
+            host_norm = entry.lower()
+            port_str = ""
+        if port_str and port_str != "*":
+            port_num = int(port_str)
+            if not (1 <= port_num <= 65535):
+                raise ValueError(f"invalid port in MEMD_EXTRA_ALLOWED_HOSTS entry {entry!r}")
+            norm = f"{host_norm}:{port_num}"
+        elif port_str == "*":
+            norm = f"{host_norm}:*"
+        else:
+            norm = host_norm
+        if norm not in seen:
+            seen.append(norm)
+    return tuple(seen)
 
 
 @dataclass(frozen=True)
@@ -57,6 +112,8 @@ class Settings:
     # Read-only local document mount for memd_ingest_local.
     docs_dir: str = "/docs"
     local_max_files: int = 100
+    # Optional extra Host-header entries for /mcp (e.g. shared internal Docker network aliases).
+    extra_allowed_hosts: tuple[str, ...] = ()
 
     @property
     def dsn(self) -> str:
@@ -91,4 +148,5 @@ def load() -> Settings:
         max_text_bytes=_int("MEMD_MAX_TEXT_BYTES", 1_000_000),
         crawl_depth=_int("MEMD_CRAWL_DEPTH", 1),
         crawl_max_pages=_int("MEMD_CRAWL_MAX_PAGES", 25),
+        extra_allowed_hosts=parse_extra_allowed_hosts(os.environ.get("MEMD_EXTRA_ALLOWED_HOSTS", "")),
     )

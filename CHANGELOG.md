@@ -4,6 +4,12 @@ Notable changes to `memd` (`context-vault`).
 
 ## Unreleased
 
+- **Open WebUI integration (`integrations/openwebui/memd_filter.py`, `memd/config.py`, `memd/server.py`, `deploy/compose.yaml`, `docs/clients.md`, `tests/test_openwebui_filter.py`)**:
+  - Added opt-in `MEMD_EXTRA_ALLOWED_HOSTS` (validated comma-separated `Host` patterns, bare wildcards/schemes/paths/control chars rejected) to `memd/config.py` and `memd/server.py` so trusted internal Docker clients (e.g., `memd-internal:*`) can reach `/mcp` while keeping DNS-rebinding protection and loopback `allowed_origins` enabled.
+  - Added strictly read/recall Open WebUI Filter Function (`integrations/openwebui/memd_filter.py`) injecting `<memd-context>` on first turn and `<memd-recall>` on follow-up turns via `/api/rpc` (defaulting to shared internal Docker network `http://memd-internal:7811/api/rpc`, also supporting host-mode `http://127.0.0.1:7811/api/rpc`).
+  - Added validated scope override precedence: chat tags (`memd:scope:<scope>` / `memd:<project-key>`) → `model_scopes` Valve (JSON or `model=scope` pairs) → model metadata tags → `default_scope`.
+  - Documented both networking options, MCP Streamable HTTP setup, Filter Function Valves, and troubleshooting in `docs/clients.md`, and added unit tests in `tests/test_openwebui_filter.py`.
+
 - **Tier 1 hardening (`hooks/memd_hook.py`, `memd/server.py`, `memd/db.py`, `memd/inbox.py`, `memd_fetch/`)**:
   - Hook transport (`hooks/memd_hook.py`): added `validate_rpc_url()` (loopback-only `http(s)`, no embedded credentials/control chars, port range check) and HTTP(S)-only opener disabling proxies and redirects (`_NoRedirectHandler`).
   - `memd-fetch` (`memd_fetch/app.py`, `memd_fetch/policy.py`, `memd_fetch/extract.py`): added `16 KiB` request body limit (`413`), duplicate/invalid `Content-Length` checks, `2048`-char URL limit, `_safe_log_url()` redaction (userinfo/query/fragment/control chars), strict finite/positive/non-bool `limits` validation (`bad_policy`), `MAX_PDF_PAGES = 200` + incremental byte accounting, and broadened `pypdf` error handling (`bad_pdf`).
