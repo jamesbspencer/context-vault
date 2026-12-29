@@ -89,12 +89,13 @@ curl -s http://127.0.0.1:7811/healthz
   `/mcp__memd__<name>`. Any prompt that modifies memories should apply only
   additive edits itself and leave merges, archives, and contradiction fixes for
   user approval.
-- **Hook script** (`hooks/memd_hook.py`) runs on Claude Code lifecycle events
-  from `~/.claude/settings.json`: keep it standard-library only, fail-open
-  (always exit `0`), and fast (`3 s` budget on `prompt`, `5 s` on
-  `session-start` / `pre-compact` / `session-end`, git lookup included; each budget must stay
-  under the matching `timeout` in `settings.json`). It calls RPC ops by name
-  (`hook_session_start`, `hook_prompt`, `inbox_add`), so renaming those breaks
+- **Hook script** (`hooks/memd_hook.py`) runs on Claude Code (default), Gemini
+  CLI (`--client gemini`), and Codex CLI (`--client codex`) lifecycle events:
+  keep it standard-library only, fail-open (always exit `0`), and fast (`3 s`
+  budget on `prompt`, `5 s` on `session-start` / `pre-compact` / `session-end`,
+  git lookup included; each budget must stay under the matching `timeout` in
+  client settings). It calls RPC ops by name (`hook_session_start`,
+  `hook_prompt`, and `inbox_add` for Claude Code only), so renaming those breaks
   it. Pipe-test changes with a JSON payload on stdin before committing.
 - **Hook output** is capped at `CONTEXT_LIMIT` (`9,000` chars in
   `memd/service.py`), because Claude Code caps hook `additionalContext` at

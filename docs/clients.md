@@ -12,11 +12,14 @@ client-agnostic:
   `--json` scripting without writing a wrapper, use the bundled
   [Host CLI](../README.md#host-cli) (`cli/memd_cli.py`).
 
-**Claude Code–specific features:** `hooks/memd_hook.py` (automatic
-`SessionStart` / `UserPromptSubmit` / `PreCompact` / `SessionEnd` hooks) and reading
-`~/.claude/projects` transcripts for the inbox are specific to Claude Code's
-hook and transcript formats. Other clients can still replicate session/prompt
-recall by calling `hook_session_start` and `hook_prompt` on `/api/rpc`.
+**Hook & transcript support:** `hooks/memd_hook.py` supports automatic
+`session-start` and `prompt` recall hooks for **Claude Code** (default),
+**Gemini CLI** (`--client gemini`, emitting `BeforeAgent` on `prompt`), and
+**Codex CLI** (`--client codex`). Reading `~/.claude/projects` transcripts for
+the inbox (`pre-compact` / `session-end`) is specific to Claude Code's
+transcript format; `--client gemini` and `--client codex` skip `inbox_add`.
+Other clients can also call `hook_session_start` and `hook_prompt` on `/api/rpc`
+directly.
 
 **Client attribution:** Memories saved through MCP `memd_save` attribute
 `source` automatically from an optional `X-Memd-Client` HTTP header, falling
@@ -135,6 +138,28 @@ profiles (e.g., `MEMD_API_TOKEN="$(cat /opt/memd/secrets/api_token)" gemini`),
 or keep the config file mode `0600` if your client does not expand env vars in
 JSON.
 
+### Gemini CLI hooks
+
+Add to `~/.gemini/settings.json` (merging with any existing `hooks`) to inject
+`<memd-context>` at session start and `<memd-recall>` before each agent turn
+(timeouts are in milliseconds, exceeding the script's 5 s / 3 s budgets):
+
+```json
+"hooks": {
+  "SessionStart": [{"matcher": "*", "hooks": [{"name": "memd-session-start", "type": "command", "timeout": 10000,
+                     "command": "python3 /path/to/checkout/hooks/memd_hook.py --client gemini session-start"}]}],
+  "BeforeAgent":  [{"matcher": "*", "hooks": [{"name": "memd-prompt", "type": "command", "timeout": 5000,
+                     "command": "python3 /path/to/checkout/hooks/memd_hook.py --client gemini prompt"}]}]
+}
+```
+
+Pipe-test:
+`echo '{"session_id":"t","cwd":"'"$PWD"'","prompt":"how do I rebuild the memd images?"}' | python3 hooks/memd_hook.py --client gemini prompt`
+
+Transcript inbox events (`pre-compact`, `session-end`) are intentionally skipped
+for `--client gemini` because `memd` currently parses only Claude Code JSONL
+transcripts under `MEMD_HOST_TRANSCRIPTS_DIR`.
+
 ---
 
 ## ChatGPT & OpenAI Codex CLI
@@ -151,6 +176,28 @@ bearer_token_env_var = "MEMD_API_TOKEN"
 
 Launch with the token scoped to the process:
 `MEMD_API_TOKEN="$(cat /opt/memd/secrets/api_token)" codex`.
+
+### Codex CLI hooks
+
+Add to `~/.codex/hooks.json` (replacing `/path/to/checkout` with your clone path):
+
+```json
+{
+  "hooks": {
+    "SessionStart":     [{"hooks": [{"type": "command", "timeout": 10,
+                           "command": "python3 /path/to/checkout/hooks/memd_hook.py --client codex session-start"}]}],
+    "UserPromptSubmit": [{"hooks": [{"type": "command", "timeout": 5,
+                           "command": "python3 /path/to/checkout/hooks/memd_hook.py --client codex prompt"}]}]
+  }
+}
+```
+
+Pipe-test:
+`echo '{"session_id":"t","cwd":"'"$PWD"'"}' | python3 hooks/memd_hook.py --client codex session-start`
+
+Transcript inbox events (`pre-compact`, `session-end`) are intentionally skipped
+for `--client codex` because `memd` currently parses only Claude Code JSONL
+transcripts under `MEMD_HOST_TRANSCRIPTS_DIR`.
 
 ### ChatGPT (Web / Desktop)
 

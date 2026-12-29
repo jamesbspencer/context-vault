@@ -58,7 +58,7 @@ memd_fetch/           URL fetcher service (policy.py: address policy)
 cli/
   memd_cli.py         host CLI (doctor, stats, search, get, list, history, restore, export, rpc; stdlib only)
 hooks/
-  memd_hook.py        Claude Code lifecycle hook script (stdlib only)
+  memd_hook.py        lifecycle hook script for Claude Code, Gemini CLI, and Codex CLI (stdlib only)
 tests/                unit test suite (pytest, no DB or model required)
 docs/
   clients.md          client reference: Claude Code, Gemini, Codex/ChatGPT, Ollama, and RPC scripts
@@ -143,8 +143,8 @@ See [docs/clients.md](docs/clients.md) for client setup instructions, including:
 - **Claude Code** (MCP registration and optional `hooks/memd_hook.py`
   lifecycle hooks; step-by-step guide in
   [docs/claude-code.md](docs/claude-code.md))
-- **Gemini CLI & Antigravity**
-- **OpenAI Codex CLI & ChatGPT**
+- **Gemini CLI & Antigravity** (plus optional `--client gemini` hooks)
+- **OpenAI Codex CLI & ChatGPT** (plus optional `--client codex` hooks)
 - **Ollama & local model frontends** (Open WebUI, Cline, Continue, Goose, OpenCode, Cursor)
 - **Custom `/api/rpc` scripts**
 
@@ -242,10 +242,10 @@ process substitution. Because `printf` is a shell builtin, the token doesn't
 appear in any process's arguments.
 
 `hook_session_start` and `hook_prompt` return the `<memd-context>` and
-`<memd-recall>` blocks meant for Claude Code's SessionStart and UserPromptSubmit
-hooks. `inbox_add` queues a session's transcript for review (on `pre-compact`
-and `session-end`). `hooks/memd_hook.py` calls all three (see
-[docs/clients.md](docs/clients.md#claude-code-hooks)).
+`<memd-recall>` blocks used by `hooks/memd_hook.py` (Claude Code default,
+`--client gemini`, and `--client codex`). `inbox_add` queues a Claude Code
+session's transcript for review (on `pre-compact` and `session-end`; skipped
+for Gemini/Codex). See [docs/clients.md](docs/clients.md).
 
 ### Configuration
 
