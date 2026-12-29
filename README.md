@@ -106,9 +106,10 @@ The memd build downloads the embedding model (`BAAI/bge-small-en-v1.5`, about
 
 Alternatively, you can trigger the manual **Publish Containers to GHCR** workflow
 (`.github/workflows/publish.yml`) to build `linux/amd64` images at
-`ghcr.io/<owner>/memd` and `ghcr.io/<owner>/memd-fetch`, then set
-`MEMD_IMAGE_PREFIX=ghcr.io/<owner>/` in `/opt/memd/.env` and pull them with
-`docker compose pull`.
+`ghcr.io/<owner>/memd`, `ghcr.io/<owner>/memd-fetch`, and
+`ghcr.io/<owner>/memd-ui`, then set `MEMD_IMAGE_PREFIX=ghcr.io/<owner>/` in
+`/opt/memd/.env` and pull them with `docker compose pull` (add `--profile ui`
+to pull `memd-ui`).
 
 ### 2. Prepare `/opt/memd`
 
@@ -221,6 +222,9 @@ documents. It is disabled by default; when enabled it binds only to
 docker build -f Dockerfile.ui -t memd-ui:latest .
 cd /opt/memd && docker compose --profile ui up -d memd-ui
 ```
+
+If you use GHCR images (`MEMD_IMAGE_PREFIX` set in `/opt/memd/.env`), you can
+skip the local build and run `docker compose --profile ui pull memd-ui` instead.
 
 Open `http://127.0.0.1:7812` and paste the contents of
 `/opt/memd/secrets/api_token`. The token is kept in `sessionStorage` only (never
