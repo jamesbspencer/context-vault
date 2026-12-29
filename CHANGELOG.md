@@ -4,6 +4,13 @@ Notable changes to `memd` (`context-vault`).
 
 ## Unreleased
 
+- **Gemini CLI & Codex CLI hook adapters (`hooks/memd_hook.py`, `docs/clients.md`, `tests/test_hook.py`)**:
+  - Added optional `--client {claude,gemini,codex}` flag (default `claude`) to `hooks/memd_hook.py`, keeping Claude Code invocations backwards-compatible and rejecting duplicate `--client` flags.
+  - Mapped `prompt` to `BeforeAgent` for Gemini CLI and `UserPromptSubmit` for Codex CLI (both using `SessionStart` for `session-start`), reusing `/api/rpc` (`hook_session_start`, `hook_prompt`) with no server or migration changes.
+  - Skipped `inbox_add` on `pre-compact` and `session-end` for non-Claude clients (since `memd/inbox.py` only parses Claude Code JSONL transcripts under `MEMD_HOST_TRANSCRIPTS_DIR`).
+  - Guarded invalid-CLI usage `stderr` writes against `OSError` to preserve fail-open exit `0`.
+  - Documented Gemini CLI (`~/.gemini/settings.json`, ms timeouts) and Codex CLI (`~/.codex/hooks.json`, s timeouts) hook configs in `docs/clients.md`, and expanded `tests/test_hook.py`.
+
 - **Temporal validity (`memd/migrations/009_memory_expires_at.sql`, `memd/dream.py`, `memd/service.py`, `memd/server.py`, `cli/memd_cli.py`)**:
   - Added nullable `expires_at timestamptz` and partial index `memories_expires_at` (`WHERE expires_at IS NOT NULL`) via migration `009_memory_expires_at.sql`, and exposed the existing `supersedes` column (`001_init.sql`) cleanly by memory reference (`"name"` or `"scope/name"`).
   - Added strict timezone-aware ISO-8601 parsing for `expires_at`, `since`, and `until` (`Z` or explicit offset; naive timestamps rejected), rejecting `since > until` and self-superseding updates.

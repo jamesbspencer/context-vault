@@ -1,14 +1,20 @@
 #!/usr/bin/env python3
-"""Claude Code hooks for memd. Standard library only.
+"""Lifecycle hooks for memd (Claude Code, Gemini CLI, Codex CLI). Standard library only.
 
-    python3 memd_hook.py session-start   # SessionStart: inject <memd-context>
-    python3 memd_hook.py prompt          # UserPromptSubmit: inject <memd-recall>
-    python3 memd_hook.py pre-compact     # PreCompact: queue the transcript before compaction
-    python3 memd_hook.py session-end     # SessionEnd: queue the transcript for daydream
+    python3 memd_hook.py [--client {claude,gemini,codex}] session-start
+    python3 memd_hook.py [--client {claude,gemini,codex}] prompt
+    python3 memd_hook.py [--client {claude,gemini,codex}] pre-compact
+    python3 memd_hook.py [--client {claude,gemini,codex}] session-end
+
+Events:
+    session-start   inject <memd-context> (hook_session_start)
+    prompt          inject <memd-recall>  (hook_prompt; Gemini BeforeAgent)
+    pre-compact     queue transcript before compaction (Claude Code only)
+    session-end     queue transcript for daydream (Claude Code only)
 
 Reads the hook payload (JSON) on stdin and calls memd's /api/rpc. Fails open: if memd
 is unreachable or anything goes wrong, it prints a one-line note to stderr and exits 0,
-so Claude Code is never blocked by memd. At session start it also tells the session.
+so the host CLI is never blocked by memd. At session start it also tells the session.
 
 Project key: the git repository's directory name (worktrees use the main checkout's),
 or the directory's own name outside a repository. `git config memd.key <name>` in a
@@ -39,7 +45,8 @@ RPC_URL = os.environ.get("MEMD_RPC_URL", "http://127.0.0.1:7811/api/rpc")
 TOKEN_FILE = os.environ.get("MEMD_TOKEN_FILE", "/opt/memd/secrets/api_token")
 # Per-event time budget (seconds) for the whole hook run, git lookup included; enforced by
 # running the work in a thread (see run). Each must stay under the matching `timeout` in
-# ~/.claude/settings.json (10 / 5 / 10 / 10), with room for Python start-up.
+# client settings (10 / 5 / 10 / 10 s for Claude Code and Codex CLI; 10000 / 5000 ms for
+# Gemini CLI), with room for Python start-up.
 TIMEOUTS = {"session-start": 5, "prompt": 3, "pre-compact": 5, "session-end": 5}
 GIT_TIMEOUT = 1.0
 # Pre-compact and session-end have budget to spare and decide where the transcript's facts go.
@@ -51,6 +58,22 @@ PROMPT_MAX_CHARS = 2000  # the server only embeds this much
 # Talk to memd directly: never send the bearer token through an http_proxy from the environment.
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 EVENT_NAMES = {"session-start": "SessionStart", "prompt": "UserPromptSubmit"}
+DEFAULT_CLIENT = "claude"
+CLIENTS: dict[str, dict] = {
+    "claude": {
+        "event_names": EVENT_NAMES,
+        "inbox_enabled": True,
+    },
+    "gemini": {
+        "event_names": {"session-start": "SessionStart", "prompt": "BeforeAgent"},
+        # memd/inbox.py only maps and parses Claude Code JSONL transcripts under MEMD_HOST_TRANSCRIPTS_DIR.
+        "inbox_enabled": False,
+    },
+    "codex": {
+        "event_names": {"session-start": "SessionStart", "prompt": "UserPromptSubmit"},
+        "inbox_enabled": False,
+    },
+}
 _KEY_CHARS = re.compile(r"[^A-Za-z0-9._-]+")
 # Last identity resolved per directory, used when git doesn't answer in time.
 CACHE_FILE = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "memd" / "identity.json"
@@ -251,7 +274,38 @@ _out_lock = threading.Lock()
 _finished = False
 
 
-def emit_context(event: str, text: str) -> None:
+def _parse_args(argv: list[str]) -> tuple[str, str] | None:
+    """Parse `[--client <name>] <event>` (flag allowed before or after the event).
+    Returns (client, event), or None on invalid input so the caller can fail open."""
+    client: str | None = None
+    event: str | None = None
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--client":
+            if client is not None or i + 1 >= len(argv):
+                return None
+            client = argv[i + 1]
+            i += 2
+        elif arg.startswith("--client="):
+            if client is not None:
+                return None
+            client = arg.split("=", 1)[1]
+            i += 1
+        elif arg.startswith("-"):
+            return None
+        elif event is None:
+            event = arg
+            i += 1
+        else:
+            return None
+    resolved_client = DEFAULT_CLIENT if client is None else client
+    if resolved_client not in CLIENTS or event not in TIMEOUTS:
+        return None
+    return resolved_client, event
+
+
+def emit_context(event: str, text: str, client: str = DEFAULT_CLIENT) -> None:
     """Print the hook output once; ignored after the time budget has run out."""
     global _finished
     if not text:
@@ -262,7 +316,8 @@ def emit_context(event: str, text: str) -> None:
         if _finished:
             return
         _finished = True
-        print(json.dumps({"hookSpecificOutput": {"hookEventName": EVENT_NAMES[event], "additionalContext": text}}))
+        event_name = CLIENTS[client]["event_names"][event]
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": event_name, "additionalContext": text}}))
         sys.stdout.flush()
     except OSError:
         pass
@@ -270,14 +325,24 @@ def emit_context(event: str, text: str) -> None:
         _out_lock.release()
 
 
-def main(event: str, payload: dict, deadline: float) -> None:
+def main(event: str, payload: dict, deadline: float, client: str = DEFAULT_CLIENT) -> None:
     session_id = payload.get("session_id")
     prompt = (payload.get("prompt") or "").strip()
     transcript = payload.get("transcript_path")
     if event == "prompt" and (len(prompt) < MIN_PROMPT_CHARS or prompt.startswith("/")):
         return
-    if event in ("session-end", "pre-compact") and not (session_id and transcript):
-        return
+    if event in ("session-end", "pre-compact"):
+        if not CLIENTS[client]["inbox_enabled"]:
+            try:
+                print(
+                    f"memd hook ({client}:{event}) skipped: transcript inbox is only supported for Claude Code",
+                    file=sys.stderr,
+                )
+            except OSError:
+                pass
+            return
+        if not (session_id and transcript):
+            return
 
     key, repo_ids, unknown = project_identity(
         payload.get("cwd"), min(GIT_TIMEOUTS[event], deadline - time.monotonic() - 0.5),
@@ -289,14 +354,18 @@ def main(event: str, payload: dict, deadline: float) -> None:
     newer = {"repo_ids": repo_ids, **({"scope_unknown": True} if unknown else {})}
 
     if event == "session-start":
-        emit_context(event, rpc("hook_session_start", base, deadline, {**newer, "source": payload.get("source")}))
+        emit_context(event, rpc("hook_session_start", base, deadline, {**newer, "source": payload.get("source")}), client)
     elif event == "prompt":
-        emit_context(event, rpc("hook_prompt", {**base, "prompt": prompt[:PROMPT_MAX_CHARS]}, deadline, newer))
+        emit_context(event, rpc("hook_prompt", {**base, "prompt": prompt[:PROMPT_MAX_CHARS]}, deadline, newer), client)
     elif event in ("session-end", "pre-compact"):
         rpc("inbox_add", {**base, "transcript_path": transcript}, deadline, newer)
 
 
-def _fail(event: str, note: str) -> None:
+def _event_label(event: str, client: str = DEFAULT_CLIENT) -> str:
+    return event if client == DEFAULT_CLIENT else f"{client}:{event}"
+
+
+def _fail(event: str, note: str, client: str = DEFAULT_CLIENT) -> None:
     try:
         print(note, file=sys.stderr)
     except OSError:
@@ -308,17 +377,18 @@ def _fail(event: str, note: str) -> None:
             event,
             f"<memd-status>memd is unavailable this session ({note}). Memory tools and recall may not "
             "work; tell the user once so they can check the memd stack.</memd-status>",
+            client=client,
         )
 
 
-def run(event: str) -> None:
+def run(event: str, client: str = DEFAULT_CLIENT) -> None:
     deadline = time.monotonic() + TIMEOUTS[event]
     payload = json.load(sys.stdin)
     errors: list[BaseException] = []
 
     def work() -> None:
         try:
-            main(event, payload, deadline)
+            main(event, payload, deadline, client=client)
         except BaseException as exc:  # reported by the main thread
             errors.append(exc)
 
@@ -327,21 +397,31 @@ def run(event: str) -> None:
     worker = threading.Thread(target=work, daemon=True)
     worker.start()
     worker.join(max(0.0, deadline - time.monotonic()))
+    label = _event_label(event, client)
     if worker.is_alive():
-        _fail(event, f"memd hook ({event}) skipped: no answer within {TIMEOUTS[event]} s")
+        _fail(event, f"memd hook ({label}) skipped: no answer within {TIMEOUTS[event]} s", client=client)
     elif errors:
         exc = errors[0]
-        _fail(event, f"memd hook ({event}) skipped: {type(exc).__name__}: {str(exc)[:200]}")
+        _fail(event, f"memd hook ({label}) skipped: {type(exc).__name__}: {str(exc)[:200]}", client=client)
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2 or sys.argv[1] not in TIMEOUTS:
-        print(f"usage: {sys.argv[0]} {{{'|'.join(TIMEOUTS)}}}", file=sys.stderr)
+    parsed = _parse_args(sys.argv[1:])
+    if parsed is None:
+        try:
+            print(
+                f"usage: {sys.argv[0]} [--client {{{'|'.join(CLIENTS)}}}] {{{'|'.join(TIMEOUTS)}}}",
+                file=sys.stderr,
+            )
+        except OSError:
+            pass
         sys.exit(0)
+    _client, _event = parsed
     try:
-        run(sys.argv[1])
-    except Exception as exc:  # fail open: memd must never block Claude Code
-        _fail(sys.argv[1], f"memd hook ({sys.argv[1]}) skipped: {type(exc).__name__}: {str(exc)[:200]}")
+        run(_event, client=_client)
+    except Exception as exc:  # fail open: memd must never block the host CLI
+        label = _event_label(_event, _client)
+        _fail(_event, f"memd hook ({label}) skipped: {type(exc).__name__}: {str(exc)[:200]}", client=_client)
     # Let a worker that is mid-print finish (briefly), then stop any later output. Never wait
     # indefinitely: a worker stuck writing to a full pipe must not keep the hook alive.
     if _out_lock.acquire(timeout=0.5):
