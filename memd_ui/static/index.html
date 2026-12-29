@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>memd — Read &amp; Audit UI</title>
+  <link rel="stylesheet" href="/static/styles.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <section id="auth-screen" class="auth-screen" hidden>
+    <div class="auth-card">
+      <h1>memd</h1>
+      <p class="muted">Local read-only &amp; audit interface. Enter your API token from <code>/opt/memd/secrets/api_token</code>.</p>
+      <form id="auth-form" autocomplete="off">
+        <label for="token-input">API Token</label>
+        <input id="token-input" type="password" placeholder="Paste Bearer token…" required autocomplete="off" spellcheck="false">
+        <p id="auth-error" class="error-text" hidden></p>
+        <button type="submit" class="btn primary">Unlock</button>
+      </form>
+      <p class="hint muted">Stored in <code>sessionStorage</code> only — cleared when this tab closes or you sign out.</p>
+    </div>
+  </section>
+
+  <div id="app-shell" class="app-shell" hidden>
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-name">memd</span>
+        <span class="badge readonly">read-only</span>
+      </div>
+      <nav class="nav" aria-label="Primary">
+        <button type="button" class="nav-btn active" data-view="overview">Overview</button>
+        <button type="button" class="nav-btn" data-view="memories">Memories</button>
+        <button type="button" class="nav-btn" data-view="search">Search</button>
+        <button type="button" class="nav-btn" data-view="audit">Audit</button>
+        <button type="button" class="nav-btn" data-view="documents">Documents</button>
+      </nav>
+      <button id="signout-btn" type="button" class="btn subtle">Sign out</button>
+    </header>
+
+    <main id="main-content" class="main-content">
+      <div id="banner" class="banner" hidden></div>
+
+      <!-- Overview -->
+      <section id="view-overview" class="view">
+        <div class="view-header">
+          <h2>Overview</h2>
+          <button id="overview-refresh" type="button" class="btn">Refresh</button>
+        </div>
+        <div id="stats-grid" class="stats-grid"></div>
+        <div class="card">
+          <h3>Quick Actions</h3>
+          <div class="quick-actions">
+            <button type="button" class="btn" data-jump="memories">Browse Memories</button>
+            <button type="button" class="btn" data-jump="search">Run Hybrid Search</button>
+            <button type="button" class="btn" data-jump="audit">Run Dream Report</button>
+            <button type="button" class="btn" data-jump="documents">Browse Documents</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Memories -->
+      <section id="view-memories" class="view" hidden>
+        <div class="view-header">
+          <h2>Memories</h2>
+        </div>
+        <form id="mem-filter-form" class="filter-bar">
+          <input id="mem-scope" type="text" placeholder="scope (e.g. global or project:key)">
+          <select id="mem-type">
+            <option value="">All types</option>
+            <option value="user">user</option>
+            <option value="feedback">feedback</option>
+            <option value="project">project</option>
+            <option value="reference">reference</option>
+          </select>
+          <select id="mem-status">
+            <option value="active">active</option>
+            <option value="archived">archived</option>
+          </select>
+          <input id="mem-tags" type="text" placeholder="tags (comma-separated)">
+          <select id="mem-tag-mode">
+            <option value="any">tag mode: any</option>
+            <option value="all">tag mode: all</option>
+          </select>
+          <input id="mem-since" type="text" placeholder="since (ISO-8601 UTC)">
+          <input id="mem-until" type="text" placeholder="until (ISO-8601 UTC)">
+          <label class="checkbox-label"><input id="mem-exact-scope" type="checkbox"> exact scope</label>
+          <label class="checkbox-label"><input id="mem-include-expired" type="checkbox"> include expired</label>
+          <button type="submit" class="btn primary">Apply</button>
+        </form>
+        <div class="split-pane">
+          <div id="mem-list" class="list-pane"></div>
+          <div id="mem-detail" class="detail-pane">
+            <p class="muted">Select a memory to inspect its body, links, lineage, and version history.</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- Search -->
+      <section id="view-search" class="view" hidden>
+        <div class="view-header">
+          <h2>Hybrid Search</h2>
+        </div>
+        <form id="search-form" class="filter-bar">
+          <input id="search-query" class="grow" type="text" placeholder="Search memories &amp; documents…" required>
+          <input id="search-scope" type="text" placeholder="scope (optional)">
+          <select id="search-type">
+            <option value="">All types</option>
+            <option value="user">user</option>
+            <option value="feedback">feedback</option>
+            <option value="project">project</option>
+            <option value="reference">reference</option>
+          </select>
+          <select id="search-kinds">
+            <option value="">memories + docs</option>
+            <option value="memory">memories only</option>
+            <option value="doc">docs only</option>
+          </select>
+          <input id="search-k" type="number" min="1" max="25" value="10" title="Max results (1-25)">
+          <input id="search-tags" type="text" placeholder="tags (comma-separated)">
+          <select id="search-tag-mode">
+            <option value="any">tag mode: any</option>
+            <option value="all">tag mode: all</option>
+          </select>
+          <input id="search-since" type="text" placeholder="since (ISO-8601)">
+          <input id="search-until" type="text" placeholder="until (ISO-8601)">
+          <label class="checkbox-label"><input id="search-include-expired" type="checkbox"> include expired</label>
+          <button type="submit" class="btn primary">Search</button>
+        </form>
+        <div id="search-results" class="results-list"></div>
+      </section>
+
+      <!-- Audit / Dream Report -->
+      <section id="view-audit" class="view" hidden>
+        <div class="view-header">
+          <h2>Audit (Dream Report)</h2>
+        </div>
+        <form id="audit-form" class="filter-bar">
+          <input id="audit-scope" type="text" placeholder="scope (optional)">
+          <label class="inline-field">Similarity <input id="audit-sim" type="number" step="0.01" min="0.5" max="1.0" value="0.82"></label>
+          <label class="inline-field">Max items <input id="audit-max" type="number" min="1" max="100" value="20"></label>
+          <label class="inline-field">Stale days <input id="audit-stale" type="number" min="1" max="3650" value="90"></label>
+          <label class="inline-field">Expiring days <input id="audit-expiring" type="number" min="1" max="365" value="14"></label>
+          <button type="submit" class="btn primary">Run Report</button>
+        </form>
+        <div id="audit-results" class="audit-results">
+          <p class="muted">Run a read-only consolidation pre-scan to inspect duplicates, broken links, expired/expiring items, oversized memories, and stale facts.</p>
+        </div>
+      </section>
+
+      <!-- Documents -->
+      <section id="view-documents" class="view" hidden>
+        <div class="view-header">
+          <h2>Ingested Documents</h2>
+        </div>
+        <form id="doc-filter-form" class="filter-bar">
+          <input id="doc-scope" type="text" placeholder="scope (optional)">
+          <input id="doc-tag" type="text" placeholder="tag (optional)">
+          <select id="doc-status">
+            <option value="active">active</option>
+            <option value="archived">archived</option>
+          </select>
+          <button type="submit" class="btn primary">Filter</button>
+        </form>
+        <form id="doc-search-form" class="filter-bar">
+          <input id="doc-search-query" class="grow" type="text" placeholder="Search document chunks only…">
+          <input id="doc-search-k" type="number" min="1" max="25" value="5" title="Max results (1-25)">
+          <button type="submit" class="btn">Search Docs</button>
+        </form>
+        <div id="doc-search-results" class="results-list" hidden></div>
+        <div class="split-pane">
+          <div id="doc-list" class="list-pane"></div>
+          <div id="doc-detail" class="detail-pane">
+            <p class="muted">Select a document to inspect its metadata and chunks.</p>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+</body>
+</html>

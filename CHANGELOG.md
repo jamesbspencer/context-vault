@@ -4,6 +4,12 @@ Notable changes to `memd` (`context-vault`).
 
 ## Unreleased
 
+- **Optional local read/audit web UI (`memd_ui/`, `Dockerfile.ui`, `deploy/compose.yaml`, `tests/test_ui.py`)**:
+  - Added opt-in `memd-ui` service under Compose `profiles: ["ui"]`, bound to `127.0.0.1:7812:8080` on an isolated internal `ui-net` network reaching `memd-internal:7811` only.
+  - Implemented stdlib-only HTTP server and read-only RPC proxy (`READ_ONLY_OPS` allowlist; forces `count_access=False` on `get`), with loopback `Host` (`421`), `Origin` / `Sec-Fetch-Site` CSRF (`403`), and constant-time Bearer auth (`401`) checks, plus strict CSP and `nosniff`/`no-referrer`/`no-store` headers.
+  - Built zero-dependency offline frontend (`sessionStorage` token prompt, light/dark support, `textContent`-only DOM rendering) with Overview, Memories (+ clickable links/lineage & History), Hybrid Search, Audit (`dream_report`), and Documents views.
+  - Added unit tests in `tests/test_ui.py`.
+
 - **Local read-only document ingestion (`memd/local_docs.py`, `memd/config.py`, `memd/service.py`, `memd/server.py`, `tests/test_local_docs.py`)**:
   - Added `memd_ingest_local` MCP tool and `ingest_local` RPC op to ingest UTF-8 text/markup files (`.md`, `.markdown`, `.txt`, `.rst`, `.adoc`) from a read-only mount (`MEMD_DOCS_DIR`, default `/docs`), storing canonical `local://<rel_posix_path>` URIs in the existing `documents`/`chunks` tables with no schema migration.
   - Enforced mount-root containment in `memd/local_docs.py`: rejects absolute paths, `..` traversal, backslashes, NUL bytes, hidden dotfiles/dotdirs, symlinks (`O_NOFOLLOW`), binary/non-UTF-8 files, and oversized files; directory walks skip symlinks and dotfiles and isolate per-file failures.

@@ -100,6 +100,22 @@ active memories (with an `"unknown arguments"` fallback for older servers) and
 writes `expires_at`, `supersedes`, and `superseded_by` to YAML frontmatter when
 present.
 
+## Optional Web UI (`memd-ui`, `profiles: ["ui"]`, `:7812`)
+
+`memd-ui` (`memd_ui/app.py`, `Dockerfile.ui`) is a standalone, stdlib-only HTTP
+server and read-only RPC proxy enabled only via `docker compose --profile ui up -d memd-ui`.
+
+- **Binding**: `127.0.0.1:7812:8080` in `deploy/compose.yaml` (`MEMD_UI_LISTEN_HOST` defaults to `127.0.0.1` in `memd_ui/config.py`, set explicitly to `0.0.0.0` in compose; `MEMD_UI_LISTEN_PORT` defaults to `8080`; `MEMD_UI_TIMEOUT` defaults to `15.0` s).
+- **Network**: isolated `ui-net` (`internal: true`) reaching `http://memd-internal:7811/api/rpc` only (no direct DB or `memd-fetch` access), plus `egress` solely for Docker port publishing.
+- **Endpoints**: `GET`/`HEAD /healthz` (unauthenticated), `GET`/`HEAD /`, `/index.html`, and explicit static allowlist (`/static/styles.css`, `/static/app.js`), and `POST /api/rpc`.
+- **Security checks**:
+  - Loopback `Host` header validation (`421` otherwise); duplicate security headers and `Transfer-Encoding` rejected (`400`).
+  - Same-host/port loopback `Origin` (`http://` only) and `Sec-Fetch-Site: cross-site` rejection on `POST` (`403`).
+  - Constant-time `Authorization: Bearer <token>` check on `/api/rpc` (`401`).
+  - Read-only RPC op allowlist: `stats`, `list`, `get`, `history`, `search`, `dream_report`, `doc_list`, `doc_get`, `doc_search` (`403` for all write/destructive ops). Forces `count_access=False` on `get`.
+  - Strict CSP (`default-src 'self'`, `img-src 'none'`, no inline scripts/styles), `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and `Cache-Control: no-store` on all JSON responses (including `/api/rpc`, `/healthz`, and errors).
+  - Frontend uses `sessionStorage` only for the Bearer token and renders all memory/document content with `textContent` (never `innerHTML`).
+
 ## `memd-fetch` API & Policy (`:8080`, internal only)
 
 - `GET /healthz` — Returns `200 {"status": "ok", "version": "0.1.0"}`.
