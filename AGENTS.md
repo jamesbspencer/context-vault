@@ -96,7 +96,9 @@ curl -s http://127.0.0.1:7811/healthz
   user approval.
 - **Hook script** (`hooks/memd_hook.py`) runs on Claude Code (default), Gemini
   CLI (`--client gemini`), and Codex CLI (`--client codex`) lifecycle events:
-  keep it standard-library only, fail-open (always exit `0`), and fast (`3 s`
+  keep it standard-library only, loopback-only (validating `MEMD_RPC_URL` with
+  no embedded credentials or control chars, bypassing `http_proxy`, and disabling
+  redirects and non-HTTP(S) handlers), fail-open (always exit `0`), and fast (`3 s`
   budget on `prompt`, `5 s` on `session-start` / `pre-compact` / `session-end`,
   git lookup included; each budget must stay under the matching `timeout` in
   client settings). It calls RPC ops by name (`hook_session_start`,

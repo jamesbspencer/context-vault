@@ -4,6 +4,12 @@ Notable changes to `memd` (`context-vault`).
 
 ## Unreleased
 
+- **Tier 1 hardening (`hooks/memd_hook.py`, `memd/server.py`, `memd/db.py`, `memd/inbox.py`, `memd_fetch/`)**:
+  - Hook transport (`hooks/memd_hook.py`): added `validate_rpc_url()` (loopback-only `http(s)`, no embedded credentials/control chars, port range check) and HTTP(S)-only opener disabling proxies and redirects (`_NoRedirectHandler`).
+  - `memd-fetch` (`memd_fetch/app.py`, `memd_fetch/policy.py`, `memd_fetch/extract.py`): added `16 KiB` request body limit (`413`), duplicate/invalid `Content-Length` checks, `2048`-char URL limit, `_safe_log_url()` redaction (userinfo/query/fragment/control chars), strict finite/positive/non-bool `limits` validation (`bad_policy`), `MAX_PDF_PAGES = 200` + incremental byte accounting, and broadened `pypdf` error handling (`bad_pdf`).
+  - Core server & DB (`memd/server.py`, `memd/db.py`): added `2 MiB` RPC body limit (`413`), duplicate/invalid `Content-Length` rejection, security headers (`nosniff`, `no-referrer`, `no-store` on `/api/rpc`), connection-level `statement_timeout = '30s'`, and `504` handling for `QueryCanceled`.
+  - Transcript inbox (`memd/inbox.py`): opened transcripts with `O_NOFOLLOW | O_NONBLOCK`, enforced regular-file check (`S_ISREG`) and `50 MiB` (`MAX_TRANSCRIPT_BYTES`) cap both pre-read and incrementally during line iteration.
+
 - **Optional local read/audit web UI (`memd_ui/`, `Dockerfile.ui`, `deploy/compose.yaml`, `tests/test_ui.py`)**:
   - Added opt-in `memd-ui` service under Compose `profiles: ["ui"]`, bound to `127.0.0.1:7812:8080` on an isolated internal `ui-net` network reaching `memd-internal:7811` only.
   - Implemented stdlib-only HTTP server and read-only RPC proxy (`READ_ONLY_OPS` allowlist; forces `count_access=False` on `get`), with loopback `Host` (`421`), `Origin` / `Sec-Fetch-Site` CSRF (`403`), and constant-time Bearer auth (`401`) checks, plus strict CSP and `nosniff`/`no-referrer`/`no-store` headers.

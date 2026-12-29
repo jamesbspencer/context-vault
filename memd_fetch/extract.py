@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import zlib
 from html.parser import HTMLParser
 from pathlib import PurePosixPath
 from urllib.parse import urljoin, urlsplit, urlunsplit
@@ -92,7 +93,16 @@ def extract_links(body: bytes, url: str, charset: str | None = None) -> list[str
     return list(seen)
 
 
-def extract_pdf(body: bytes, url: str) -> tuple[str, str]:
+MAX_PDF_PAGES = 200
+
+
+def extract_pdf(
+    body: bytes,
+    url: str,
+    *,
+    max_pages: int = MAX_PDF_PAGES,
+    max_text_bytes: int = 1_000_000,
+) -> tuple[str, str]:
     from pypdf import PdfReader
     from pypdf.errors import PdfReadError
 
@@ -100,26 +110,40 @@ def extract_pdf(body: bytes, url: str) -> tuple[str, str]:
         reader = PdfReader(io.BytesIO(body))
         if reader.is_encrypted:
             raise FetchError("the PDF is encrypted", "unsupported_type")
+        if len(reader.pages) > max_pages:
+            raise FetchError(f"PDF has {len(reader.pages)} pages (limit {max_pages})", "too_large")
         pages = []
+        total_bytes = 0
         for i, page in enumerate(reader.pages, start=1):
             text = (page.extract_text() or "").strip()
             if text:
-                pages.append(f"## Page {i}\n\n{text}")
+                chunk = f"## Page {i}\n\n{text}"
+                total_bytes += (2 if pages else 0) + len(chunk.encode("utf-8"))
+                if total_bytes > max_text_bytes:
+                    raise FetchError(f"extracted PDF text exceeds {max_text_bytes:,} bytes", "too_large")
+                pages.append(chunk)
         title = None
         if reader.metadata and reader.metadata.title:
             title = str(reader.metadata.title).strip()
-    except PdfReadError as exc:
+    except (PdfReadError, ValueError, KeyError, TypeError, RecursionError, zlib.error) as exc:
         raise FetchError(f"unreadable PDF: {exc}", "bad_pdf") from exc
     if not pages:
         raise FetchError("the PDF has no extractable text (scanned images are not supported)", "no_content")
     return title or _fallback_title(url), "\n\n".join(pages)
 
 
-def extract(body: bytes, content_type: str, url: str, charset: str | None = None) -> tuple[str, str]:
+def extract(
+    body: bytes,
+    content_type: str,
+    url: str,
+    charset: str | None = None,
+    *,
+    max_text_bytes: int = 1_000_000,
+) -> tuple[str, str]:
     if content_type in ("text/html", "application/xhtml+xml"):
         return extract_html(body, url, charset)
     if content_type == "application/pdf":
-        return extract_pdf(body, url)
+        return extract_pdf(body, url, max_text_bytes=max_text_bytes)
     if content_type in ("text/plain", "text/markdown", "text/x-markdown"):
         text = _decode(body, charset).strip()
         if not text:

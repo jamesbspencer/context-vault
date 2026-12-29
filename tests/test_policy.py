@@ -71,3 +71,27 @@ def test_container_networks_parses_ipv4_and_ipv6_routes(tmp_path: Path):
     assert ipaddress.ip_network("fd12:3456::/64") in nets
     assert ipaddress.ip_network("2000::/3") not in nets
     assert ipaddress.ip_network("fd99::/64") not in nets
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("max_bytes", 0),
+        ("max_bytes", -1),
+        ("max_text_bytes", 0),
+        ("connect_timeout", 0),
+        ("total_timeout", -5),
+        ("total_timeout", ".nan"),
+        ("connect_timeout", ".inf"),
+        ("max_bytes", "true"),
+        ("max_redirects", "false"),
+        ("max_bytes", "abc"),
+        ("max_redirects", -1),
+    ],
+)
+def test_load_rejects_invalid_limits(tmp_path: Path, key: str, value):
+    cfg = tmp_path / "fetch.yaml"
+    cfg.write_text(f"limits:\n  {key}: {value}\n")
+    with pytest.raises(policy.PolicyError) as exc:
+        policy.load(cfg)
+    assert exc.value.code == "bad_policy"

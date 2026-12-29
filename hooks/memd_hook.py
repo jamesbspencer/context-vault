@@ -38,6 +38,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -55,8 +56,52 @@ GIT_TIMEOUTS = {"session-start": GIT_TIMEOUT, "prompt": GIT_TIMEOUT, "pre-compac
 # saves the git call and the HTTP round trip for prompts the server would ignore anyway.
 MIN_PROMPT_CHARS = 15
 PROMPT_MAX_CHARS = 2000  # the server only embeds this much
-# Talk to memd directly: never send the bearer token through an http_proxy from the environment.
-_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.URLError(f"unexpected HTTP {code} redirect (redirects are disabled)")
+
+
+def _build_opener() -> urllib.request.OpenerDirector:
+    """HTTP(S)-only opener: no proxy inheritance, no file:// handler, no redirects."""
+    opener = urllib.request.OpenerDirector()
+    for handler in (
+        urllib.request.ProxyHandler({}),
+        urllib.request.HTTPHandler(),
+        urllib.request.HTTPSHandler(),
+        _NoRedirectHandler(),
+        urllib.request.HTTPErrorProcessor(),
+        urllib.request.HTTPDefaultErrorHandler(),
+    ):
+        opener.add_handler(handler)
+    return opener
+
+
+def validate_rpc_url(raw: str) -> str:
+    """Require an http(s) loopback URL with no embedded credentials or control chars."""
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        raise ValueError("MEMD_RPC_URL must not contain control characters")
+    parts = urllib.parse.urlsplit(raw)
+    host = (parts.hostname or "").removesuffix(".").lower()
+    if parts.scheme not in ("http", "https") or not parts.netloc or not host:
+        raise ValueError("invalid MEMD_RPC_URL (expected http:// or https:// loopback URL)")
+    if parts.username is not None or parts.password is not None:
+        raise ValueError("MEMD_RPC_URL must not contain embedded credentials")
+    try:
+        port = parts.port
+    except ValueError:
+        raise ValueError("MEMD_RPC_URL has an invalid port") from None
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError("MEMD_RPC_URL port must be between 1 and 65535")
+    if host not in _LOOPBACK_HOSTS:
+        raise ValueError(f"refusing non-loopback MEMD_RPC_URL host {host!r}")
+    return raw
+
+
+# Talk to memd directly: never send the bearer token through an http_proxy or redirect.
+_OPENER = _build_opener()
 EVENT_NAMES = {"session-start": "SessionStart", "prompt": "UserPromptSubmit"}
 DEFAULT_CLIENT = "claude"
 CLIENTS: dict[str, dict] = {
@@ -243,6 +288,7 @@ def rpc(op: str, args: dict, deadline: float, newer: dict | None = None):
 
 
 def _rpc(op: str, args: dict, deadline: float):
+    target_url = validate_rpc_url(RPC_URL)
     token = Path(TOKEN_FILE).read_text().strip()
     if not token:
         raise RuntimeError(f"{TOKEN_FILE} is empty")
@@ -250,7 +296,7 @@ def _rpc(op: str, args: dict, deadline: float):
     if timeout <= 0:
         raise TimeoutError("time budget used up before the RPC call")
     req = urllib.request.Request(
-        RPC_URL,
+        target_url,
         data=json.dumps({"op": op, "args": args}).encode(),
         headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
         method="POST",
