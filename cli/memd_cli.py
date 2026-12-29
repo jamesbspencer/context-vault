@@ -264,6 +264,12 @@ def cmd_list(args: argparse.Namespace) -> int:
     if args.tags:
         payload["tags"] = args.tags
         payload["tag_mode"] = args.tag_mode
+    if args.since:
+        payload["since"] = args.since
+    if args.until:
+        payload["until"] = args.until
+    if args.include_expired:
+        payload["include_expired"] = True
     rows = rpc_call("list", payload, timeout=args.timeout)
     if args.json:
         _print_json(rows)
@@ -285,6 +291,12 @@ def cmd_search(args: argparse.Namespace) -> int:
     if args.tags:
         payload["tags"] = args.tags
         payload["tag_mode"] = args.tag_mode
+    if args.since:
+        payload["since"] = args.since
+    if args.until:
+        payload["until"] = args.until
+    if args.include_expired:
+        payload["include_expired"] = True
     hits = rpc_call("search", payload, timeout=args.timeout)
     if args.json:
         _print_json(hits)
@@ -312,6 +324,12 @@ def cmd_get(args: argparse.Namespace) -> int:
     print(f"Description: {mem['description']}")
     if mem.get("tags"):
         print(f"Tags: {', '.join(mem['tags'])}")
+    if mem.get("expires_at"):
+        print(f"Expires at: {mem['expires_at']}")
+    if mem.get("supersedes"):
+        print(f"Supersedes: {mem['supersedes']}")
+    if mem.get("superseded_by"):
+        print(f"Superseded by: {', '.join(mem['superseded_by'])}")
     if mem.get("links_to"):
         print(f"Links to: {', '.join(mem['links_to'])}")
     if mem.get("linked_from"):
@@ -409,11 +427,14 @@ def _yaml_scalar(value: Any) -> str:
 def render_markdown(mem: dict[str, Any]) -> str:
     """Render a memory dict as Markdown with YAML 1.2 frontmatter (stdlib-only)."""
     lines = ["---"]
-    for key in ("name", "scope", "type", "status", "description", "source", "created_at", "updated_at"):
+    for key in (
+        "name", "scope", "type", "status", "description", "source",
+        "created_at", "updated_at", "expires_at", "supersedes",
+    ):
         val = mem.get(key)
         if val is not None:
             lines.append(f"{key}: {_yaml_scalar(val)}")
-    for list_key in ("tags", "links_to", "linked_from"):
+    for list_key in ("tags", "links_to", "linked_from", "superseded_by"):
         items = mem.get(list_key) or []
         if items:
             lines.append(f"{list_key}:")
@@ -487,7 +508,16 @@ def cmd_export(args: argparse.Namespace) -> int:
             payload["scope"] = args.scope
         if args.exact_scope:
             payload["exact_scope"] = True
-        rows = rpc_call("list", payload, token=token, timeout=args.timeout) or []
+        if st == "active":
+            payload["include_expired"] = True
+        try:
+            rows = rpc_call("list", payload, token=token, timeout=args.timeout) or []
+        except CLIError as exc:
+            if st == "active" and "unknown arguments" in str(exc):
+                payload.pop("include_expired", None)
+                rows = rpc_call("list", payload, token=token, timeout=args.timeout) or []
+            else:
+                raise
         for r in rows:
             if not isinstance(r, dict) or "scope" not in r or "name" not in r:
                 raise CLIError("unexpected list entry from server")
@@ -576,6 +606,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--exact-scope", action="store_true", help="Match only the given scope (do not include global)")
     sp.add_argument("--tag", action="append", dest="tags", help="Filter by tag (repeatable)")
     sp.add_argument("--tag-mode", choices=("any", "all"), default="any", help="Match any (OR) or all (AND) --tag values")
+    sp.add_argument("--since", help="Only memories updated at or after this ISO-8601 timestamp with timezone")
+    sp.add_argument("--until", help="Only memories updated at or before this ISO-8601 timestamp with timezone")
+    sp.add_argument("--include-expired", action="store_true", help="Include active memories past expires_at")
     sp.add_argument("--json", action="store_true", help="Output raw JSON")
     sp.set_defaults(func=cmd_list)
 
@@ -585,6 +618,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--type", choices=("user", "feedback", "project", "reference"), help="Filter memories by type")
     sp.add_argument("--tag", action="append", dest="tags", help="Filter by tag (repeatable)")
     sp.add_argument("--tag-mode", choices=("any", "all"), default="any", help="Match any (OR) or all (AND) --tag values")
+    sp.add_argument("--since", help="Only memories updated at or after this ISO-8601 timestamp with timezone")
+    sp.add_argument("--until", help="Only memories updated at or before this ISO-8601 timestamp with timezone")
+    sp.add_argument("--include-expired", action="store_true", help="Include active memories past expires_at")
     sp.add_argument("-k", type=int, default=5, help="Maximum results (1..25, default: 5)")
     sp.add_argument("--json", action="store_true", help="Output raw JSON")
     sp.set_defaults(func=cmd_search)

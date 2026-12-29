@@ -9,7 +9,7 @@ import re
 import time
 import uuid
 from collections import Counter
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
 import anyio
@@ -123,6 +123,61 @@ def _iso(dt: datetime | None) -> str | None:
     return dt.isoformat() if dt else None
 
 
+def parse_timestamptz(value: Any, field: str) -> datetime:
+    """Parse a strict ISO-8601 timestamp with timezone into UTC."""
+    if not isinstance(value, str):
+        raise MemdError(f"{field} must be an ISO-8601 timestamp string with timezone")
+    raw = value.strip()
+    if not raw:
+        raise MemdError(f"{field} must not be empty")
+    if raw.endswith(("Z", "z")):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+        if dt.tzinfo is None or dt.utcoffset() is None:
+            raise MemdError(f"{field} must include a timezone offset or 'Z'")
+        return dt.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        raise MemdError(f"{field} must be a valid ISO-8601 timestamp with timezone (e.g. '2027-01-15T00:00:00Z')") from None
+
+
+def _parse_date_range(since: str | None, until: str | None) -> tuple[datetime | None, datetime | None]:
+    since_dt = parse_timestamptz(since, "since") if since is not None else None
+    until_dt = parse_timestamptz(until, "until") if until is not None else None
+    if since_dt is not None and until_dt is not None and since_dt > until_dt:
+        raise MemdError("since must be earlier than or equal to until")
+    return since_dt, until_dt
+
+
+def _not_expired_sql(alias: str = "") -> str:
+    if alias not in ("", "m."):
+        raise ValueError(f"unexpected alias: {alias!r}")
+    return f"({alias}expires_at IS NULL OR {alias}expires_at > now())"
+
+
+def _check_bool(value: Any, field: str) -> bool:
+    if not isinstance(value, bool):
+        raise MemdError(f"{field} must be a boolean")
+    return value
+
+
+def _past_expiry_warning(expires_at: datetime | None, now: datetime | None = None) -> str | None:
+    if expires_at is None:
+        return None
+    ref = now or datetime.now(timezone.utc)
+    if expires_at <= ref:
+        return (
+            f"expires_at ({expires_at.isoformat()}) is in the past; "
+            "this memory will be hidden from default search and hook recall."
+        )
+    return None
+
+
+def _combine_warnings(*warnings: str | None) -> str | None:
+    parts = [w for w in warnings if w]
+    return " ".join(parts) if parts else None
+
+
 def _memory_out(row: dict[str, Any], body: bool = True) -> dict[str, Any]:
     out = {
         "name": row["name"],
@@ -133,6 +188,8 @@ def _memory_out(row: dict[str, Any], body: bool = True) -> dict[str, Any]:
         "tags": list(row.get("tags") or []),
         "updated_at": _iso(row["updated_at"]),
     }
+    if row.get("expires_at") is not None:
+        out["expires_at"] = _iso(row["expires_at"])
     if body:
         out["body"] = row["body"]
         out["created_at"] = _iso(row["created_at"])
@@ -142,11 +199,11 @@ def _memory_out(row: dict[str, Any], body: bool = True) -> dict[str, Any]:
 
 _MEMORY_COLS = (
     "id, name, scope, type::text AS type, description, body, status::text AS status, source, tags, "
-    "created_at, updated_at, access_count, last_accessed_at"
+    "expires_at, supersedes, created_at, updated_at, access_count, last_accessed_at"
 )
 _MEMORY_COLS_M = (
     "m.id, m.name, m.scope, m.type::text AS type, m.description, m.body, m.status::text AS status, "
-    "m.source, m.tags, m.created_at, m.updated_at, m.access_count, m.last_accessed_at"
+    "m.source, m.tags, m.expires_at, m.supersedes, m.created_at, m.updated_at, m.access_count, m.last_accessed_at"
 )
 
 
@@ -241,9 +298,43 @@ class Memd:
                     "INSERT INTO links (src_id, dst_id) VALUES (%s, %s) ON CONFLICT DO NOTHING", (mem_id, row["id"])
                 )
 
+    async def _resolve_supersedes(
+        self, conn, ref: str, scope: str, self_id: Any | None = None
+    ) -> Any:
+        if not isinstance(ref, str) or not ref.strip():
+            raise MemdError("supersedes must be a memory name or 'scope/name'")
+        raw = ref.strip()
+        if "/" in raw:
+            ref_scope, ref_name = raw.split("/", 1)
+            check_scope(ref_scope)
+            target_slug = slugify(ref_name)
+            row = await (
+                await conn.execute(
+                    "SELECT id FROM memories WHERE scope = %s AND name = %s", (ref_scope, target_slug)
+                )
+            ).fetchone()
+            if not row:
+                raise MemdError(f"supersedes target '{ref_scope}/{target_slug}' not found")
+        else:
+            target_slug = slugify(raw)
+            row = await (
+                await conn.execute(
+                    "SELECT id FROM memories WHERE name = %s AND scope IN (%s, 'global') "
+                    "ORDER BY (scope = %s) DESC LIMIT 1",
+                    (target_slug, scope, scope),
+                )
+            ).fetchone()
+            if not row:
+                raise MemdError(f"supersedes target '{target_slug}' not found in scope {scope} or global")
+        if self_id is not None and str(row["id"]) == str(self_id):
+            raise MemdError("a memory cannot supersede itself")
+        return row["id"]
+
     async def _snapshot(self, conn, row: dict[str, Any], reason: str) -> None:
         snap = {k: row[k] for k in ("name", "scope", "type", "description", "body", "status", "source")}
         snap["tags"] = list(row.get("tags") or [])
+        snap["expires_at"] = _iso(row.get("expires_at"))
+        snap["supersedes"] = str(row["supersedes"]) if row.get("supersedes") else None
         snap["updated_at"] = _iso(row["updated_at"])
         await conn.execute(
             "INSERT INTO memory_history (memory_id, snapshot, reason) VALUES (%s, %s, %s)",
@@ -270,6 +361,8 @@ class Memd:
         force: bool = False,
         created_at: str | None = None,
         tags: list[str] | None = None,
+        expires_at: str | None = None,
+        supersedes: str | None = None,
     ) -> dict[str, Any]:
         name = slugify(name)
         check_scope(scope)
@@ -281,7 +374,10 @@ class Memd:
         if not description or not body:
             raise MemdError("description and body are required")
         norm_tags = normalize_tags(tags)
-        self._guard(name, description, body, source or "", *(tags or ()))
+        exp_dt = parse_timestamptz(expires_at, "expires_at") if expires_at is not None else None
+        if supersedes is not None and not isinstance(supersedes, str):
+            raise MemdError("supersedes must be a memory name or 'scope/name'")
+        self._guard(name, description, body, source or "", supersedes or "", *(tags or ()))
         source = sanitize_source(source, default="manual")
         emb, chunk_pairs = await self._prepare_memory_embeddings(description, body)
         async with self.pool.connection() as conn, conn.transaction():
@@ -296,7 +392,7 @@ class Memd:
                 dup = await (
                     await conn.execute(
                         f"SELECT name, scope, description, 1 - (embedding <=> %s) AS sim FROM memories "
-                        f"WHERE status = 'active' AND {sf} ORDER BY embedding <=> %s LIMIT 1",
+                        f"WHERE status = 'active' AND {_not_expired_sql()} AND {sf} ORDER BY embedding <=> %s LIMIT 1",
                         [emb, *args, emb],
                     )
                 ).fetchone()
@@ -307,12 +403,18 @@ class Memd:
                         "existing": {"name": dup["name"], "scope": dup["scope"], "description": dup["description"]},
                         "hint": "A very similar memory exists. Update it with memd_update, or pass force=true if this is genuinely different.",
                     }
+            sup_id = await self._resolve_supersedes(conn, supersedes, scope) if supersedes is not None else None
             row = await (
                 await conn.execute(
-                    f"INSERT INTO memories (name, scope, type, description, body, source, tags, content_hash, embedding, created_at, updated_at) "
-                    f"VALUES (%s, %s, %s, %s, %s, %s, %s::text[], %s, %s, COALESCE(%s::timestamptz, now()), COALESCE(%s::timestamptz, now())) "
+                    f"INSERT INTO memories (name, scope, type, description, body, source, tags, expires_at, supersedes, "
+                    f"content_hash, embedding, created_at, updated_at) "
+                    f"VALUES (%s, %s, %s, %s, %s, %s, %s::text[], %s, %s, %s, %s, "
+                    f"COALESCE(%s::timestamptz, now()), COALESCE(%s::timestamptz, now())) "
                     f"RETURNING {_MEMORY_COLS}",
-                    (name, scope, type, description, body, source, norm_tags or [], _hash(description, body), emb, created_at, created_at),
+                    (
+                        name, scope, type, description, body, source, norm_tags or [], exp_dt, sup_id,
+                        _hash(description, body), emb, created_at, created_at,
+                    ),
                 )
             ).fetchone()
             await self._replace_memory_chunks(conn, row["id"], chunk_pairs, clear=False)
@@ -320,7 +422,11 @@ class Memd:
         out: dict[str, Any] = {"status": "saved", "memory": _memory_out(row, body=False)}
         if chunk_pairs:
             out["chunks"] = len(chunk_pairs)
-        if warn := dream.oversized_warning(description, body, chunks=len(chunk_pairs) or None):
+        warn = _combine_warnings(
+            dream.oversized_warning(description, body, chunks=len(chunk_pairs) or None),
+            _past_expiry_warning(exp_dt),
+        )
+        if warn:
             out["warning"] = warn
         return out
 
@@ -346,9 +452,24 @@ class Memd:
                     (row["id"],),
                 )
             ).fetchall()
+            sup_row = None
+            if row.get("supersedes"):
+                sup_row = await (
+                    await conn.execute("SELECT name, scope FROM memories WHERE id = %s", (row["supersedes"],))
+                ).fetchone()
+            sup_by = await (
+                await conn.execute(
+                    "SELECT name, scope FROM memories WHERE supersedes = %s ORDER BY scope, name",
+                    (row["id"],),
+                )
+            ).fetchall()
         out = _memory_out(row)
         out["links_to"] = [f"{r['scope']}/{r['name']}" for r in out_links]
         out["linked_from"] = [f"{r['scope']}/{r['name']}" for r in in_links]
+        if sup_row:
+            out["supersedes"] = f"{sup_row['scope']}/{sup_row['name']}"
+        if sup_by:
+            out["superseded_by"] = [f"{r['scope']}/{r['name']}" for r in sup_by]
         return out
 
     async def update(
@@ -360,6 +481,8 @@ class Memd:
         type: str | None = None,
         status: str | None = None,
         tags: list[str] | None = None,
+        expires_at: str | None = None,
+        supersedes: str | None = None,
         reason: str = "update",
     ) -> dict[str, Any]:
         if type is not None and type not in TYPES:
@@ -369,6 +492,23 @@ class Memd:
         norm_tags = normalize_tags(tags)
         if tags is not None:
             self._guard(*tags)
+        clear_expiry = False
+        exp_dt: datetime | None = None
+        if expires_at is not None:
+            if not isinstance(expires_at, str):
+                raise MemdError("expires_at must be an ISO-8601 timestamp string or '' to clear")
+            if expires_at.strip() == "":
+                clear_expiry = True
+            else:
+                exp_dt = parse_timestamptz(expires_at, "expires_at")
+        clear_supersedes = False
+        if supersedes is not None:
+            if not isinstance(supersedes, str):
+                raise MemdError("supersedes must be a memory name, 'scope/name', or '' to clear")
+            if supersedes.strip() == "":
+                clear_supersedes = True
+            else:
+                self._guard(supersedes)
         # Embed without holding a connection, then apply under a row lock. If the memory changed
         # meanwhile (a concurrent update), start over from the new version so no edit is lost.
         for _attempt in range(3):
@@ -384,24 +524,40 @@ class Memd:
                 locked = await self._find(conn, row["name"], row["scope"], lock=True)
                 if locked["updated_at"] != row["updated_at"]:
                     continue
-                row = await self._apply_update(conn, locked, new_desc, new_body, type, status, norm_tags, emb, reason, chunk_pairs)
+                new_exp = None if clear_expiry else (exp_dt if expires_at is not None else locked.get("expires_at"))
+                if clear_supersedes:
+                    new_sup = None
+                elif supersedes is not None:
+                    new_sup = await self._resolve_supersedes(conn, supersedes, locked["scope"], self_id=locked["id"])
+                else:
+                    new_sup = locked.get("supersedes")
+                row = await self._apply_update(
+                    conn, locked, new_desc, new_body, type, status, norm_tags, new_exp, new_sup, emb, reason, chunk_pairs
+                )
             out: dict[str, Any] = {"status": "updated", "memory": _memory_out(row, body=False)}
             if chunk_pairs:
                 out["chunks"] = len(chunk_pairs)
-            if warn := dream.oversized_warning(new_desc, new_body, chunks=len(chunk_pairs) or None):
+            warn = _combine_warnings(
+                dream.oversized_warning(new_desc, new_body, chunks=len(chunk_pairs) or None),
+                _past_expiry_warning(exp_dt) if exp_dt is not None else None,
+            )
+            if warn:
                 out["warning"] = warn
             return out
         raise MemdError(f"'{name}' kept changing during the update; try again")
 
-    async def _apply_update(self, conn, row, new_desc, new_body, type, status, tags, emb, reason, chunk_pairs=()) -> dict[str, Any]:
+    async def _apply_update(
+        self, conn, row, new_desc, new_body, type, status, tags, new_exp, new_sup, emb, reason, chunk_pairs=()
+    ) -> dict[str, Any]:
         await self._snapshot(conn, row, reason)
         new_tags = list(row.get("tags") or []) if tags is None else tags
         row = await (
             await conn.execute(
                 f"UPDATE memories SET description=%s, body=%s, type=COALESCE(%s::memory_type, type), "
-                f"status=COALESCE(%s::memory_status, status), tags=%s::text[], content_hash=%s, embedding=%s, updated_at=now() "
+                f"status=COALESCE(%s::memory_status, status), tags=%s::text[], expires_at=%s, supersedes=%s, "
+                f"content_hash=%s, embedding=%s, updated_at=now() "
                 f"WHERE id=%s RETURNING {_MEMORY_COLS}",
-                (new_desc, new_body, type, status, new_tags, _hash(new_desc, new_body), emb, row["id"]),
+                (new_desc, new_body, type, status, new_tags, new_exp, new_sup, _hash(new_desc, new_body), emb, row["id"]),
             )
         ).fetchone()
         await self._replace_memory_chunks(conn, row["id"], list(chunk_pairs))
@@ -508,10 +664,17 @@ class Memd:
         exact_scope: bool = False,
         tags: list[str] | None = None,
         tag_mode: str = "any",
+        include_expired: bool = False,
+        since: str | None = None,
+        until: str | None = None,
     ) -> list[dict[str, Any]]:
         if status not in MEMORY_STATUSES:
             raise MemdError(f"status must be one of {', '.join(MEMORY_STATUSES)}")
+        _check_bool(include_expired, "include_expired")
+        since_dt, until_dt = _parse_date_range(since, until)
         conds, args = ["status = %s::memory_status"], [status]
+        if not include_expired and status == "active":
+            conds.append(_not_expired_sql())
         if scope:
             check_scope(scope)
             if exact_scope:
@@ -530,6 +693,12 @@ class Memd:
         if tf:
             conds.append(tf)
             args += targs
+        if since_dt is not None:
+            conds.append("updated_at >= %s")
+            args.append(since_dt)
+        if until_dt is not None:
+            conds.append("updated_at <= %s")
+            args.append(until_dt)
         async with self.pool.connection() as conn:
             rows = await (
                 await conn.execute(
@@ -556,6 +725,7 @@ class Memd:
         }
 
     async def restore(self, name: str, version: int, scope: str | None = None) -> dict[str, Any]:
+        sup_ref: str | None = None
         async with self.pool.connection() as conn:
             row = await self._find(conn, name, scope)
             h = await (
@@ -563,9 +733,20 @@ class Memd:
                     "SELECT snapshot FROM memory_history WHERE id=%s AND memory_id=%s", (version, row["id"])
                 )
             ).fetchone()
-        if not h:
-            raise MemdError(f"version {version} does not belong to '{row['name']}'")
-        snap = h["snapshot"]
+            if not h:
+                raise MemdError(f"version {version} does not belong to '{row['name']}'")
+            snap = h["snapshot"]
+            if "supersedes" in snap:
+                if snap["supersedes"]:
+                    srow = await (
+                        await conn.execute("SELECT scope, name FROM memories WHERE id=%s", (snap["supersedes"],))
+                    ).fetchone()
+                    sup_ref = f"{srow['scope']}/{srow['name']}" if srow else ""
+                else:
+                    sup_ref = ""
+        exp_arg: str | None = None
+        if "expires_at" in snap:
+            exp_arg = snap["expires_at"] if snap["expires_at"] is not None else ""
         return await self.update(
             row["name"],
             row["scope"],
@@ -574,6 +755,8 @@ class Memd:
             type=snap["type"],
             status=snap["status"],
             tags=snap.get("tags"),
+            expires_at=exp_arg,
+            supersedes=sup_ref,
             reason=f"restore of version {version}",
         )
 
@@ -624,6 +807,9 @@ class Memd:
         count_access: bool = True,
         tags: list[str] | None = None,
         tag_mode: str = "any",
+        include_expired: bool = False,
+        since: str | None = None,
+        until: str | None = None,
     ) -> list[Hit]:
         """Hybrid search. Pass `conn` to run on a connection the caller already holds, `qvec`
         if the query is already embedded, and count_access=False for automatic recall."""
@@ -631,6 +817,8 @@ class Memd:
             check_scope(scope)
         if type is not None and type not in TYPES:
             raise MemdError(f"type must be one of {', '.join(TYPES)}")
+        _check_bool(include_expired, "include_expired")
+        since_dt, until_dt = _parse_date_range(since, until)
         mem_tf, mem_targs = _tag_filter(tags, tag_mode, "tags")
         doc_tf, doc_targs = _tag_filter(tags, tag_mode, "d.tags")
         if qvec is None:
@@ -650,6 +838,9 @@ class Memd:
                     count_access=count_access,
                     tags=tags,
                     tag_mode=tag_mode,
+                    include_expired=include_expired,
+                    since=since,
+                    until=until,
                 )
         tsq = tsquery_from(query)
         hits: list[Hit] = []
@@ -659,6 +850,9 @@ class Memd:
             eargs: list[Any] = []
             mc_conds: list[str] = []
             mc_eargs: list[Any] = []
+            if not include_expired:
+                mconds.append(f"AND {_not_expired_sql()}")
+                mc_conds.append(f"AND {_not_expired_sql('m.')}")
             if type:
                 mconds.append("AND type = %s::memory_type")
                 eargs.append(type)
@@ -670,6 +864,16 @@ class Memd:
                 mc_tf, mc_targs = _tag_filter(tags, tag_mode, "m.tags")
                 mc_conds.append(f"AND {mc_tf}")
                 mc_eargs += mc_targs
+            if since_dt is not None:
+                mconds.append("AND updated_at >= %s")
+                eargs.append(since_dt)
+                mc_conds.append("AND m.updated_at >= %s")
+                mc_eargs.append(since_dt)
+            if until_dt is not None:
+                mconds.append("AND updated_at <= %s")
+                eargs.append(until_dt)
+                mc_conds.append("AND m.updated_at <= %s")
+                mc_eargs.append(until_dt)
             extra = " ".join(mconds)
             mc_extra = " ".join(mc_conds)
             vec_ids, fts_ids = await self._candidates(conn, "memories", qvec, tsq, scope, extra, eargs)
@@ -707,7 +911,18 @@ class Memd:
                         best_by_mem[mid] = Hit("memory", mid, score, float(r["sim"]), r, excerpt=r["chunk_text"])
             hits.extend(best_by_mem.values())
         if "doc" in kinds:
-            dextra, deargs = (f"AND {doc_tf}", doc_targs) if doc_tf else ("", [])
+            dconds: list[str] = []
+            deargs: list[Any] = []
+            if doc_tf:
+                dconds.append(f"AND {doc_tf}")
+                deargs += doc_targs
+            if since_dt is not None:
+                dconds.append("AND d.fetched_at >= %s")
+                deargs.append(since_dt)
+            if until_dt is not None:
+                dconds.append("AND d.fetched_at <= %s")
+                deargs.append(until_dt)
+            dextra = " ".join(dconds)
             vec_ids, fts_ids = await self._candidates(conn, "chunks", qvec, tsq, scope, dextra, deargs)
             fused = rrf([vec_ids, fts_ids])
             if fused:
@@ -739,7 +954,7 @@ class Memd:
     def _hit_out(h: Hit, excerpt_chars: int = 400) -> dict[str, Any]:
         r = h.row
         if h.kind == "memory":
-            return {
+            out = {
                 "kind": "memory",
                 "name": r["name"],
                 "scope": r["scope"],
@@ -750,6 +965,9 @@ class Memd:
                 "score": round(h.score, 5),
                 "similarity": round(h.similarity, 3),
             }
+            if r.get("expires_at") is not None:
+                out["expires_at"] = _iso(r["expires_at"])
+            return out
         return {
             "kind": "doc",
             "document_id": str(r["document_id"]),
@@ -771,8 +989,12 @@ class Memd:
         kinds: list[str] | None = None,
         tags: list[str] | None = None,
         tag_mode: str = "any",
+        include_expired: bool = False,
+        since: str | None = None,
+        until: str | None = None,
     ) -> list[dict[str, Any]]:
         norm_tags = normalize_tags(tags)
+        _check_bool(include_expired, "include_expired")
         if tag_mode not in TAG_MODES:
             raise MemdError(f"tag_mode must be one of {', '.join(TAG_MODES)}")
         if kinds is not None:
@@ -780,9 +1002,18 @@ class Memd:
                 raise MemdError("kinds must be a non-empty list of 'memory' and/or 'doc'")
             kinds_t = tuple(kinds)
         else:
-            kinds_t = ("memory",) if (type is not None or norm_tags) else ("memory", "doc")
+            kinds_t = ("memory",) if (type is not None or norm_tags or since is not None or until is not None) else ("memory", "doc")
         hits = await self._search(
-            query, scope, kinds_t, _clamp_int(k, "k", 1, 25), type=type, tags=norm_tags, tag_mode=tag_mode
+            query,
+            scope,
+            kinds_t,
+            _clamp_int(k, "k", 1, 25),
+            type=type,
+            tags=norm_tags,
+            tag_mode=tag_mode,
+            include_expired=include_expired,
+            since=since,
+            until=until,
         )
         return [self._hit_out(h) for h in hits]
 
@@ -886,16 +1117,16 @@ class Memd:
                 await conn.execute("DELETE FROM session_injections WHERE session_id=%s", (session_id,))
             glob = await (
                 await conn.execute(
-                    "SELECT name, type::text AS type, description FROM memories WHERE scope='global' AND status='active' "
-                    "AND type IN ('user','feedback') ORDER BY type, updated_at DESC"
+                    f"SELECT name, type::text AS type, description FROM memories WHERE scope='global' AND status='active' "
+                    f"AND {_not_expired_sql()} AND type IN ('user','feedback') ORDER BY type, updated_at DESC"
                 )
             ).fetchall()
             proj = []
             if scope:
                 proj = await (
                     await conn.execute(
-                        "SELECT name, type::text AS type, description FROM memories WHERE scope=%s AND status='active' "
-                        "ORDER BY type, updated_at DESC",
+                        f"SELECT name, type::text AS type, description FROM memories WHERE scope=%s AND status='active' "
+                        f"AND {_not_expired_sql()} ORDER BY type, updated_at DESC",
                         (scope,),
                     )
                 ).fetchall()
@@ -1592,8 +1823,9 @@ class Memd:
         similarity_threshold: float = 0.82,
         max_pairs: int = 20,
         stale_days: int = 90,
+        expiring_soon_days: int = 14,
     ) -> dict[str, Any]:
-        """Read-only consolidation pre-scan: near-duplicate pairs, broken [[links]], and stale memories."""
+        """Read-only consolidation pre-scan: near-duplicate pairs, broken [[links]], expired/expiring, oversized, and stale memories."""
         if scope is not None:
             if not isinstance(scope, str):
                 raise MemdError("scope must be a string")
@@ -1604,6 +1836,7 @@ class Memd:
             raise MemdError(str(exc)) from None
         max_pairs = _clamp_int(max_pairs, "max_pairs", 1, 100)
         stale_days = _clamp_int(stale_days, "stale_days", 1, 3650)
+        expiring_soon_days = _clamp_int(expiring_soon_days, "expiring_soon_days", 1, 365)
 
         sf, sargs = scope_filter(scope)
         sfm, sm_args = scope_filter(scope, "m.scope")
@@ -1616,7 +1849,7 @@ class Memd:
             await conn.execute("SET LOCAL statement_timeout = '10s'")
             active_rows = await (
                 await conn.execute(
-                    "SELECT m.name, m.scope, m.type::text AS type, m.description, m.body, "
+                    "SELECT m.name, m.scope, m.type::text AS type, m.description, m.body, m.expires_at, "
                     "(SELECT count(*) FROM memory_chunks mc WHERE mc.memory_id = m.id) AS nchunks "
                     f"FROM memories m WHERE m.status = 'active' AND {sfm} ORDER BY m.scope, m.name",
                     sm_args,
@@ -1654,11 +1887,15 @@ class Memd:
         active_keys = {(r["scope"], r["name"]) for r in active_rows}
         broken_links, broken_total = dream.find_broken_links(active_rows, active_keys, limit=max_pairs)
         oversized_memories, oversized_total = dream.find_oversized_memories(active_rows, limit=max_pairs)
+        expired_memories, expired_total, expiring_memories, expiring_total = dream.find_expiring_memories(
+            active_rows, expiring_soon_days=expiring_soon_days, limit=max_pairs
+        )
         return {
             "scope": scope or "all",
             "active_memories": len(active_rows),
             "similarity_threshold": threshold,
             "stale_days": stale_days,
+            "expiring_soon_days": expiring_soon_days,
             "oversized_token_limit": dream.OVERSIZED_TOKENS,
             "duplicate_pairs": [
                 {
@@ -1682,6 +1919,10 @@ class Memd:
             "broken_link_count": broken_total,
             "oversized_memories": oversized_memories,
             "oversized_memory_count": oversized_total,
+            "expired_memories": expired_memories,
+            "expired_memory_count": expired_total,
+            "expiring_memories": expiring_memories,
+            "expiring_memory_count": expiring_total,
             "stale_memories": [
                 {
                     "name": r["name"],

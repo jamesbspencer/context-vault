@@ -83,13 +83,30 @@ async def memd_search(
     k: int = 5,
     tags: list[str] | None = None,
     tag_mode: TagMode = "any",
+    since: str | None = None,
+    until: str | None = None,
+    include_expired: bool = False,
 ) -> dict:
     """Hybrid (keyword + semantic) search over memories and ingested document chunks.
 
     scope: 'project:<key>' searches global + that project; 'global' searches global only; omit for all scopes.
     tags: optional list of tags to filter by (restricts search to memories). tag_mode: 'any' (OR) or 'all' (AND).
+    since/until: optional ISO-8601 timestamps with timezone (e.g. '2027-01-01T00:00:00Z'); filters updated_at (and restricts default search to memories).
+    include_expired: include active memories whose expires_at timestamp has passed (default false).
     """
-    return {"results": await _svc().search(query, scope=scope, type=type, k=k, tags=tags, tag_mode=tag_mode)}
+    return {
+        "results": await _svc().search(
+            query,
+            scope=scope,
+            type=type,
+            k=k,
+            tags=tags,
+            tag_mode=tag_mode,
+            include_expired=include_expired,
+            since=since,
+            until=until,
+        )
+    }
 
 
 @mcp.tool(annotations=_ann("Get Memory", read_only=True, idempotent=True))
@@ -106,6 +123,8 @@ async def memd_save(
     body: str,
     scope: str,
     tags: list[str] | None = None,
+    expires_at: str | None = None,
+    supersedes: str | None = None,
     force: bool = False,
     ctx: Context | None = None,
 ) -> dict:
@@ -113,11 +132,22 @@ async def memd_save(
 
     body: the fact; for feedback/project add **Why:** and **How to apply:** lines; link related memories with [[name]].
     tags: optional list of short tags (normalized to lowercase kebab-case).
+    expires_at: optional ISO-8601 timestamp with timezone after which the memory is hidden from default search/recall.
+    supersedes: optional memory name (in scope or global) or 'scope/name' that this memory replaces.
     A near-duplicate is refused with the existing memory returned: update it instead, or force=true if truly different.
     Memories over 480 estimated tokens are split into child chunks for full search recall and return `chunks` plus a non-blocking `warning`.
     """
     return await _svc().save(
-        name, type, description, body, scope, source=resolve_mcp_source(ctx), force=force, tags=tags
+        name,
+        type,
+        description,
+        body,
+        scope,
+        source=resolve_mcp_source(ctx),
+        force=force,
+        tags=tags,
+        expires_at=expires_at,
+        supersedes=supersedes,
     )
 
 
@@ -131,15 +161,28 @@ async def memd_update(
     type: MemoryType | None = None,
     status: Literal["active"] | None = None,
     tags: list[str] | None = None,
+    expires_at: str | None = None,
+    supersedes: str | None = None,
 ) -> dict:
     """Edit a memory (only the fields given). The previous version is kept in history.
 
     status='active' revives an archived memory; archive with memd_forget.
     tags replaces the tag list when given (pass [] to clear); omit to keep existing tags.
+    expires_at: ISO-8601 timestamp with timezone (pass '' to clear; omit to keep existing).
+    supersedes: memory name or 'scope/name' (pass '' to clear; omit to keep existing).
     Memories over 480 estimated tokens are split into child chunks for full search recall and return `chunks` plus a non-blocking `warning`.
     """
     return await _svc().update(
-        name, scope, description=description, body=body, type=type, status=status, tags=tags, reason=reason
+        name,
+        scope,
+        description=description,
+        body=body,
+        type=type,
+        status=status,
+        tags=tags,
+        expires_at=expires_at,
+        supersedes=supersedes,
+        reason=reason,
     )
 
 
@@ -173,12 +216,27 @@ async def memd_list(
     type: MemoryType | None = None,
     tags: list[str] | None = None,
     tag_mode: TagMode = "any",
+    since: str | None = None,
+    until: str | None = None,
+    include_expired: bool = False,
 ) -> dict:
-    """Compact index of active memories (name, type, description, tags).
+    """Compact index of active memories (name, type, description, tags, optional expires_at).
 
     tags: optional list of tags to filter by. tag_mode: 'any' (OR) or 'all' (AND).
+    since/until: optional ISO-8601 timestamps with timezone filtering updated_at.
+    include_expired: include active memories whose expires_at timestamp has passed (default false).
     """
-    return {"memories": await _svc().list(scope=scope, type=type, tags=tags, tag_mode=tag_mode)}
+    return {
+        "memories": await _svc().list(
+            scope=scope,
+            type=type,
+            tags=tags,
+            tag_mode=tag_mode,
+            include_expired=include_expired,
+            since=since,
+            until=until,
+        )
+    }
 
 
 @mcp.tool(annotations=_ann("Dream Report", read_only=True, idempotent=True))
@@ -187,14 +245,19 @@ async def memd_dream_report(
     similarity_threshold: float = 0.82,
     max_pairs: int = 20,
     stale_days: int = 90,
+    expiring_soon_days: int = 14,
 ) -> dict:
-    """Read-only consolidation pre-scan: near-duplicate memory pairs, broken [[wikilinks]], oversized memories, and stale memories.
+    """Read-only consolidation pre-scan: near-duplicate memory pairs, broken [[wikilinks]], expired/expiring memories, oversized memories, and stale memories.
 
     scope: 'project:<key>' scans global + that project; 'global' scans global only; omit for all scopes.
-    max_pairs caps each returned list (duplicate_pairs, broken_links, oversized_memories, stale_memories).
+    max_pairs caps each returned list (duplicate_pairs, broken_links, expired_memories, expiring_memories, oversized_memories, stale_memories).
     """
     return await _svc().dream_report(
-        scope=scope, similarity_threshold=similarity_threshold, max_pairs=max_pairs, stale_days=stale_days
+        scope=scope,
+        similarity_threshold=similarity_threshold,
+        max_pairs=max_pairs,
+        stale_days=stale_days,
+        expiring_soon_days=expiring_soon_days,
     )
 
 
@@ -293,12 +356,14 @@ If a result reports unreadable_sessions, tell the user once, with the error it g
 
 ## Phase 2: reflect across memories
 
-1. Start with memd_dream_report{scope_arg} to surface near-duplicate pairs, broken [[links]], oversized
-   memories, and stale memories in one call. Then call memd_list{scope_arg} for the full index, working
-   through it by theme (memd_get for members of each theme, memd_search for neighbours).
+1. Start with memd_dream_report{scope_arg} to surface near-duplicate pairs, broken [[links]],
+   expired/expiring memories, oversized memories, and stale memories in one call. Then call
+   memd_list{scope_arg} for the full index, working through it by theme (memd_get for members of each
+   theme, memd_search for neighbours).
 2. Look for:
    - duplicates or near-duplicates that should be one memory
    - contradictions between memories
+   - expired or soon-expiring memories (from `expired_memories` / `expiring_memories`): propose archiving, renewing `expires_at`, or clearing it
    - stale facts: past deadlines, finished work, tools, files or hosts that no longer apply
    - oversized memories (over ~480 estimated tokens): new/updated memories are auto-chunked in
      memory_chunks for full search recall (check each item's `chunks` count; 0 means un-backfilled —
