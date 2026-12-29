@@ -10,6 +10,7 @@ import time
 import uuid
 from collections import Counter
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 import anyio
@@ -18,7 +19,7 @@ import psycopg
 from mcp.server.mcpserver.exceptions import ToolError
 from psycopg_pool import AsyncConnectionPool
 
-from . import chunker, dream, guard, inbox, ingest
+from . import chunker, dream, guard, inbox, ingest, local_docs
 from .client import sanitize_source
 from .config import Settings
 from .embed import Embedder
@@ -1660,6 +1661,209 @@ class Memd:
                     [(doc_id, i, c.heading_path, c.text, e) for i, (c, e) in enumerate(zip(chunks, embs, strict=True))],
                 )
         return doc_id, status
+
+    async def ingest_local(
+        self,
+        path: str = "",
+        scope: str = "global",
+        tags: list[str] | None = None,
+        note: str | None = None,
+        refresh: bool = False,
+        recursive: bool = True,
+        max_files: int | None = None,
+    ) -> dict[str, Any]:
+        """Ingest a local file or directory from the read-only docs mount (`MEMD_DOCS_DIR`).
+
+        Supported files are UTF-8 text/markup (`.md`, `.markdown`, `.txt`, `.rst`, `.adoc`).
+        All paths are strictly contained within `MEMD_DOCS_DIR`; traversal, dotfiles, and
+        symlinks are refused. Content is cleaned, secret-redacted, and wrapped as untrusted.
+        """
+        check_scope(scope)
+        _check_bool(refresh, "refresh")
+        _check_bool(recursive, "recursive")
+        if note is not None:
+            if not isinstance(note, str):
+                raise MemdError("note must be a string")
+            if len(note) > 2000:
+                raise MemdError("note must be at most 2000 characters")
+            self._guard(note)
+        if tags is not None:
+            if not isinstance(tags, list) or not all(isinstance(t, str) for t in tags):
+                raise MemdError("tags must be a list of strings")
+            if len(tags) > MAX_TAGS:
+                raise MemdError(f"at most {MAX_TAGS} tags are allowed")
+            if any(len(t) > MAX_TAG_LEN for t in tags):
+                raise MemdError(f"each tag must be at most {MAX_TAG_LEN} characters")
+            if tags:
+                self._guard(*tags)
+
+        try:
+            target, rel_path = await anyio.to_thread.run_sync(
+                local_docs.resolve_doc_path, path, self.s.docs_dir
+            )
+            is_file = await anyio.to_thread.run_sync(target.is_file)
+            is_dir = False if is_file else await anyio.to_thread.run_sync(target.is_dir)
+        except local_docs.LocalDocError as exc:
+            raise MemdError(str(exc)) from None
+        except OSError as exc:
+            raise MemdError(f"cannot access {path or '.'}: {exc.strerror or type(exc).__name__}") from None
+
+        if is_file:
+            return await self._ingest_local_one(target, rel_path, scope, tags, note, refresh)
+        if not is_dir:
+            raise MemdError(f"not a regular file or directory: {rel_path or '.'}")
+
+        limit = _clamp_int(self.s.local_max_files if max_files is None else max_files, "max_files", 1, 500)
+        docs_root = Path(self.s.docs_dir)
+        try:
+            entries, skipped_over_limit = await anyio.to_thread.run_sync(
+                lambda: local_docs.iter_local_files(target, docs_root, recursive=recursive, max_files=limit)
+            )
+        except local_docs.LocalDocError as exc:
+            raise MemdError(str(exc)) from None
+
+        counts: Counter[str] = Counter()
+        files: list[dict[str, Any]] = []
+        failed: list[dict[str, str]] = []
+        for fp, rel in entries:
+            try:
+                res = await self._ingest_local_one(fp, rel, scope, tags, note, refresh)
+            except MemdError as exc:
+                failed.append({"path": rel, "error": str(exc)[:300]})
+                continue
+            except Exception as exc:
+                log.exception("local document %s failed", rel)
+                failed.append({"path": rel, "error": f"{str(exc) or type(exc).__name__}"[:300]})
+                continue
+            counts[res["status"]] += 1
+            files.append({
+                "document_id": res["document_id"],
+                "path": rel,
+                "url": res["url"],
+                "title": res["title"],
+                "status": res["status"],
+                "chunks": res["chunks"],
+            })
+        return {
+            "path": rel_path or ".",
+            "recursive": recursive,
+            "limit": limit,
+            "count": len(files),
+            "by_status": {k: v for k, v in counts.items() if v},
+            "failed": failed,
+            "skipped_over_limit": skipped_over_limit,
+            "files": files,
+        }
+
+    async def _ingest_local_one(
+        self,
+        file_path: Path,
+        rel_path: str,
+        scope: str,
+        tags: list[str] | None,
+        note: str | None,
+        refresh: bool,
+    ) -> dict[str, Any]:
+        local_uri = local_docs.to_local_uri(rel_path)
+        async with self.pool.connection() as conn:
+            existing = await (
+                await conn.execute(
+                    "SELECT id, title, final_url, content_hash, content_type, status::text AS status, "
+                    "(SELECT count(*) FROM chunks c WHERE c.document_id = d.id) AS nchunks "
+                    "FROM documents d WHERE (url = %s OR final_url = %s) AND scope = %s "
+                    "ORDER BY (status = 'active') DESC, fetched_at DESC LIMIT 1",
+                    (local_uri, local_uri, scope),
+                )
+            ).fetchone()
+        if existing and not refresh and existing["status"] == "active":
+            return {
+                "status": "exists",
+                "document_id": str(existing["id"]),
+                "title": existing["title"],
+                "url": existing["final_url"],
+                "chunks": existing["nchunks"],
+                "hint": "Already ingested. Pass refresh=true to re-read.",
+            }
+
+        try:
+            raw_title, content_type, raw_text = await anyio.to_thread.run_sync(
+                lambda: local_docs.read_local_file(
+                    file_path, Path(self.s.docs_dir), self.s.max_text_bytes, rel_posix_path=rel_path
+                )
+            )
+        except local_docs.LocalDocError as exc:
+            raise MemdError(str(exc)) from None
+
+        def _prepare(r_title: str, r_text: str):
+            cleaned, red = guard.redact(chunker.clean(r_text))
+            cleaned_title, title_red = guard.redact(chunker.clean(r_title).strip())
+            return cleaned, cleaned_title[:500], red + title_red
+
+        text, title, redactions = await anyio.to_thread.run_sync(_prepare, raw_title, raw_text)
+        if len(text.encode()) > self.s.max_text_bytes:
+            raise MemdError(f"refused: extracted text is over {self.s.max_text_bytes:,} bytes")
+        if not text.strip():
+            raise MemdError("refused: no readable text was found in the file")
+        content_hash = hashlib.sha256(text.encode()).hexdigest()
+
+        if existing and existing["content_hash"] == content_hash:
+            was_archived = existing["status"] == "archived"
+            async with self.pool.connection() as conn:
+                await conn.execute(
+                    "UPDATE documents SET fetched_at = now(), status='active', "
+                    "tags = CASE WHEN %s::text[] IS NULL THEN tags ELSE %s::text[] END, "
+                    "note = COALESCE(%s, note) WHERE id = %s",
+                    (tags, tags, note, existing["id"]),
+                )
+            out: dict[str, Any] = {
+                "status": "restored" if was_archived else "unchanged",
+                "document_id": str(existing["id"]),
+                "title": title,
+                "url": local_uri,
+                "chunks": existing["nchunks"],
+            }
+            if was_archived:
+                out["hint"] = "Previously archived; restored to active."
+            return out
+
+        chunks = await anyio.to_thread.run_sync(chunker.chunk_markdown, text)
+        if not chunks:
+            raise MemdError("refused: the file produced no indexable text")
+        if len(chunks) > self.s.max_chunks:
+            raise MemdError(f"refused: the file splits into {len(chunks)} chunks (limit {self.s.max_chunks})")
+        embs = await self._embed_passages([f"{c.heading_path}\n{c.text}" if c.heading_path else c.text for c in chunks])
+
+        meta = (local_uri, title, content_type, content_hash, None, None, text, redactions, None)
+        try:
+            doc_id, status = await self._store_document(existing, meta, local_uri, scope, tags, note, None, chunks, embs)
+        except psycopg.errors.UniqueViolation:
+            async with self.pool.connection() as conn:
+                other = await (
+                    await conn.execute(
+                        "SELECT id, title, (SELECT count(*) FROM chunks c WHERE c.document_id = d.id) AS nchunks "
+                        "FROM documents d WHERE final_url = %s AND scope = %s",
+                        (local_uri, scope),
+                    )
+                ).fetchone()
+                if not other:
+                    raise
+            return {
+                "status": "exists" if existing is None else "unchanged",
+                "document_id": str(other["id"]),
+                "title": other["title"],
+                "url": local_uri,
+                "chunks": other["nchunks"],
+            }
+        return {
+            "status": status,
+            "document_id": str(doc_id),
+            "title": title,
+            "url": local_uri,
+            "content_type": content_type,
+            "chunks": len(chunks),
+            "redactions": redactions,
+            "excerpt": ingest.wrap_untrusted(local_uri, title, chunks[0].heading_path, chunks[0].text[:400]),
+        }
 
     async def doc_search(self, query: str, scope: str | None = None, k: int = 5) -> list[dict[str, Any]]:
         hits = await self._search(query, scope, ("doc",), _clamp_int(k, "k", 1, 25))

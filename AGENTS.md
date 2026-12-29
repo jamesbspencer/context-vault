@@ -66,9 +66,12 @@ curl -s http://127.0.0.1:7811/healthz
 - **Embedding model**: baked in at build time; runtime runs with
   `HF_HUB_OFFLINE=1`. Changing `MEMD_MODEL` or `embed.DIM` (`384`) requires a
   rebuild, a migration for the vector columns, and re-embedding existing rows.
-- **Untrusted content**: anything from `memd-fetch` is untrusted data. It is
+- **Untrusted content**: anything from `memd-fetch` or local docs (`memd/local_docs.py`) is untrusted data. It is
   wrapped with `ingest.wrap_untrusted` before reaching the model, and
   `guard.redact` runs on it. Keep both on every path that returns document text.
+- **Local docs mount** (`memd/local_docs.py`): paths are strictly relative to
+  `MEMD_DOCS_DIR` (`/docs:ro`), stored as `local://<rel_posix_path>` (never host
+  paths), and reject `..` traversal, dotfiles/dotdirs, and symlinks (`O_NOFOLLOW`).
 - **Secrets**: `memd_save` (including `tags` and `supersedes`), `memd_update` (including `tags` and `supersedes`), and `memd_move` (`reason`, `to_scope`, `new_name`) refuse text matching `guard.py`.
   Do not weaken this; memories should point to where a credential lives (e.g.,
   a Vault path), never contain its value.
