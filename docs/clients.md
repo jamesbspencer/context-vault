@@ -13,7 +13,7 @@ client-agnostic:
   [Host CLI](../README.md#host-cli) (`cli/memd_cli.py`).
 
 **Claude Code–specific features:** `hooks/memd_hook.py` (automatic
-`SessionStart` / `UserPromptSubmit` / `SessionEnd` hooks) and reading
+`SessionStart` / `UserPromptSubmit` / `PreCompact` / `SessionEnd` hooks) and reading
 `~/.claude/projects` transcripts for the inbox are specific to Claude Code's
 hook and transcript formats. Other clients can still replicate session/prompt
 recall by calling `hook_session_start` and `hook_prompt` on `/api/rpc`.
@@ -59,6 +59,7 @@ rotating `/opt/memd/secrets/api_token`). See [Prompts](../README.md#prompts) for
 |-------|---------|--------|
 | SessionStart | `memd_hook.py session-start` | Injects `<memd-context>`: the project scope, the global user and feedback memories, the project's memories, and the number of documents and pending inbox sessions |
 | UserPromptSubmit | `memd_hook.py prompt` | Injects `<memd-recall>`: up to 3 memories and 1 document chunk relevant to the prompt (prompts under 15 characters and slash commands are skipped) |
+| PreCompact | `memd_hook.py pre-compact` | Queues the transcript for `/mcp__memd__daydream` before compaction (idempotent per `session_id`) |
 | SessionEnd | `memd_hook.py session-end` | Queues the transcript for `/mcp__memd__daydream` |
 
 The project key is the git repository's directory name (a linked worktree uses its
@@ -85,6 +86,8 @@ Add to `~/.claude/settings.json`, merging with any existing `hooks`. Replace
                          "command": "python3 /path/to/checkout/hooks/memd_hook.py session-start"}]}],
   "UserPromptSubmit": [{"hooks": [{"type": "command", "timeout": 5,
                          "command": "python3 /path/to/checkout/hooks/memd_hook.py prompt"}]}],
+  "PreCompact":       [{"hooks": [{"type": "command", "timeout": 10,
+                         "command": "python3 /path/to/checkout/hooks/memd_hook.py pre-compact"}]}],
   "SessionEnd":       [{"hooks": [{"type": "command", "timeout": 10,
                          "command": "python3 /path/to/checkout/hooks/memd_hook.py session-end"}]}]
 }

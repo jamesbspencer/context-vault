@@ -3,6 +3,7 @@
 
     python3 memd_hook.py session-start   # SessionStart: inject <memd-context>
     python3 memd_hook.py prompt          # UserPromptSubmit: inject <memd-recall>
+    python3 memd_hook.py pre-compact     # PreCompact: queue the transcript before compaction
     python3 memd_hook.py session-end     # SessionEnd: queue the transcript for daydream
 
 Reads the hook payload (JSON) on stdin and calls memd's /api/rpc. Fails open: if memd
@@ -38,11 +39,11 @@ RPC_URL = os.environ.get("MEMD_RPC_URL", "http://127.0.0.1:7811/api/rpc")
 TOKEN_FILE = os.environ.get("MEMD_TOKEN_FILE", "/opt/memd/secrets/api_token")
 # Per-event time budget (seconds) for the whole hook run, git lookup included; enforced by
 # running the work in a thread (see run). Each must stay under the matching `timeout` in
-# ~/.claude/settings.json (10 / 5 / 10), with room for Python start-up.
-TIMEOUTS = {"session-start": 5, "prompt": 3, "session-end": 5}
+# ~/.claude/settings.json (10 / 5 / 10 / 10), with room for Python start-up.
+TIMEOUTS = {"session-start": 5, "prompt": 3, "pre-compact": 5, "session-end": 5}
 GIT_TIMEOUT = 1.0
-# Session end has budget to spare and its answer decides where the transcript's facts go.
-GIT_TIMEOUTS = {"session-start": GIT_TIMEOUT, "prompt": GIT_TIMEOUT, "session-end": 3.0}
+# Pre-compact and session-end have budget to spare and decide where the transcript's facts go.
+GIT_TIMEOUTS = {"session-start": GIT_TIMEOUT, "prompt": GIT_TIMEOUT, "pre-compact": 3.0, "session-end": 3.0}
 # Same rule as Memd.hook_prompt (memd/service.py): keep the two in step. Checking it here
 # saves the git call and the HTTP round trip for prompts the server would ignore anyway.
 MIN_PROMPT_CHARS = 15
@@ -275,7 +276,7 @@ def main(event: str, payload: dict, deadline: float) -> None:
     transcript = payload.get("transcript_path")
     if event == "prompt" and (len(prompt) < MIN_PROMPT_CHARS or prompt.startswith("/")):
         return
-    if event == "session-end" and not (session_id and transcript):
+    if event in ("session-end", "pre-compact") and not (session_id and transcript):
         return
 
     key, repo_ids, unknown = project_identity(
@@ -291,7 +292,7 @@ def main(event: str, payload: dict, deadline: float) -> None:
         emit_context(event, rpc("hook_session_start", base, deadline, {**newer, "source": payload.get("source")}))
     elif event == "prompt":
         emit_context(event, rpc("hook_prompt", {**base, "prompt": prompt[:PROMPT_MAX_CHARS]}, deadline, newer))
-    elif event == "session-end":
+    elif event in ("session-end", "pre-compact"):
         rpc("inbox_add", {**base, "transcript_path": transcript}, deadline, newer)
 
 

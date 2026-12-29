@@ -7,6 +7,9 @@ from pathlib import Path
 import stat
 import subprocess
 import sys
+import time
+
+import pytest
 
 HOOK_PATH = Path(__file__).resolve().parent.parent / "hooks" / "memd_hook.py"
 
@@ -73,3 +76,77 @@ def test_hook_fails_open_on_unreachable_server(tmp_path: Path):
     out = json.loads(res.stdout)
     assert out["hookSpecificOutput"]["hookEventName"] == "SessionStart"
     assert "<memd-status>" in out["hookSpecificOutput"]["additionalContext"]
+
+
+def test_pre_compact_budgets():
+    hook = _load_hook()
+    assert hook.TIMEOUTS["pre-compact"] == 5
+    assert hook.GIT_TIMEOUTS["pre-compact"] == 3.0
+    assert "pre-compact" not in hook.EVENT_NAMES
+
+
+@pytest.mark.parametrize("event", ["session-end", "pre-compact"])
+def test_queue_events_call_inbox_add(monkeypatch, event: str):
+    hook = _load_hook()
+    calls = []
+    monkeypatch.setattr(hook, "project_identity", lambda cwd, timeout, update_cache=False: ("demo", ["r1"], False))
+    monkeypatch.setattr(hook, "rpc", lambda op, args, deadline, newer=None: calls.append((op, args, newer)))
+
+    payload = {
+        "session_id": "sid-123",
+        "transcript_path": "/tmp/transcript.jsonl",
+        "cwd": "/tmp/demo",
+        "trigger": "auto",
+        "custom_instructions": "",
+    }
+    hook.main(event, payload, time.monotonic() + 5)
+
+    assert calls == [
+        (
+            "inbox_add",
+            {"project_key": "demo", "session_id": "sid-123", "transcript_path": "/tmp/transcript.jsonl"},
+            {"repo_ids": ["r1"]},
+        )
+    ]
+
+
+@pytest.mark.parametrize("event", ["session-end", "pre-compact"])
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"transcript_path": "/tmp/transcript.jsonl", "cwd": "/tmp/demo"},
+        {"session_id": "sid-123", "cwd": "/tmp/demo"},
+    ],
+)
+def test_queue_events_skip_missing_fields(monkeypatch, event: str, payload: dict):
+    hook = _load_hook()
+    calls = []
+    monkeypatch.setattr(hook, "rpc", lambda *args, **kwargs: calls.append(args))
+    hook.main(event, payload, time.monotonic() + 5)
+    assert calls == []
+
+
+def test_pre_compact_fails_open_on_unreachable_server(tmp_path: Path):
+    env = {
+        **os.environ,
+        "XDG_CACHE_HOME": str(tmp_path),
+        "MEMD_RPC_URL": "http://127.0.0.1:1/api/rpc",
+        "MEMD_TOKEN_FILE": "/nonexistent/token",
+    }
+    res = subprocess.run(
+        [sys.executable, str(HOOK_PATH), "pre-compact"],
+        input=json.dumps({
+            "session_id": "t",
+            "cwd": str(HOOK_PATH.parent),
+            "transcript_path": "/tmp/t.jsonl",
+            "trigger": "auto",
+            "custom_instructions": "",
+        }),
+        text=True,
+        capture_output=True,
+        env=env,
+        timeout=10,
+    )
+    assert res.returncode == 0
+    assert "memd hook (pre-compact) skipped" in res.stderr
+    assert res.stdout == ""

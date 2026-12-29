@@ -243,8 +243,9 @@ appear in any process's arguments.
 
 `hook_session_start` and `hook_prompt` return the `<memd-context>` and
 `<memd-recall>` blocks meant for Claude Code's SessionStart and UserPromptSubmit
-hooks. `inbox_add` queues a finished session's transcript for review.
-`hooks/memd_hook.py` calls all three (see [docs/clients.md](docs/clients.md#claude-code-hooks)).
+hooks. `inbox_add` queues a session's transcript for review (on `pre-compact`
+and `session-end`). `hooks/memd_hook.py` calls all three (see
+[docs/clients.md](docs/clients.md#claude-code-hooks)).
 
 ### Configuration
 
