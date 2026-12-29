@@ -80,7 +80,8 @@ curl -s http://127.0.0.1:7811/healthz
   a Vault path), never contain its value.
 - **Fetch policy** (`memd_fetch/policy.py`): loopback, link-local, metadata,
   and the container's own networks stay blocked even when allowlisted. Any new
-  redirect or connection path must go through `check_url` / `resolve_checked`.
+  redirect or connection path must go through `check_url` / `resolve_checked`
+  (`resolve_checked_all`).
 - **Tool names**: every MCP tool is prefixed `memd_` (`memd_search`,
   `memd_doc_list`, …), as are tool names mentioned in hint and hook text. RPC
   op names (`/api/rpc`) and `Memd` service methods are unprefixed; do not

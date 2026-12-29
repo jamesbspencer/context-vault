@@ -141,8 +141,12 @@ limits:
   max_redirects: 5         # must be int >= 0
 ```
 
-Invalid or non-finite/non-positive `limits` values (including booleans) fail at
-startup with `PolicyError` (`code`: `bad_policy`).
+Invalid `allow_hosts` entries (empty values, unclosed/malformed IPv6 literals,
+invalid or out-of-range ports outside `1..65535`) and invalid or
+non-finite/non-positive `limits` values (including booleans) fail at startup
+with `PolicyError` (`code`: `bad_policy`). Hostnames are stripped of trailing
+dots and IPv6 literals (bracketed or bare) are canonicalized on load and in
+`check_url()`.
 
 **Always-blocked destinations** (enforced even if allowlisted):
 - Schemes other than `http`/`https`, or URLs with embedded credentials.
