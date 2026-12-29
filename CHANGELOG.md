@@ -4,6 +4,12 @@ Notable changes to `memd` (`context-vault`).
 
 ## Unreleased
 
+- **`memd-fetch` hardening (`memd_fetch/policy.py`, `memd_fetch/fetcher.py`, `tests/test_policy.py`, `tests/test_fetcher.py`)**:
+  - Added `resolve_checked_all()` and multi-IP fallback in `GuardedBackend.connect_tcp()` (including `httpcore.ConnectTimeout`) with a shared per-hop connect deadline split across remaining validated IPs so unreachable dual-stack IPv6 `AAAA` records fall back cleanly to IPv4 without multiplying `connect_timeout` (#28).
+  - Hardened `_parse_host_entry()` with strict ASCII port validation (`1..65535`), trailing-dot stripping on hostnames, strict IPv6 canonicalization (`IPv6Address.compressed`, rejecting trailing dots/whitespace/unclosed brackets), matching IPv6 canonicalization and empty-userinfo rejection in `check_url()`, and `dns_error` handling for malformed resolved IPs in `check_ip()` (#30).
+  - Stripped URL `#fragment` via `urldefrag()` on initial requests and redirect targets, and cleared `If-None-Match` / `If-Modified-Since` whenever a redirect resolves to a different URL (#31).
+  - Added unit tests in `tests/test_fetcher.py` and expanded `tests/test_policy.py`.
+
 - **Open WebUI integration (`integrations/openwebui/memd_filter.py`, `memd/config.py`, `memd/server.py`, `deploy/compose.yaml`, `docs/clients.md`, `tests/test_openwebui_filter.py`)**:
   - Added opt-in `MEMD_EXTRA_ALLOWED_HOSTS` (validated comma-separated `Host` patterns, bare wildcards/schemes/paths/control chars rejected) to `memd/config.py` and `memd/server.py` so trusted internal Docker clients (e.g., `memd-internal:*`) can reach `/mcp` while keeping DNS-rebinding protection and loopback `allowed_origins` enabled.
   - Added strictly read/recall Open WebUI Filter Function (`integrations/openwebui/memd_filter.py`) injecting `<memd-context>` (`session_start_every_turn=True` by default) and `<memd-recall>` (`dedup_per_session=False` by default so ephemeral Open WebUI injections are not dropped on turn 2+) via `/api/rpc` (defaulting to shared internal Docker network `http://memd-internal:7811/api/rpc`, also supporting host-mode `http://127.0.0.1:7811/api/rpc`).

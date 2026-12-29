@@ -58,15 +58,53 @@ class Policy:
         return host in self.allow_hosts
 
 
+def _parse_port(raw: str, entry: str) -> int:
+    if not raw.isascii() or not raw.isdigit():
+        raise PolicyError(f"invalid port in allow_hosts entry {entry!r}", "bad_policy")
+    port = int(raw)
+    if not (1 <= port <= 65535):
+        raise PolicyError(f"port {port} out of range in allow_hosts entry {entry!r}", "bad_policy")
+    return port
+
+
+def _canonicalize_host(host: str, entry: str, *, require_ipv6: bool = False) -> str:
+    if not host:
+        raise PolicyError(f"empty host in allow_hosts entry {entry!r}", "bad_policy")
+    if require_ipv6:
+        try:
+            return ipaddress.IPv6Address(host).compressed
+        except ValueError:
+            raise PolicyError(f"invalid IPv6 literal in allow_hosts entry {entry!r}", "bad_policy") from None
+    normalized = host.strip().rstrip(".").lower()
+    if not normalized:
+        raise PolicyError(f"empty host in allow_hosts entry {entry!r}", "bad_policy")
+    try:
+        return ipaddress.IPv6Address(normalized).compressed
+    except ValueError:
+        return normalized
+
+
 def _parse_host_entry(entry: str) -> tuple[str, int | None]:
+    raw = entry
     entry = entry.strip().lower()
-    if entry.startswith("[") and "]" in entry:  # [v6]:port
-        host, _, rest = entry[1:].partition("]")
-        return host, int(rest[1:]) if rest.startswith(":") else None
+    if not entry:
+        raise PolicyError("empty entry in allow_hosts", "bad_policy")
+    if entry.startswith("["):  # [v6] or [v6]:port
+        if "]" not in entry:
+            raise PolicyError(f"unclosed IPv6 bracket in allow_hosts entry {raw!r}", "bad_policy")
+        host_part, _, rest = entry[1:].partition("]")
+        host = _canonicalize_host(host_part, raw, require_ipv6=True)
+        if not rest:
+            return host, None
+        if not rest.startswith(":"):
+            raise PolicyError(f"invalid allow_hosts entry {raw!r}", "bad_policy")
+        return host, _parse_port(rest[1:], raw)
     if entry.count(":") == 1:
-        host, port = entry.split(":")
-        return host, int(port)
-    return entry, None
+        host_part, port_part = entry.split(":", 1)
+        return _canonicalize_host(host_part, raw), _parse_port(port_part, raw)
+    if entry.count(":") > 1:
+        return _canonicalize_host(entry, raw, require_ipv6=True), None
+    return _canonicalize_host(entry, raw), None
 
 
 def _parse_int_limit(limits: dict, key: str, default: int, *, min_value: int) -> int:
@@ -104,7 +142,7 @@ def load(path: str | Path | None, local_networks=None) -> Policy:
     for entry in data.get("allow_hosts") or []:
         host, port = _parse_host_entry(str(entry))
         allow_hosts.setdefault(host, set())
-        if port:
+        if port is not None:
             allow_hosts[host].add(port)
     limits = data.get("limits") or {}
     return Policy(
@@ -179,11 +217,23 @@ def check_url(policy: Policy, url: str) -> tuple[str, str, int]:
     scheme = parts.scheme.lower()
     if scheme not in ("http", "https"):
         raise PolicyError(f"scheme {scheme or '(none)'!r} is not allowed", "bad_scheme")
-    if parts.username or parts.password:
+    if parts.username is not None or parts.password is not None:
         raise PolicyError("URLs with credentials are not allowed", "bad_url")
-    host = (parts.hostname or "").rstrip(".").lower()
-    if not host:
+    raw_host = (parts.hostname or "").lower()
+    if not raw_host:
         raise PolicyError("URL has no host", "bad_url")
+    try:
+        host = ipaddress.IPv6Address(raw_host).compressed
+        is_ip = True
+    except ValueError:
+        host = raw_host.rstrip(".")
+        if not host:
+            raise PolicyError("URL has no host", "bad_url")
+        try:
+            ipaddress.ip_address(host)
+            is_ip = True
+        except ValueError:
+            is_ip = False
     try:
         port = parts.port if parts.port is not None else (443 if scheme == "https" else 80)
     except ValueError as exc:
@@ -192,11 +242,6 @@ def check_url(policy: Policy, url: str) -> tuple[str, str, int]:
     allowed = policy.host_allowed(host)
     if port not in (80, 443) and port not in policy.allow_hosts.get(host, set()):
         raise PolicyError(f"port {port} is not allowed (only 80 and 443 unless allowlisted with the host)", "blocked_port")
-    try:
-        ipaddress.ip_address(host)
-        is_ip = True
-    except ValueError:
-        is_ip = False
     if not is_ip and not allowed:
         if host == "localhost" or host.endswith(_BLOCKED_SUFFIXES):
             raise PolicyError(f"host {host} is internal", "blocked_host")
@@ -206,7 +251,10 @@ def check_url(policy: Policy, url: str) -> tuple[str, str, int]:
 
 
 def check_ip(policy: Policy, host: str, ip_str: str) -> None:
-    ip: IP = ipaddress.ip_address(ip_str.split("%")[0])
+    try:
+        ip: IP = ipaddress.ip_address(ip_str.split("%")[0])
+    except ValueError as exc:
+        raise PolicyError(f"{host} resolved to invalid address {ip_str!r}", "dns_error") from exc
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
         ip = ip.ipv4_mapped
     for net in _ALWAYS_BLOCKED:
@@ -227,11 +275,16 @@ def check_ip(policy: Policy, host: str, ip_str: str) -> None:
     )
 
 
-def resolve_checked(policy: Policy, host: str, port: int, resolver: Resolver = system_resolver) -> str:
-    """Resolve `host` and check every address; return the first (the one to connect to)."""
+def resolve_checked_all(policy: Policy, host: str, port: int, resolver: Resolver = system_resolver) -> list[str]:
+    """Resolve `host`, check every address against `policy`, and return all validated IPs."""
     ips = resolver(host, port)
     if not ips:
         raise PolicyError(f"{host} has no addresses", "dns_error")
     for ip in ips:
         check_ip(policy, host, ip)
-    return ips[0]
+    return list(ips)
+
+
+def resolve_checked(policy: Policy, host: str, port: int, resolver: Resolver = system_resolver) -> str:
+    """Resolve `host` and check every address; return the first (the one to connect to)."""
+    return resolve_checked_all(policy, host, port, resolver)[0]

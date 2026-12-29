@@ -6,12 +6,12 @@ import ssl
 import time
 import zlib
 from dataclasses import dataclass
-from urllib.parse import urljoin
+from urllib.parse import urldefrag, urljoin
 
 import httpcore
 
 from . import __version__
-from .policy import Policy, PolicyError, Resolver, check_url, resolve_checked, system_resolver
+from .policy import Policy, PolicyError, Resolver, check_url, resolve_checked_all, system_resolver
 
 USER_AGENT = f"memd-fetch/{__version__}"
 ALLOWED_TYPES = ("text/html", "application/xhtml+xml", "application/pdf", "text/plain", "text/markdown", "text/x-markdown")
@@ -43,8 +43,28 @@ class GuardedBackend(httpcore.SyncBackend):
         self.resolver = resolver
 
     def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
-        ip = resolve_checked(self.policy, host, port, self.resolver)
-        return super().connect_tcp(ip, port, timeout=timeout, local_address=local_address, socket_options=socket_options)
+        ips = resolve_checked_all(self.policy, host, port, self.resolver)
+        deadline = (time.monotonic() + timeout) if timeout is not None else None
+        last_exc: Exception | None = None
+        for idx, ip in enumerate(ips):
+            attempt_timeout = None
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                remaining_ips = len(ips) - idx
+                attempt_timeout = remaining / remaining_ips
+            try:
+                return super().connect_tcp(
+                    ip, port, timeout=attempt_timeout, local_address=local_address, socket_options=socket_options
+                )
+            except (httpcore.ConnectError, httpcore.ConnectTimeout, OSError) as exc:
+                last_exc = exc
+        if last_exc is not None:
+            raise last_exc
+        if deadline is not None:
+            raise httpcore.ConnectTimeout(f"timed out connecting to {host}:{port}")
+        raise PolicyError(f"{host} has no addresses", "dns_error")
 
 
 def _header(headers: list[tuple[bytes, bytes]], name: str) -> str | None:
@@ -104,6 +124,7 @@ def fetch(
 ) -> Response | None:
     """GET `url` under `policy`. Returns None for 304 Not Modified."""
     deadline = time.monotonic() + policy.total_timeout
+    url, _ = urldefrag(url)
     ctx = ssl.create_default_context()
     with httpcore.ConnectionPool(network_backend=GuardedBackend(policy, resolver), ssl_context=ctx, retries=0) as pool:
         for _hop in range(policy.max_redirects + 1):
@@ -134,7 +155,11 @@ def fetch(
                         location = _header(rheaders, "location")
                         if not location:
                             raise FetchError(f"HTTP {status} without Location", "bad_redirect")
-                        url = urljoin(url, location)
+                        next_url, _ = urldefrag(urljoin(url, location))
+                        if next_url != url:
+                            etag = None
+                            last_modified = None
+                        url = next_url
                         continue
                     if status == 304:
                         return None
@@ -177,4 +202,6 @@ def fetch(
                 raise FetchError(f"network error: {exc}", "network_error") from exc
             except httpcore.ProtocolError as exc:
                 raise FetchError(f"protocol error: {exc}", "protocol_error") from exc
+            except OSError as exc:
+                raise FetchError(f"connection failed: {exc}", "connect_error") from exc
         raise FetchError(f"more than {policy.max_redirects} redirects", "too_many_redirects")
