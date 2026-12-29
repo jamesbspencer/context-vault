@@ -228,7 +228,7 @@ def check_url(policy: Policy, url: str) -> tuple[str, str, int]:
     except ValueError:
         host = raw_host.rstrip(".")
         if not host:
-            raise PolicyError("URL has no host", "bad_url")
+            raise PolicyError("URL has no host", "bad_url") from None
         try:
             ipaddress.ip_address(host)
             is_ip = True
