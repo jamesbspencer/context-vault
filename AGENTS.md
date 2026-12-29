@@ -92,7 +92,7 @@ curl -s http://127.0.0.1:7811/healthz
 - **Hook script** (`hooks/memd_hook.py`) runs on Claude Code lifecycle events
   from `~/.claude/settings.json`: keep it standard-library only, fail-open
   (always exit `0`), and fast (`3 s` budget on `prompt`, `5 s` on
-  `session-start` / `session-end`, git lookup included; each budget must stay
+  `session-start` / `pre-compact` / `session-end`, git lookup included; each budget must stay
   under the matching `timeout` in `settings.json`). It calls RPC ops by name
   (`hook_session_start`, `hook_prompt`, `inbox_add`), so renaming those breaks
   it. Pipe-test changes with a JSON payload on stdin before committing.

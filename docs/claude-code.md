@@ -82,6 +82,8 @@ absolute path of your clone:
                          "command": "python3 /path/to/checkout/hooks/memd_hook.py session-start"}]}],
   "UserPromptSubmit": [{"hooks": [{"type": "command", "timeout": 5,
                          "command": "python3 /path/to/checkout/hooks/memd_hook.py prompt"}]}],
+  "PreCompact":       [{"hooks": [{"type": "command", "timeout": 10,
+                         "command": "python3 /path/to/checkout/hooks/memd_hook.py pre-compact"}]}],
   "SessionEnd":       [{"hooks": [{"type": "command", "timeout": 10,
                          "command": "python3 /path/to/checkout/hooks/memd_hook.py session-end"}]}]
 }
@@ -92,11 +94,12 @@ Each timeout must stay above the script's own time budget for that event
 Otherwise Claude Code can stop the hook before it answers. If the stack is down,
 the script fails open: it exits 0 and Claude Code carries on without memories.
 
-The `session-end` hook queues the session for review: the inbox stores the
-transcript's path. `/mcp__memd__daydream` later reads the whole transcript and
-may turn parts of it into memories. Don't paste secrets into a session. Saving
-refuses text that matches `memd`'s secret patterns, but those can't catch
-everything.
+The `pre-compact` and `session-end` hooks queue the session for review: the
+inbox stores the transcript's path (idempotent per `session_id`, so compaction
+and session end update the same entry). `/mcp__memd__daydream` later reads the
+whole transcript and may turn parts of it into memories. Don't paste secrets
+into a session. Saving refuses text that matches `memd`'s secret patterns, but
+those can't catch everything.
 
 Pipe-test the hooks from the root of your clone. The session-start test records
 the directory's project key in `memd` and in the hook's cache under
@@ -249,6 +252,6 @@ propose the test fact again; decline it.
 claude mcp remove memd -s user
 ```
 
-Then delete the three `memd_hook.py` entries from `~/.claude/settings.json` and
+Then delete the four `memd_hook.py` entries from `~/.claude/settings.json` and
 the memory section from `CLAUDE.md`. The memories stay in the database until you
 remove the stack.
