@@ -36,6 +36,7 @@ jobs:
       - name: Validate Compose & fetch policy
         run: |
           docker compose -f deploy/compose.yaml config --quiet
+          docker compose --profile ui -f deploy/compose.yaml config --quiet
           PYTHONPATH=. python3 -c 'from memd_fetch import policy; policy.load("fetch.yaml.example")'
 
       - name: Check Markdown links and anchors

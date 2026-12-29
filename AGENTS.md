@@ -3,8 +3,9 @@
 Instructions for coding agents working in this repository.
 
 `memd` is a local-only memory service for Claude Code and other MCP/RPC clients:
-an MCP server (`memd/`), a URL fetcher (`memd_fetch/`), a hook script
-(`hooks/memd_hook.py`), a host CLI (`cli/memd_cli.py`), and pgvector storage,
+an MCP server (`memd/`), a URL fetcher (`memd_fetch/`), an optional read/audit
+web UI (`memd_ui/`), a hook script (`hooks/memd_hook.py`), a host CLI
+(`cli/memd_cli.py`), and pgvector storage,
 run with Docker Compose from `/opt/memd`. See [README.md](README.md) for
 architecture and installation, [docs/claude-code.md](docs/claude-code.md) for
 the step-by-step Claude Code setup, [docs/clients.md](docs/clients.md) for the
@@ -32,6 +33,7 @@ The Claude Code registration command and hook JSON appear in both
 ```bash
 docker build -t memd:dev .
 docker build -f Dockerfile.fetch -t memd-fetch:dev .
+docker build -f Dockerfile.ui -t memd-ui:dev .   # optional ui profile
 cd /opt/memd && MEMD_TAG=dev docker compose up -d && docker compose ps
 curl -s http://127.0.0.1:7811/healthz
 ```
@@ -109,6 +111,11 @@ curl -s http://127.0.0.1:7811/healthz
   `search`, `get`, `history`, `restore`). Keep `export` path-traversal/symlink
   guarded (`_safe_segment` + `is_relative_to(out_root)`), atomic, and its YAML
   frontmatter serialization standard-library only.
+- **Optional web UI** (`memd_ui/`): keep it standard-library only, offline (no
+  external CDNs or inline scripts/styles), strictly read-only (`READ_ONLY_OPS`
+  allowlist with `count_access=False` forced on `get`), loopback-only (`Host`
+  and `Origin` checks + `Sec-Fetch-Site: cross-site` rejection), Bearer-authenticated
+  on `/api/rpc`, and XSS-safe (`textContent` only, never `innerHTML`).
 
 ## Runtime state (`/opt/memd`, not in git)
 

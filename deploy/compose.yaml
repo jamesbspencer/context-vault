@@ -9,6 +9,8 @@
 #
 # Images are built from the repo root, not here:
 #   docker build -t memd:latest . && docker build -f Dockerfile.fetch -t memd-fetch:latest .
+# Optional UI profile:
+#   docker build -f Dockerfile.ui -t memd-ui:latest .
 name: memd
 
 x-hardening: &hardening
@@ -49,7 +51,12 @@ services:
       # - ${MEMD_HOST_DOCS_DIR:-./docs}:/docs:ro
       - ./secrets/api_token:/run/secrets/api_token:ro
       - ./secrets/db_password:/run/secrets/db_password:ro
-    networks: [db-net, fetch-net, egress]
+    networks:
+      db-net: {}
+      fetch-net: {}
+      egress: {}
+      ui-net:
+        aliases: [memd-internal]
     depends_on:
       memd-db: { condition: service_healthy }
       memd-fetch: { condition: service_healthy }
@@ -92,7 +99,29 @@ services:
       timeout: 5s
       retries: 10
 
+  memd-ui:
+    <<: *hardening
+    profiles: ["ui"]
+    image: ${MEMD_IMAGE_PREFIX:-}memd-ui:${MEMD_TAG:-latest}
+    read_only: true
+    cap_drop: [ALL]
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=16m"]
+    mem_limit: 128m
+    ports: ["127.0.0.1:7812:8080"]
+    environment:
+      MEMD_UI_LISTEN_HOST: "0.0.0.0"
+      MEMD_UI_LISTEN_PORT: "8080"
+      MEMD_RPC_URL: http://memd-internal:7811/api/rpc
+      MEMD_API_TOKEN_FILE: /run/secrets/api_token
+    volumes:
+      - ./secrets/api_token:/run/secrets/api_token:ro
+    # egress is attached solely because Docker requires a non-internal network to publish 127.0.0.1:7812.
+    networks: [ui-net, egress]
+    depends_on:
+      memd: { condition: service_healthy }
+
 networks:
   db-net: { internal: true }
   fetch-net: { internal: true }
+  ui-net: { internal: true }
   egress: {}

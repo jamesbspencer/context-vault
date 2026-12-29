@@ -31,6 +31,9 @@ with pgvector, so the same memory is available from every project and client.
                  db-net (internal)│             fetch-net (internal)
                                   ▼                     ▼
                          memd-db (pgvector)     memd-fetch :8080 ──egress──► internet
+
+ Optional (profile: ui):
+ Browser ──HTTP (Bearer + Origin)──► memd-ui :7812 (127.0.0.1 only) ──ui-net (internal)──► memd :7811
 ```
 
 | Service      | Image                    | Role |
@@ -38,6 +41,7 @@ with pgvector, so the same memory is available from every project and client.
 | `memd`       | `memd` (`Dockerfile`)    | MCP server, RPC API, embeddings (fastembed / ONNX on CPU, model baked in, runs offline) |
 | `memd-fetch` | `memd-fetch` (`Dockerfile.fetch`) | Fetches URLs under an address policy and extracts Markdown and links (trafilatura, pypdf) |
 | `memd-db`    | `pgvector/pgvector:pg17` | Storage; schema migrations are applied by `memd` at startup |
+| `memd-ui`    | `memd-ui` (`Dockerfile.ui`) | Optional read/audit web UI (`profiles: ["ui"]`, stdlib only, read-only RPC proxy) |
 
 All containers run as a non-root uid with `no-new-privileges` and drop all
 capabilities (`cap_drop: [ALL]`). `memd` and `memd-fetch` also have read-only
@@ -56,6 +60,7 @@ memd/                 MCP server package (server.py: tools and HTTP app; service
   requirements.txt    direct dependencies
   constraints.txt     full pinned dependency set
 memd_fetch/           URL fetcher service (policy.py: address policy)
+memd_ui/              Optional read/audit web UI (stdlib only, Compose profile: ui)
 cli/
   memd_cli.py         host CLI (doctor, stats, search, get, list, history, restore, export, rpc; stdlib only)
 hooks/
@@ -67,6 +72,7 @@ docs/
   reference.md        MCP tool signatures, RPC API, fetch policy, and DB schema
 Dockerfile            memd image
 Dockerfile.fetch      memd-fetch image
+Dockerfile.ui         memd-ui image (optional profile: ui)
 .dockerignore         Docker build context exclusions
 pyproject.toml        ruff lint and pytest configuration
 .github/workflows/    GitHub Actions workflows (PR lint/tests and manual GHCR container publish)
@@ -79,7 +85,8 @@ CHANGELOG.md          notable changes and schema migrations
 ## Installation
 
 Prerequisites: Docker Engine with the Compose v2 plugin, and about 1.8 GB of
-RAM for the three containers' memory limits. Runtime state lives in `/opt/memd`
+RAM for the three core containers' memory limits (+128 MB if enabling the
+optional `memd-ui` profile). Runtime state lives in `/opt/memd`
 and the stack runs as your own uid/gid, so it can read your transcripts.
 
 ### 1. Build the images
@@ -200,6 +207,24 @@ reports `subpages.count`, the sub-pages that failed, and
 `not_followed_over_limit` (matching links skipped because of the limit). Pages
 already ingested are skipped unless `refresh=true`.
 
+### Optional read/audit web UI (`profiles: [ui]`)
+
+`memd-ui` is an opt-in, stdlib-only, strictly read-only web UI for browsing
+memories, version history, hybrid search, `dream_report` audits, and ingested
+documents. It is disabled by default; when enabled it binds only to
+`127.0.0.1:7812` and reaches `memd` over an isolated internal network (`ui-net`).
+
+```bash
+docker build -f Dockerfile.ui -t memd-ui:latest .
+cd /opt/memd && docker compose --profile ui up -d memd-ui
+```
+
+Open `http://127.0.0.1:7812` and paste the contents of
+`/opt/memd/secrets/api_token`. The token is kept in `sessionStorage` only (never
+in cookies, URLs, or server logs). All `/api/rpc` calls enforce loopback `Host`
+and `Origin` checks, Bearer auth, and a read-only op allowlist (`count_access=false`
+is forced on `get`).
+
 ### Host CLI
 
 `cli/memd_cli.py` (standard library only, bypasses `http_proxy`, never echoes
@@ -271,6 +296,8 @@ memd reads its settings from the environment (`memd/config.py`):
 | `MEMD_CRAWL_DEPTH`, `MEMD_CRAWL_MAX_PAGES` | `1`, `25` | Sub-page crawl defaults |
 
 memd-fetch reads `MEMD_FETCH_POLICY` (default `/etc/memd-fetch/fetch.yaml`) and `MEMD_FETCH_PORT` (default `8080`).
+
+memd-ui (`profiles: ["ui"]`) reads `MEMD_UI_LISTEN_HOST` (default `127.0.0.1`; `0.0.0.0` in compose), `MEMD_UI_LISTEN_PORT` (default `8080`), `MEMD_RPC_URL` (default `http://127.0.0.1:7811/api/rpc`; `http://memd-internal:7811/api/rpc` in compose), `MEMD_API_TOKEN[_FILE]`, and `MEMD_UI_TIMEOUT` (default `15.0` seconds).
 
 ## Operations
 
