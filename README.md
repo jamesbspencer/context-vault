@@ -51,7 +51,7 @@ refused too, unless allowlisted in `fetch.yaml`.
 
 ```
 memd/                 MCP server package (server.py: tools and HTTP app; service.py: logic)
-  migrations/         numbered SQL migrations (001–006), applied in order at startup
+  migrations/         numbered SQL migrations (001–007), applied in order at startup
   requirements.txt    direct dependencies
   constraints.txt     full pinned dependency set
 memd_fetch/           URL fetcher service (policy.py: address policy)
@@ -134,7 +134,7 @@ curl -s http://127.0.0.1:7811/healthz    # {"status":"ok","version":"0.1.0"}
 ```
 
 On first start, the memd logs show migrations `001_init.sql` through
-`006_inbox_scope_unknown.sql` being applied, then `memd 0.1.0 ready`.
+`007_memory_tags.sql` being applied, then `memd 0.1.0 ready`.
 
 ### 4. Connect your AI client
 
@@ -219,7 +219,7 @@ python3 cli/memd_cli.py rpc doc_list '{}'           # call any RPC op
 Every subcommand except `doctor` and `rpc` accepts `--json` for scripting; pass
 `--timeout <seconds>` before the subcommand to override the 10 s default, and
 run `python3 cli/memd_cli.py <cmd> --help` for filter flags (`--scope`,
-`--type`, `--status`, `--exact-scope`). `cli/memd_cli.py` is executable and can
+`--type`, `--status`, `--exact-scope`, `--tag`, `--tag-mode`). `cli/memd_cli.py` is executable and can
 be symlinked onto `PATH` (e.g., `~/.local/bin/memd`). Override the endpoint or
 token path with `MEMD_RPC_URL` and `MEMD_TOKEN_FILE`.
 

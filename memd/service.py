@@ -29,6 +29,9 @@ log = logging.getLogger(__name__)
 TYPES = ("user", "feedback", "project", "reference")
 MEMORY_STATUSES = ("active", "archived", "pending_review")  # enum memory_status
 DOC_STATUSES = ("active", "archived")  # enum doc_status
+TAG_MODES = ("any", "all")
+MAX_TAGS = 32
+MAX_TAG_LEN = 64
 PROMPT_MAX_CHARS = 2000  # of a prompt embedded for recall; hooks/memd_hook.py sends no more
 RECALL_DOC_CHARS = 2000  # of a document chunk shown in recall
 KEY_MEMO_TTL = 60.0  # seconds; lets hand edits of project_keys take effect without a restart
@@ -49,6 +52,36 @@ def slugify(name: str) -> str:
     if not slug:
         raise MemdError("name must contain letters or digits")
     return slug[:100]
+
+
+def normalize_tags(tags: list[str] | tuple[str, ...] | None) -> list[str] | None:
+    """Validate and normalize memory tags to unique lowercase kebab-case slugs (preserving order)."""
+    if tags is None:
+        return None
+    if not isinstance(tags, (list, tuple)) or not all(isinstance(t, str) for t in tags):
+        raise MemdError("tags must be a list of strings")
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in tags:
+        slug = re.sub(r"[^a-z0-9]+", "-", raw.strip().lower()).strip("-")[:MAX_TAG_LEN]
+        if not slug:
+            raise MemdError("each tag must contain letters or digits")
+        if slug not in seen:
+            seen.add(slug)
+            out.append(slug)
+    if len(out) > MAX_TAGS:
+        raise MemdError(f"at most {MAX_TAGS} tags are allowed per memory")
+    return out
+
+
+def _tag_filter(tags: list[str] | None, tag_mode: str, col: str = "tags") -> tuple[str, list[Any]]:
+    if tag_mode not in TAG_MODES:
+        raise MemdError(f"tag_mode must be one of {', '.join(TAG_MODES)}")
+    norm = normalize_tags(tags)
+    if not norm:
+        return "", []
+    op = "@>" if tag_mode == "all" else "&&"
+    return f"{col} {op} %s::text[]", [norm]
 
 
 def check_scope(scope: str) -> str:
@@ -97,6 +130,7 @@ def _memory_out(row: dict[str, Any], body: bool = True) -> dict[str, Any]:
         "type": row["type"],
         "description": row["description"],
         "status": row["status"],
+        "tags": list(row.get("tags") or []),
         "updated_at": _iso(row["updated_at"]),
     }
     if body:
@@ -107,7 +141,7 @@ def _memory_out(row: dict[str, Any], body: bool = True) -> dict[str, Any]:
 
 
 _MEMORY_COLS = (
-    "id, name, scope, type::text AS type, description, body, status::text AS status, source, "
+    "id, name, scope, type::text AS type, description, body, status::text AS status, source, tags, "
     "created_at, updated_at, access_count, last_accessed_at"
 )
 
@@ -171,6 +205,7 @@ class Memd:
 
     async def _snapshot(self, conn, row: dict[str, Any], reason: str) -> None:
         snap = {k: row[k] for k in ("name", "scope", "type", "description", "body", "status", "source")}
+        snap["tags"] = list(row.get("tags") or [])
         snap["updated_at"] = _iso(row["updated_at"])
         await conn.execute(
             "INSERT INTO memory_history (memory_id, snapshot, reason) VALUES (%s, %s, %s)",
@@ -196,6 +231,7 @@ class Memd:
         source: str = "manual",
         force: bool = False,
         created_at: str | None = None,
+        tags: list[str] | None = None,
     ) -> dict[str, Any]:
         name = slugify(name)
         check_scope(scope)
@@ -206,7 +242,8 @@ class Memd:
         description, body = description.strip(), body.strip()
         if not description or not body:
             raise MemdError("description and body are required")
-        self._guard(name, description, body, source or "")
+        norm_tags = normalize_tags(tags)
+        self._guard(name, description, body, source or "", *(tags or ()))
         source = sanitize_source(source, default="manual")
         [emb] = await self._embed_passages([f"{description}\n\n{body}"])
         async with self.pool.connection() as conn, conn.transaction():
@@ -234,10 +271,10 @@ class Memd:
                     }
             row = await (
                 await conn.execute(
-                    f"INSERT INTO memories (name, scope, type, description, body, source, content_hash, embedding, created_at, updated_at) "
-                    f"VALUES (%s, %s, %s, %s, %s, %s, %s, %s, COALESCE(%s::timestamptz, now()), COALESCE(%s::timestamptz, now())) "
+                    f"INSERT INTO memories (name, scope, type, description, body, source, tags, content_hash, embedding, created_at, updated_at) "
+                    f"VALUES (%s, %s, %s, %s, %s, %s, %s::text[], %s, %s, COALESCE(%s::timestamptz, now()), COALESCE(%s::timestamptz, now())) "
                     f"RETURNING {_MEMORY_COLS}",
-                    (name, scope, type, description, body, source, _hash(description, body), emb, created_at, created_at),
+                    (name, scope, type, description, body, source, norm_tags or [], _hash(description, body), emb, created_at, created_at),
                 )
             ).fetchone()
             await self._relink(conn, row["id"], scope, body)
@@ -278,12 +315,16 @@ class Memd:
         body: str | None = None,
         type: str | None = None,
         status: str | None = None,
+        tags: list[str] | None = None,
         reason: str = "update",
     ) -> dict[str, Any]:
         if type is not None and type not in TYPES:
             raise MemdError(f"type must be one of {', '.join(TYPES)}")
         if status is not None and status not in MEMORY_STATUSES:
             raise MemdError(f"status must be one of {', '.join(MEMORY_STATUSES)}")
+        norm_tags = normalize_tags(tags)
+        if tags is not None:
+            self._guard(*tags)
         # Embed without holding a connection, then apply under a row lock. If the memory changed
         # meanwhile (a concurrent update), start over from the new version so no edit is lost.
         for _attempt in range(3):
@@ -299,18 +340,19 @@ class Memd:
                 locked = await self._find(conn, row["name"], row["scope"], lock=True)
                 if locked["updated_at"] != row["updated_at"]:
                     continue
-                row = await self._apply_update(conn, locked, new_desc, new_body, type, status, emb, reason)
+                row = await self._apply_update(conn, locked, new_desc, new_body, type, status, norm_tags, emb, reason)
             return {"status": "updated", "memory": _memory_out(row, body=False)}
         raise MemdError(f"'{name}' kept changing during the update; try again")
 
-    async def _apply_update(self, conn, row, new_desc, new_body, type, status, emb, reason) -> dict[str, Any]:
+    async def _apply_update(self, conn, row, new_desc, new_body, type, status, tags, emb, reason) -> dict[str, Any]:
         await self._snapshot(conn, row, reason)
+        new_tags = list(row.get("tags") or []) if tags is None else tags
         row = await (
             await conn.execute(
                 f"UPDATE memories SET description=%s, body=%s, type=COALESCE(%s::memory_type, type), "
-                f"status=COALESCE(%s::memory_status, status), content_hash=%s, embedding=%s, updated_at=now() "
+                f"status=COALESCE(%s::memory_status, status), tags=%s::text[], content_hash=%s, embedding=%s, updated_at=now() "
                 f"WHERE id=%s RETURNING {_MEMORY_COLS}",
-                (new_desc, new_body, type, status, _hash(new_desc, new_body), emb, row["id"]),
+                (new_desc, new_body, type, status, new_tags, _hash(new_desc, new_body), emb, row["id"]),
             )
         ).fetchone()
         await self._relink(conn, row["id"], row["scope"], new_body)
@@ -409,7 +451,13 @@ class Memd:
         return result
 
     async def list(
-        self, scope: str | None = None, type: str | None = None, status: str = "active", exact_scope: bool = False
+        self,
+        scope: str | None = None,
+        type: str | None = None,
+        status: str = "active",
+        exact_scope: bool = False,
+        tags: list[str] | None = None,
+        tag_mode: str = "any",
     ) -> list[dict[str, Any]]:
         if status not in MEMORY_STATUSES:
             raise MemdError(f"status must be one of {', '.join(MEMORY_STATUSES)}")
@@ -428,6 +476,10 @@ class Memd:
                 raise MemdError(f"type must be one of {', '.join(TYPES)}")
             conds.append("type = %s::memory_type")
             args.append(type)
+        tf, targs = _tag_filter(tags, tag_mode)
+        if tf:
+            conds.append(tf)
+            args += targs
         async with self.pool.connection() as conn:
             rows = await (
                 await conn.execute(
@@ -471,6 +523,7 @@ class Memd:
             body=snap["body"],
             type=snap["type"],
             status=snap["status"],
+            tags=snap.get("tags"),
             reason=f"restore of version {version}",
         )
 
@@ -514,6 +567,8 @@ class Memd:
         conn=None,
         qvec: np.ndarray | None = None,
         count_access: bool = True,
+        tags: list[str] | None = None,
+        tag_mode: str = "any",
     ) -> list[Hit]:
         """Hybrid search. Pass `conn` to run on a connection the caller already holds, `qvec`
         if the query is already embedded, and count_access=False for automatic recall."""
@@ -521,18 +576,39 @@ class Memd:
             check_scope(scope)
         if type is not None and type not in TYPES:
             raise MemdError(f"type must be one of {', '.join(TYPES)}")
+        mem_tf, mem_targs = _tag_filter(tags, tag_mode, "tags")
+        doc_tf, doc_targs = _tag_filter(tags, tag_mode, "d.tags")
         if qvec is None:
             qvec = await self._embed_query(query)
         if conn is None:
             async with self.pool.connection() as own:
                 return await self._search(
-                    query, scope, kinds, k, type, min_sim, exclude, conn=own, qvec=qvec, count_access=count_access
+                    query,
+                    scope,
+                    kinds,
+                    k,
+                    type,
+                    min_sim,
+                    exclude,
+                    conn=own,
+                    qvec=qvec,
+                    count_access=count_access,
+                    tags=tags,
+                    tag_mode=tag_mode,
                 )
         tsq = tsquery_from(query)
         hits: list[Hit] = []
         project_scope = scope if scope and scope != "global" else None
         if "memory" in kinds:
-            extra, eargs = ("AND type = %s::memory_type", [type]) if type else ("", [])
+            mconds: list[str] = []
+            eargs: list[Any] = []
+            if type:
+                mconds.append("AND type = %s::memory_type")
+                eargs.append(type)
+            if mem_tf:
+                mconds.append(f"AND {mem_tf}")
+                eargs += mem_targs
+            extra = " ".join(mconds)
             vec_ids, fts_ids = await self._candidates(conn, "memories", qvec, tsq, scope, extra, eargs)
             fused = rrf([vec_ids, fts_ids])
             if fused:
@@ -545,7 +621,8 @@ class Memd:
                 for r in rows:
                     hits.append(Hit("memory", str(r["id"]), boost("memory", fused[str(r["id"])], r, project_scope) + SIM_WEIGHT * float(r["sim"]), float(r["sim"]), r))
         if "doc" in kinds:
-            vec_ids, fts_ids = await self._candidates(conn, "chunks", qvec, tsq, scope, "", [])
+            dextra, deargs = (f"AND {doc_tf}", doc_targs) if doc_tf else ("", [])
+            vec_ids, fts_ids = await self._candidates(conn, "chunks", qvec, tsq, scope, dextra, deargs)
             fused = rrf([vec_ids, fts_ids])
             if fused:
                 rows = await (
@@ -582,6 +659,7 @@ class Memd:
                 "scope": r["scope"],
                 "type": r["type"],
                 "description": r["description"],
+                "tags": list(r.get("tags") or []),
                 "excerpt": r["body"][:excerpt_chars],
                 "score": round(h.score, 5),
                 "similarity": round(h.similarity, 3),
@@ -599,15 +677,27 @@ class Memd:
         }
 
     async def search(
-        self, query: str, scope: str | None = None, type: str | None = None, k: int = 5, kinds: list[str] | None = None
+        self,
+        query: str,
+        scope: str | None = None,
+        type: str | None = None,
+        k: int = 5,
+        kinds: list[str] | None = None,
+        tags: list[str] | None = None,
+        tag_mode: str = "any",
     ) -> list[dict[str, Any]]:
+        norm_tags = normalize_tags(tags)
+        if tag_mode not in TAG_MODES:
+            raise MemdError(f"tag_mode must be one of {', '.join(TAG_MODES)}")
         if kinds is not None:
             if not isinstance(kinds, (list, tuple)) or not kinds or not all(isinstance(x, str) for x in kinds) or not (set(kinds) <= {"memory", "doc"}):
                 raise MemdError("kinds must be a non-empty list of 'memory' and/or 'doc'")
             kinds_t = tuple(kinds)
         else:
-            kinds_t = ("memory",) if type is not None else ("memory", "doc")
-        hits = await self._search(query, scope, kinds_t, _clamp_int(k, "k", 1, 25), type=type)
+            kinds_t = ("memory",) if (type is not None or norm_tags) else ("memory", "doc")
+        hits = await self._search(
+            query, scope, kinds_t, _clamp_int(k, "k", 1, 25), type=type, tags=norm_tags, tag_mode=tag_mode
+        )
         return [self._hit_out(h) for h in hits]
 
     # ── hooks ──────────────────────────────────────────────────────────────

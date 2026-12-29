@@ -4,6 +4,13 @@ Notable changes to `memd` (`context-vault`).
 
 ## Unreleased
 
+- **Memory `tags` & `AND`/`OR` filtering (`memd/migrations/007_memory_tags.sql`, `memd/service.py`, `memd/server.py`, `cli/memd_cli.py`)**:
+  - Added `tags text[] NOT NULL DEFAULT '{}'` and a GIN index (`memories_tags_gin`) to `memories` via migration `007_memory_tags.sql`.
+  - Normalized memory tags to unique lowercase kebab-case slugs (max 32 tags, max 64 chars) and checked raw tag values against `memd/guard.py` in `save` and `update`.
+  - Exposed `tags` on `memd_save`, `memd_update` (`None` preserves, `[]` clears), `memd_list`, and `memd_search` (plus `tag_mode: "any" | "all"` for OR/AND filtering), captured `tags` in `memory_history` snapshots, and preserved existing tags when restoring pre-007 snapshots.
+  - Added repeatable `--tag` and `--tag-mode {any,all}` flags to `cli/memd_cli.py list` and `search`, displayed tags in `get`, and exported sorted `tags:` YAML frontmatter in `export`.
+  - Added unit tests in `tests/test_tags.py`.
+
 - **Loopback default & offline hybrid-search eval (`memd/config.py`, `deploy/compose.yaml`, `tests/test_search_eval.py`)**:
   - Changed the `MEMD_LISTEN_HOST` code default from `0.0.0.0` to `127.0.0.1` to prevent accidental LAN exposure when running `memd.server` outside Docker, and set `MEMD_LISTEN_HOST: "0.0.0.0"` explicitly in `deploy/compose.yaml` (where host exposure remains `127.0.0.1:7811`).
   - Added an offline golden query evaluation test suite (`tests/test_search_eval.py`) verifying hybrid RRF ranking, `boost`, `SIM_WEIGHT`, scope isolation, and the loopback bind default without requiring PostgreSQL or an ONNX model.
