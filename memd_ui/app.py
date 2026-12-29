@@ -156,8 +156,8 @@ def sanitize_rpc_request(payload: Any) -> tuple[str, dict[str, Any]]:
     if not isinstance(args, dict):
         raise ValueError("args must be a JSON object")
     out_args = dict(args)
-    if op == "get":
-        # Browsing in the UI must never mutate memory access counters.
+    if op in ("get", "search"):
+        # Browsing and searching in the UI must never mutate memory access counters.
         out_args["count_access"] = False
     return op, out_args
 
@@ -372,7 +372,10 @@ class MemdUIHandler(BaseHTTPRequestHandler):
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    settings = config.load()
+    try:
+        settings = config.load()
+    except (ValueError, OSError) as exc:
+        raise SystemExit(f"configuration error: {exc}") from None
     if not settings.api_token:
         raise SystemExit("MEMD_API_TOKEN / MEMD_API_TOKEN_FILE is required")
     server = MemdUIServer((settings.listen_host, settings.listen_port), settings)

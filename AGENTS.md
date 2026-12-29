@@ -10,7 +10,7 @@ web UI (`memd_ui/`), a hook script (`hooks/memd_hook.py`), an Open WebUI filter
 run with Docker Compose from `/opt/memd`. See [README.md](README.md) for
 architecture and installation, [docs/claude-code.md](docs/claude-code.md) for
 the step-by-step Claude Code setup, [docs/clients.md](docs/clients.md) for the
-client reference (Claude Code, Gemini, Codex/ChatGPT, Ollama, RPC scripts), and
+client reference (Claude Code, Gemini, Codex/ChatGPT, Open WebUI, Ollama, RPC scripts), and
 [docs/reference.md](docs/reference.md) for API, policy, and schema details.
 The Claude Code registration command and hook JSON appear in both
 `claude-code.md` and `clients.md`; change them together.
@@ -45,7 +45,7 @@ curl -s http://127.0.0.1:7811/healthz
   `from memd import embed; print(len(embed.create("fastembed", "BAAI/bge-small-en-v1.5", "/models").query("x")))`
   should print `384`.
 - To exercise the API or check stack health/auth quickly, run
-  `python3 cli/memd_cli.py doctor` (or `stats`, `search`, `history`, `restore`,
+  `python3 cli/memd_cli.py doctor` (or `stats`, `list`, `get`, `search`, `history`, `restore`,
   `export`, `rpc`). Raw requests can also POST to `/api/rpc` (`{"op": "...", "args": {...}}`)
   or `/mcp` with `Authorization: Bearer $(cat /opt/memd/secrets/api_token)`.
   Read the token into a variable; never echo or log it.

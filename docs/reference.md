@@ -10,7 +10,7 @@ reference.
 
 All MCP tools are served over Streamable HTTP at `POST /mcp` (authenticated with
 `Authorization: Bearer <token>` and restricted to loopback `Host`/`Origin`
-headers). Every tool declares all five MCP `ToolAnnotations` fields explicitly
+headers, plus any opt-in `MEMD_EXTRA_ALLOWED_HOSTS` `Host` entries). Every tool declares all five MCP `ToolAnnotations` fields explicitly
 (`title`, `readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`,
 with unset flags explicitly `false`): read-only lookup tools (`memd_search`, `memd_get`, `memd_list`,
 `memd_dream_report`, `memd_doc_search`, `memd_doc_get`, `memd_doc_list`) set

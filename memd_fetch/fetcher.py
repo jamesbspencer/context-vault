@@ -144,7 +144,7 @@ def fetch(
                     if ctype not in ALLOWED_TYPES:
                         raise FetchError(f"content type {ctype} is not supported", "unsupported_type")
                     declared = _header(rheaders, "content-length")
-                    if declared and declared.isdigit() and int(declared) > policy.max_bytes:
+                    if declared and declared.isascii() and declared.isdigit() and int(declared) > policy.max_bytes:
                         raise FetchError(f"body is {int(declared):,} bytes (limit {policy.max_bytes:,})", "too_large")
                     buf = bytearray()
                     for part in resp.iter_stream():

@@ -399,10 +399,13 @@ def test_inlet_first_turn_and_follow_up():
     with patch.object(owui._OPENER, "open", side_effect=fake_open):
         out1 = asyncio.run(filt.inlet(body1, __metadata__={"chat_id": "chat-1"}))
 
-    assert [c[0] for c in calls] == ["hook_session_start", "hook_prompt"]
-    assert calls[0][1] == {"project_key": "context-vault", "session_id": "chat-1"}
-    assert calls[0][2]["x-memd-client"] == "open-webui"
-    assert calls[1][1]["project_key"] == "context-vault"
+    # hook_session_start and hook_prompt run concurrently via asyncio.to_thread;
+    # assert by op name rather than thread scheduling arrival order.
+    by_op = {op: (args, headers) for op, args, headers in calls}
+    assert set(by_op) == {"hook_session_start", "hook_prompt"}
+    assert by_op["hook_session_start"][0] == {"project_key": "context-vault", "session_id": "chat-1"}
+    assert by_op["hook_session_start"][1]["x-memd-client"] == "open-webui"
+    assert by_op["hook_prompt"][0]["project_key"] == "context-vault"
     assert out1["messages"][0]["role"] == "system"
     assert "<memd-context>" in out1["messages"][0]["content"]
     assert "<memd-recall>" in out1["messages"][0]["content"]
