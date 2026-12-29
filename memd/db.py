@@ -77,6 +77,7 @@ async def _configure(conn: AsyncConnection) -> None:
     if reason and not _warned_iterative:
         log.warning("no iterative HNSW scans; filtered searches may return fewer rows: %s", reason)
         _warned_iterative = True
+    await conn.execute("SET statement_timeout = '30s'")
     await conn.commit()
 
 

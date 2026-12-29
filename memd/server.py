@@ -459,26 +459,55 @@ RPC_OPS = {
 }
 
 
+MAX_RPC_BODY_BYTES = 2 * 1024 * 1024
+
+
+def _rpc_json(payload: dict, status_code: int = 200) -> JSONResponse:
+    return JSONResponse(
+        payload,
+        status_code=status_code,
+        headers={
+            "X-Content-Type-Options": "nosniff",
+            "Referrer-Policy": "no-referrer",
+            "Cache-Control": "no-store",
+        },
+    )
+
+
 async def rpc(request: Request) -> JSONResponse:
     op = "?"
     try:
-        payload = await request.json()
+        cl_values = request.headers.getlist("content-length")
+        if len(cl_values) > 1:
+            return _rpc_json({"error": "duplicate Content-Length header"}, status_code=400)
+        if cl_values:
+            stripped = cl_values[0].strip()
+            if not (stripped.isascii() and stripped.isdigit() and len(stripped) <= 10):
+                return _rpc_json({"error": "invalid Content-Length"}, status_code=400)
+            if int(stripped) > MAX_RPC_BODY_BYTES:
+                return _rpc_json({"error": "request body too large"}, status_code=413)
+        buf = bytearray()
+        async for chunk in request.stream():
+            if len(buf) + len(chunk) > MAX_RPC_BODY_BYTES:
+                return _rpc_json({"error": "request body too large"}, status_code=413)
+            buf.extend(chunk)
+        payload = json.loads(buf.decode("utf-8"))
         if not isinstance(payload, dict):
-            return JSONResponse({"error": "request body must be a JSON object"}, status_code=400)
+            return _rpc_json({"error": "request body must be a JSON object"}, status_code=400)
         raw_op = payload["op"]
         if not isinstance(raw_op, str):
-            return JSONResponse({"error": "op must be a string"}, status_code=400)
+            return _rpc_json({"error": "op must be a string"}, status_code=400)
         if raw_op not in RPC_OPS:
-            return JSONResponse({"error": f"unknown op {raw_op!r}"}, status_code=404)
+            return _rpc_json({"error": f"unknown op {raw_op!r}"}, status_code=404)
         op = raw_op
         args = {} if payload.get("args") is None else payload.get("args")
         if not isinstance(args, dict):
-            return JSONResponse({"error": "args must be a JSON object"}, status_code=400)
+            return _rpc_json({"error": "args must be a JSON object"}, status_code=400)
         fn = getattr(_svc(), RPC_OPS[op])
         allowed = inspect.signature(fn).parameters
         unknown = set(args) - set(allowed)
         if unknown:
-            return JSONResponse({"error": f"unknown arguments: {', '.join(sorted(unknown))}"}, status_code=400)
+            return _rpc_json({"error": f"unknown arguments: {', '.join(sorted(unknown))}"}, status_code=400)
         if op == "save":
             arg_src = args.get("source")
             if arg_src is None or isinstance(arg_src, str):
@@ -486,28 +515,32 @@ async def rpc(request: Request) -> JSONResponse:
                 if resolved_src:
                     args = {**args, "source": resolved_src}
         result = await fn(**args)
-        return JSONResponse({"result": result})
+        return _rpc_json({"result": result})
     except MemdError as exc:
-        return JSONResponse({"error": str(exc)}, status_code=400)
-    except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
-        return JSONResponse({"error": f"bad request: {exc}"}, status_code=400)
+        return _rpc_json({"error": str(exc)}, status_code=400)
+    except (KeyError, TypeError, ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return _rpc_json({"error": f"bad request: {exc}"}, status_code=400)
     except (psycopg.errors.DataError, psycopg.errors.IntegrityError) as exc:
         # Bad input the service didn't catch, or a conflicting concurrent write.
         # Class and SQLSTATE only: the message and its DETAIL can echo the rejected values.
         log.info("rpc %s rejected by the database: %s", op, exc)
-        return JSONResponse(
+        return _rpc_json(
             {"error": f"database rejected the request ({type(exc).__name__}, SQLSTATE {exc.sqlstate or '?'})"},
             status_code=400,
         )
+    except psycopg.errors.QueryCanceled:
+        log.warning("rpc %s timed out (statement_timeout)", op)
+        return _rpc_json({"error": "database query timed out"}, status_code=504)
     except psycopg.Error as exc:
         log.exception("rpc %s failed", op)
-        return JSONResponse({"error": f"database error: {type(exc).__name__}"}, status_code=500)
+        return _rpc_json({"error": f"database error: {type(exc).__name__}"}, status_code=500)
 
 
 async def healthz(request: Request) -> JSONResponse:
+    headers = {"X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer"}
     if state.memd is None:
-        return JSONResponse({"status": "starting"}, status_code=503)
-    return JSONResponse({"status": "ok", "version": __version__})
+        return JSONResponse({"status": "starting"}, status_code=503, headers=headers)
+    return JSONResponse({"status": "ok", "version": __version__}, headers=headers)
 
 
 class BearerAuth:

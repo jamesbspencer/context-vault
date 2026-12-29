@@ -61,3 +61,16 @@ def test_inbox_excerpt_filters_meta_and_truncates(tmp_path: Path):
 
     short = inbox.excerpt(p, max_chars=20)
     assert "[… middle of session omitted …]" in short
+
+
+def test_inbox_excerpt_rejects_symlink_and_oversized(tmp_path: Path):
+    target = tmp_path / "real.jsonl"
+    target.write_text('{"type":"user","message":{"content":"hello world"}}\n')
+    link = tmp_path / "link.jsonl"
+    link.symlink_to(target)
+
+    with pytest.raises(inbox.TranscriptPathError, match="symlink"):
+        inbox.excerpt(link)
+
+    with pytest.raises(inbox.TranscriptPathError, match="exceeds"):
+        inbox.excerpt(target, max_file_bytes=10)

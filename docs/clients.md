@@ -76,8 +76,10 @@ remote changes, or whose checkout moves, keeps its key through whichever hash is
 If git doesn't answer in time, the hook reuses the last key it resolved for that directory
 (`~/.cache/memd/identity.json`); without one, it tells `memd` the scope is unknown, so recall stays
 in global scope and a queued session is marked for daydream to ask about. The hook reads the token from `/opt/memd/secrets/api_token`
-(override with `MEMD_TOKEN_FILE`, and the endpoint with `MEMD_RPC_URL`) and never uses
-an `http_proxy`. If `memd` is unreachable, it fails open: it exits 0 with a one-line note
+(override with `MEMD_TOKEN_FILE`, and the endpoint with `MEMD_RPC_URL`). It requires
+`MEMD_RPC_URL` to be an `http://` or `https://` loopback URL (`127.0.0.1`, `localhost`,
+or `::1`) with no embedded credentials or control characters, never uses an `http_proxy`,
+and disables HTTP redirects and non-HTTP(S) handlers. If `memd` is unreachable, it fails open: it exits 0 with a one-line note
 on stderr, and at session start it also tells the session in a `<memd-status>` block.
 
 Add to `~/.claude/settings.json`, merging with any existing `hooks`. Replace

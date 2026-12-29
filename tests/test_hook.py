@@ -85,6 +85,60 @@ def test_pre_compact_budgets():
     assert "pre-compact" not in hook.EVENT_NAMES
 
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://127.0.0.1:7811/api/rpc",
+        "http://localhost:7811/api/rpc",
+        "https://[::1]:7811/api/rpc",
+    ],
+)
+def test_validate_rpc_url_accepts_loopback(url: str):
+    hook = _load_hook()
+    assert hook.validate_rpc_url(url) == url
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "file:///etc/passwd",
+        "http://example.com/api/rpc",
+        "http://user:pass@127.0.0.1:7811/api/rpc",
+        "http://192.168.1.10:7811/api/rpc",
+        "http://@127.0.0.1:7811/api/rpc",
+        "http://:@127.0.0.1:7811/api/rpc",
+        "http://127.0.0.1:99999/api/rpc",
+        "http://127.0.0.1:badport/api/rpc",
+        "http://127.0.0.1:7811/api/rpc\nX-Injected: 1",
+    ],
+)
+def test_validate_rpc_url_rejects_unsafe(url: str):
+    hook = _load_hook()
+    with pytest.raises(ValueError):
+        hook.validate_rpc_url(url)
+
+
+def test_hook_opener_disables_redirects():
+    import urllib.error
+    import urllib.request
+
+    hook = _load_hook()
+    handler = hook._NoRedirectHandler()
+    req = urllib.request.Request("http://127.0.0.1:7811/api/rpc")
+    with pytest.raises(urllib.error.URLError, match="redirects are disabled"):
+        handler.redirect_request(req, None, 302, "Found", {}, "http://evil.example/api/rpc")
+
+
+def test_hook_rpc_refuses_non_loopback(tmp_path: Path):
+    hook = _load_hook()
+    tok = tmp_path / "tok"
+    tok.write_text("dummy-token")
+    hook.RPC_URL = "http://example.com/api/rpc"
+    hook.TOKEN_FILE = str(tok)
+    with pytest.raises(ValueError, match="non-loopback"):
+        hook._rpc("stats", {}, time.monotonic() + 5)
+
+
 @pytest.mark.parametrize("event", ["session-end", "pre-compact"])
 def test_queue_events_call_inbox_add(monkeypatch, event: str):
     hook = _load_hook()

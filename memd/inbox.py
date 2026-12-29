@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
+import stat
 from pathlib import Path
 
 _REMINDER = re.compile(r"<system-reminder>.*?</system-reminder>", re.S)
+MAX_TRANSCRIPT_BYTES = 50 * 1024 * 1024
 
 
 class TranscriptPathError(ValueError):
@@ -41,22 +44,46 @@ def _text_of(content) -> str:
     return ""
 
 
-def excerpt(path: Path, max_chars: int = 30_000) -> str:
-    """User and assistant text turns (no tool calls/results, no system reminders)."""
-    turns: list[str] = []
-    with path.open(encoding="utf-8", errors="replace") as fh:
-        for line in fh:
-            try:
-                rec = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            role = rec.get("type")
-            if role not in ("user", "assistant") or rec.get("isMeta"):
-                continue
-            msg = rec.get("message") or {}
-            text = _REMINDER.sub("", _text_of(msg.get("content"))).strip()
-            if text:
-                turns.append(f"[{role}] {text}")
+def excerpt(path: Path, max_chars: int = 30_000, max_file_bytes: int = MAX_TRANSCRIPT_BYTES) -> str:
+    """User and assistant text turns (no tool calls/results, no system reminders).
+
+    Opens with ``O_NOFOLLOW | O_NONBLOCK`` and verifies a regular file under ``max_file_bytes``
+    so symlinks, FIFOs, and runaway files cannot escape or hang the reader.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise TranscriptPathError(f"refusing symlink transcript: {path.name}") from None
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise TranscriptPathError(f"transcript is not a regular file: {path.name}")
+        if st.st_size > max_file_bytes:
+            raise TranscriptPathError(f"transcript exceeds {max_file_bytes:,} bytes: {path.name}")
+        turns: list[str] = []
+        bytes_read = 0
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            for raw_line in fh:
+                bytes_read += len(raw_line)
+                if bytes_read > max_file_bytes:
+                    raise TranscriptPathError(f"transcript exceeds {max_file_bytes:,} bytes: {path.name}")
+                line = raw_line.decode("utf-8", errors="replace")
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                role = rec.get("type")
+                if role not in ("user", "assistant") or rec.get("isMeta"):
+                    continue
+                msg = rec.get("message") or {}
+                text = _REMINDER.sub("", _text_of(msg.get("content"))).strip()
+                if text:
+                    turns.append(f"[{role}] {text}")
+    finally:
+        os.close(fd)
     full = "\n\n".join(turns)
     if len(full) <= max_chars:
         return full

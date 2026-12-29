@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import math
 import socket
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -68,6 +69,33 @@ def _parse_host_entry(entry: str) -> tuple[str, int | None]:
     return entry, None
 
 
+def _parse_int_limit(limits: dict, key: str, default: int, *, min_value: int) -> int:
+    raw = limits.get(key, default)
+    if isinstance(raw, bool):
+        raise PolicyError(f"limits.{key} must be an integer", "bad_policy")
+    try:
+        val = int(raw)
+    except (ValueError, TypeError) as exc:
+        raise PolicyError(f"limits.{key} must be an integer", "bad_policy") from exc
+    if val < min_value:
+        cmp_msg = "positive" if min_value == 1 else f">= {min_value}"
+        raise PolicyError(f"limits.{key} must be {cmp_msg}", "bad_policy")
+    return val
+
+
+def _parse_float_limit(limits: dict, key: str, default: float) -> float:
+    raw = limits.get(key, default)
+    if isinstance(raw, bool):
+        raise PolicyError(f"limits.{key} must be a number", "bad_policy")
+    try:
+        val = float(raw)
+    except (ValueError, TypeError) as exc:
+        raise PolicyError(f"limits.{key} must be a number", "bad_policy") from exc
+    if not math.isfinite(val) or val <= 0:
+        raise PolicyError(f"limits.{key} must be finite and positive", "bad_policy")
+    return val
+
+
 def load(path: str | Path | None, local_networks=None) -> Policy:
     data = {}
     if path and Path(path).exists():
@@ -82,11 +110,11 @@ def load(path: str | Path | None, local_networks=None) -> Policy:
     return Policy(
         allow_hosts=allow_hosts,
         allow_cidrs=[ipaddress.ip_network(str(c), strict=False) for c in data.get("allow_cidrs") or []],
-        max_bytes=int(limits.get("max_bytes", 10 * 1024 * 1024)),
-        max_text_bytes=int(limits.get("max_text_bytes", 1_000_000)),
-        connect_timeout=float(limits.get("connect_timeout", 10)),
-        total_timeout=float(limits.get("total_timeout", 30)),
-        max_redirects=int(limits.get("max_redirects", 5)),
+        max_bytes=_parse_int_limit(limits, "max_bytes", 10 * 1024 * 1024, min_value=1),
+        max_text_bytes=_parse_int_limit(limits, "max_text_bytes", 1_000_000, min_value=1),
+        connect_timeout=_parse_float_limit(limits, "connect_timeout", 10.0),
+        total_timeout=_parse_float_limit(limits, "total_timeout", 30.0),
+        max_redirects=_parse_int_limit(limits, "max_redirects", 5, min_value=0),
         local_networks=list(local_networks or []),
     )
 

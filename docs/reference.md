@@ -41,7 +41,7 @@ so all four hint booleans remain `false`).
 
 | Tool | Parameters | Description |
 |------|------------|-------------|
-| `memd_review_inbox` | `limit: int = 2` (clamped `1..5`), `retry_unreadable: bool = False`, `dismiss_unreadable: bool = False` | Return transcript excerpts of pending sessions for review. Unreadable transcripts are parked with their error; `retry_unreadable=true` requeues them and `dismiss_unreadable=true` drops them. |
+| `memd_review_inbox` | `limit: int = 2` (clamped `1..5`), `retry_unreadable: bool = False`, `dismiss_unreadable: bool = False` | Return transcript excerpts of pending sessions for review. Transcripts are opened with `O_NOFOLLOW \| O_NONBLOCK`, restricted to regular files up to `50 MiB` (`MAX_TRANSCRIPT_BYTES`). Unreadable transcripts are parked with their error; `retry_unreadable=true` requeues them and `dismiss_unreadable=true` drops them. |
 | `memd_inbox_done` | `session_ids: list[str]` | Mark reviewed sessions as done so they leave the inbox. |
 
 ### Documents
@@ -68,9 +68,9 @@ All returned document text is redacted via `memd/guard.py` and wrapped in
 
 Every endpoint except `GET /healthz` requires `Authorization: Bearer <token>`.
 
-- `GET /healthz` — Returns `200 {"status": "ok", "version": "0.1.0"}` once startup finishes (returns `503 {"status": "starting"}` if `state.memd` is not yet initialized; note that under uvicorn, HTTP connections are accepted once ASGI lifespan startup completes).
+- `GET /healthz` — Returns `200 {"status": "ok", "version": "0.1.0"}` once startup finishes (returns `503 {"status": "starting"}` if `state.memd` is not yet initialized; note that under uvicorn, HTTP connections are accepted once ASGI lifespan startup completes). Includes `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`.
 - `POST /mcp` — MCP Streamable HTTP endpoint (DNS-rebinding protection restricts `Host` and `Origin` to `127.0.0.1`, `localhost`, and `[::1]`).
-- `POST /api/rpc` — JSON RPC endpoint for hooks and scripts. Request body: `{"op": "<op>", "args": {...}}`. Returns `200 {"result": ...}`, `400 {"error": ...}` (malformed body/`op`/`args`, unknown args, `MemdError`, or database validation/integrity error with class + SQLSTATE only), `404` for unknown ops, or `500` on unexpected DB errors. For `op: "save"`, `args.source` (sanitized to a lowercase slug, max 64 chars) falls back to the `X-Memd-Client` header, then `"manual"`, when omitted or blank.
+- `POST /api/rpc` — JSON RPC endpoint for hooks and scripts. Request body: `{"op": "<op>", "args": {...}}` (capped at `2 MiB` / `MAX_RPC_BODY_BYTES`, with duplicate/invalid `Content-Length` rejected). Responses include `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and `Cache-Control: no-store`. Returns `200 {"result": ...}`, `400 {"error": ...}` (malformed body/`op`/`args`, unknown args, `MemdError`, or database validation/integrity error with class + SQLSTATE only), `404` for unknown ops, `413` for bodies exceeding `2 MiB`, `504` when a query hits the `30s` connection `statement_timeout`, or `500` on unexpected DB errors. For `op: "save"`, `args.source` (sanitized to a lowercase slug, max 64 chars) falls back to the `X-Memd-Client` header, then `"manual"`, when omitted or blank.
 
 ### Supported RPC Ops
 
@@ -119,11 +119,12 @@ server and read-only RPC proxy enabled only via `docker compose --profile ui up 
 ## `memd-fetch` API & Policy (`:8080`, internal only)
 
 - `GET /healthz` — Returns `200 {"status": "ok", "version": "0.1.0"}`.
-- `POST /fetch` — Request body: `{"url": "...", "etag"?: "...", "last_modified"?: "..."}`.
+- `POST /fetch` — Request body: `{"url": "...", "etag"?: "...", "last_modified"?: "..."}` (capped at `16 KiB` / `MAX_REQUEST_BYTES`; URLs capped at `2048` chars; userinfo, query strings, fragments, and control characters are stripped from logged URLs).
   - `200`: `{"status": "ok", "final_url", "title", "content_type", "etag", "last_modified", "text", "links"}` or `{"status": "not_modified"}`.
-  - `400`: Invalid JSON, missing/non-string `url`, or non-string `etag`/`last_modified` (`code`: `bad_request`).
+  - `400`: Invalid JSON, duplicate/invalid `Content-Length`, missing/non-string/oversized `url`, or non-string `etag`/`last_modified` (`code`: `bad_request`).
   - `403`: Policy violation (`code`: `bad_scheme`, `bad_url`, `blocked_port`, `blocked_host`, `blocked_address`, `dns_error`).
-  - `422`: Fetch/extraction error (e.g. `too_large`, `network_error`).
+  - `413`: Request body exceeds `16 KiB` (`code`: `too_large`).
+  - `422`: Fetch/extraction error (e.g. `too_large` including PDFs exceeding `200` pages / `max_text_bytes`, `bad_pdf`, `network_error`).
 
 ### `fetch.yaml` Schema
 
@@ -133,12 +134,15 @@ See [fetch.yaml.example](../fetch.yaml.example) for a starter file.
 allow_hosts: []      # e.g. "wiki.example.com", "git.example.com:8443", "[2001:db8::1]:8080"
 allow_cidrs: []      # private CIDR ranges permitted for any host resolving into them
 limits:
-  max_bytes: 10485760      # raw response size limit (10 MiB)
-  max_text_bytes: 1000000  # extracted text size limit (1 MB)
-  connect_timeout: 10      # seconds
-  total_timeout: 30        # seconds
-  max_redirects: 5
+  max_bytes: 10485760      # raw response size limit (10 MiB; must be positive int)
+  max_text_bytes: 1000000  # extracted text size limit (1 MB; must be positive int)
+  connect_timeout: 10      # seconds (must be finite positive number)
+  total_timeout: 30        # seconds (must be finite positive number)
+  max_redirects: 5         # must be int >= 0
 ```
+
+Invalid or non-finite/non-positive `limits` values (including booleans) fail at
+startup with `PolicyError` (`code`: `bad_policy`).
 
 **Always-blocked destinations** (enforced even if allowlisted):
 - Schemes other than `http`/`https`, or URLs with embedded credentials.
