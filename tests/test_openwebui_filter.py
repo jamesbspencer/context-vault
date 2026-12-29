@@ -403,15 +403,17 @@ def test_inlet_first_turn_and_follow_up():
     # assert by op name rather than thread scheduling arrival order.
     by_op = {op: (args, headers) for op, args, headers in calls}
     assert set(by_op) == {"hook_session_start", "hook_prompt"}
-    assert by_op["hook_session_start"][0] == {"project_key": "context-vault", "session_id": "chat-1"}
+    assert by_op["hook_session_start"][0] == {"project_key": "context-vault", "session_id": None}
     assert by_op["hook_session_start"][1]["x-memd-client"] == "open-webui"
     assert by_op["hook_prompt"][0]["project_key"] == "context-vault"
+    assert by_op["hook_prompt"][0]["session_id"] is None
     assert out1["messages"][0]["role"] == "system"
     assert "<memd-context>" in out1["messages"][0]["content"]
     assert "<memd-recall>" in out1["messages"][0]["content"]
     assert out1["messages"][1]["role"] == "user"
 
-    # Second turn: only hook_prompt should run (no hook_session_start)
+    # Second turn (default valves): both hook_session_start and hook_prompt run with
+    # session_id=None because Open WebUI filter injections are ephemeral.
     calls.clear()
     body2 = {
         "model": "dev-model",
@@ -424,8 +426,54 @@ def test_inlet_first_turn_and_follow_up():
     with patch.object(owui._OPENER, "open", side_effect=fake_open):
         out2 = asyncio.run(filt.inlet(body2, __metadata__={"chat_id": "chat-1"}))
 
-    assert [c[0] for c in calls] == ["hook_prompt"]
+    by_op2 = {op: args for op, args, _ in calls}
+    assert set(by_op2) == {"hook_session_start", "hook_prompt"}
+    assert by_op2["hook_session_start"]["session_id"] is None
+    assert by_op2["hook_prompt"]["session_id"] is None
     assert out2["messages"][0]["role"] == "system"
+    assert "<memd-context>" in out2["messages"][0]["content"]
+    assert "<memd-recall>" in out2["messages"][0]["content"]
+
+
+def test_inlet_dedup_and_first_turn_only_valves():
+    filt = owui.Filter()
+    filt.valves.api_token = "tok"
+    filt.valves.dedup_per_session = True
+    filt.valves.session_start_every_turn = False
+    calls: list[tuple[str, dict]] = []
+
+    def fake_open(req, timeout=3.0):
+        payload = json.loads(req.data.decode("utf-8"))
+        calls.append((payload["op"], payload["args"]))
+        if payload["op"] == "hook_session_start":
+            return _FakeResp({"result": "<memd-context>\nctx\n</memd-context>"})
+        return _FakeResp({"result": "<memd-recall>\nfact\n</memd-recall>"})
+
+    body1 = {
+        "model": "m",
+        "messages": [{"role": "user", "content": "How do we run database migrations in memd?"}],
+    }
+    with patch.object(owui._OPENER, "open", side_effect=fake_open):
+        asyncio.run(filt.inlet(body1, __metadata__={"chat_id": "chat-42"}))
+
+    by_op1 = dict(calls)
+    assert by_op1["hook_session_start"]["session_id"] == "chat-42"
+    assert by_op1["hook_prompt"]["session_id"] == "chat-42"
+
+    calls.clear()
+    body2 = {
+        "model": "m",
+        "messages": [
+            {"role": "user", "content": "How do we run database migrations in memd?"},
+            {"role": "assistant", "content": "They run automatically at startup."},
+            {"role": "user", "content": "What about restoring a pg_dump backup?"},
+        ],
+    }
+    with patch.object(owui._OPENER, "open", side_effect=fake_open):
+        out2 = asyncio.run(filt.inlet(body2, __metadata__={"chat_id": "chat-42"}))
+
+    assert [c[0] for c in calls] == ["hook_prompt"]
+    assert calls[0][1]["session_id"] == "chat-42"
     assert "<memd-recall>" in out2["messages"][0]["content"]
     assert "<memd-context>" not in out2["messages"][0]["content"]
 
@@ -433,6 +481,7 @@ def test_inlet_first_turn_and_follow_up():
 def test_inlet_skips_short_and_slash_prompts_on_followup():
     filt = owui.Filter()
     filt.valves.api_token = "tok"
+    filt.valves.session_start_every_turn = False
     body = {
         "model": "m",
         "messages": [
@@ -445,6 +494,103 @@ def test_inlet_skips_short_and_slash_prompts_on_followup():
         out = asyncio.run(filt.inlet(body, __metadata__={"chat_id": "c"}))
     mock_open.assert_not_called()
     assert out["messages"] == body["messages"]
+
+
+def test_inlet_default_valves_short_and_slash_followup():
+    filt = owui.Filter()
+    filt.valves.api_token = "tok"
+    calls: list[str] = []
+
+    def fake_open(req, timeout=3.0):
+        payload = json.loads(req.data.decode("utf-8"))
+        calls.append(payload["op"])
+        return _FakeResp({"result": "<memd-context>\nctx\n</memd-context>"})
+
+    slash_body = {
+        "model": "m",
+        "messages": [
+            {"role": "user", "content": "first long enough message"},
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": "/help"},
+        ],
+    }
+    with patch.object(owui._OPENER, "open", side_effect=fake_open):
+        out = asyncio.run(filt.inlet(slash_body, __metadata__={"chat_id": "c"}))
+    assert calls == []
+    assert out["messages"] == slash_body["messages"]
+
+    short_body = {
+        "model": "m",
+        "messages": [
+            {"role": "user", "content": "first long enough message"},
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": "thanks"},
+        ],
+    }
+    with patch.object(owui._OPENER, "open", side_effect=fake_open):
+        out = asyncio.run(filt.inlet(short_body, __metadata__={"chat_id": "c"}))
+    assert calls == ["hook_session_start"]
+    assert "<memd-context>" in out["messages"][0]["content"]
+
+
+def test_inlet_inject_session_start_false_and_blank_chat_id():
+    filt = owui.Filter()
+    filt.valves.api_token = "tok"
+    filt.valves.inject_session_start = False
+    filt.valves.dedup_per_session = True
+    calls: list[tuple[str, dict]] = []
+
+    def fake_open(req, timeout=3.0):
+        payload = json.loads(req.data.decode("utf-8"))
+        calls.append((payload["op"], payload["args"]))
+        return _FakeResp({"result": "<memd-recall>\nfact\n</memd-recall>"})
+
+    body = {
+        "model": "m",
+        "messages": [{"role": "user", "content": "Tell me about database migrations in memd."}],
+    }
+    with patch.object(owui._OPENER, "open", side_effect=fake_open):
+        asyncio.run(filt.inlet(body, __metadata__={"chat_id": "   "}))
+
+    assert [op for op, _ in calls] == ["hook_prompt"]
+    assert calls[0][1]["session_id"] is None
+
+
+def test_filter_new_blocks_preserves_recall_when_context_exists():
+    msgs = [
+        {"role": "system", "content": "<memd-context>\nold\n</memd-context>"},
+        "non-dict-ignored",
+        {"role": "user", "content": "hello"},
+    ]
+    blocks = ["<memd-context>\nnew\n</memd-context>", "<memd-recall>\nfact\n</memd-recall>"]
+    assert owui._filter_new_blocks(msgs, blocks) == ["<memd-recall>\nfact\n</memd-recall>"]
+    owui._inject_system_block(msgs, "<memd-recall>\nfact\n</memd-recall>")
+    assert msgs[1]["role"] == "system"
+    assert "<memd-recall>" in msgs[1]["content"]
+
+
+def test_inlet_partial_failure_keeps_surviving_block(caplog):
+    filt = owui.Filter()
+    filt.valves.api_token = "tok"
+
+    def fake_open(req, timeout=3.0):
+        payload = json.loads(req.data.decode("utf-8"))
+        if payload["op"] == "hook_session_start":
+            raise RuntimeError("boom")
+        return _FakeResp({"result": "<memd-recall>\nstill works\n</memd-recall>"})
+
+    body = {
+        "model": "m",
+        "messages": [{"role": "user", "content": "How do we restore a pg_dump backup safely?"}],
+    }
+    with caplog.at_level(logging.WARNING, logger="memd.openwebui"):
+        with patch.object(owui._OPENER, "open", side_effect=fake_open):
+            out = asyncio.run(filt.inlet(body, __metadata__={"chat_id": "c"}))
+
+    assert out["messages"][0]["role"] == "system"
+    assert "<memd-recall>" in out["messages"][0]["content"]
+    assert "<memd-context>" not in out["messages"][0]["content"]
+    assert "hook_session_start failed (RuntimeError)" in caplog.text
 
 
 def test_inlet_fails_open_without_leaking_token(caplog):

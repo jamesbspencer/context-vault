@@ -1,7 +1,7 @@
 """
 title: memd Memory Filter (Read/Recall)
 author: memd (context-vault)
-description: Injects <memd-context> at chat start and <memd-recall> per prompt from memd's /api/rpc. Strictly read/recall, fail-open, with per-model and chat-tag scope overrides.
+description: Injects <memd-context> and <memd-recall> per turn (configurable) from memd's /api/rpc. Strictly read/recall, fail-open, with per-model and chat-tag scope overrides.
 version: 0.1.0
 requirements: pydantic
 """
@@ -326,7 +326,7 @@ def _inject_system_block(messages: list[dict[str, Any]], block: str) -> None:
         return
     present_markers = {m for m in (_CONTEXT_MARKER, _RECALL_MARKER) if m in block}
     for msg in messages:
-        if msg.get("role") == "system":
+        if isinstance(msg, dict) and msg.get("role") == "system":
             existing = extract_text(msg.get("content"))
             if block in existing or any(m in existing for m in present_markers):
                 return
@@ -334,6 +334,22 @@ def _inject_system_block(messages: list[dict[str, Any]], block: str) -> None:
     while insert_at < len(messages) and isinstance(messages[insert_at], dict) and messages[insert_at].get("role") == "system":
         insert_at += 1
     messages.insert(insert_at, {"role": "system", "content": block})
+
+
+def _filter_new_blocks(messages: list[dict[str, Any]], blocks: list[str]) -> list[str]:
+    """Drop only individual blocks whose marker is already present in system messages."""
+    existing_system = "\n".join(
+        extract_text(msg.get("content"))
+        for msg in messages
+        if isinstance(msg, dict) and msg.get("role") == "system"
+    )
+    kept: list[str] = []
+    for block in blocks:
+        markers = [m for m in (_CONTEXT_MARKER, _RECALL_MARKER) if m in block]
+        if block in existing_system or (markers and any(m in existing_system for m in markers)):
+            continue
+        kept.append(block)
+    return kept
 
 
 class Filter:
@@ -381,11 +397,27 @@ class Filter:
         )
         inject_session_start: bool = Field(
             default=True,
-            description="Inject <memd-context> on the first user turn of a chat.",
+            description="Inject <memd-context> (global/project memory index) into requests.",
+        )
+        session_start_every_turn: bool = Field(
+            default=True,
+            description=(
+                "Re-inject <memd-context> on every user turn (recommended because Open WebUI "
+                "filter injections are ephemeral and not saved in chat history). When false, "
+                "inject only on the first user turn."
+            ),
         )
         inject_prompt_recall: bool = Field(
             default=True,
             description="Inject <memd-recall> on user turns (prompts >= 15 chars, excluding '/'-prefixed commands).",
+        )
+        dedup_per_session: bool = Field(
+            default=False,
+            description=(
+                "Pass chat_id as session_id to memd so recalled items are suppressed on later turns. "
+                "Keep false for Open WebUI because injected system blocks are ephemeral and omitted "
+                "from chat history on subsequent turns."
+            ),
         )
         timeout_seconds: float = Field(
             default=3.0,
@@ -482,7 +514,11 @@ class Filter:
 
         prompt = extract_text(user_messages[-1].get("content")).strip()
         is_first_turn = len(user_messages) == 1
-        want_start = self.valves.inject_session_start and is_first_turn
+        want_start = (
+            self.valves.inject_session_start
+            and not prompt.startswith("/")
+            and (self.valves.session_start_every_turn or is_first_turn)
+        )
         want_recall = (
             self.valves.inject_prompt_recall
             and len(prompt) >= MIN_PROMPT_CHARS
@@ -506,7 +542,7 @@ class Filter:
         meta = __metadata__ if isinstance(__metadata__, dict) else {}
         body_meta = body.get("metadata") if isinstance(body.get("metadata"), dict) else {}
         chat_id = meta.get("chat_id") or body_meta.get("chat_id") or body.get("chat_id")
-        session_id = str(chat_id).strip() if chat_id else None
+        session_id = (str(chat_id).strip() or None) if (self.valves.dedup_per_session and chat_id) else None
 
         scope = resolve_scope(
             body,
@@ -549,8 +585,9 @@ class Filter:
             elif isinstance(res, str) and res.strip():
                 blocks.append(res.strip())
 
-        if blocks:
-            _inject_system_block(messages, "\n\n".join(blocks))
+        new_blocks = _filter_new_blocks(messages, blocks)
+        if new_blocks:
+            _inject_system_block(messages, "\n\n".join(new_blocks))
 
         return body
 

@@ -1127,11 +1127,12 @@ class Memd:
             project_key = await self._resolve_key(conn, project_key, repo_ids)
             key_note = await self._key_note(conn, requested, project_key) if repo_ids else None
             scope = f"project:{project_key}" if project_key else None
-            await conn.execute("DELETE FROM session_injections WHERE injected_at < now() - interval '7 days'")
-            if session_id and source in ("compact", "clear"):
-                # The earlier recall injections are gone from the model's context, so let
-                # hook_prompt offer them again.
-                await conn.execute("DELETE FROM session_injections WHERE session_id=%s", (session_id,))
+            if session_id:
+                await conn.execute("DELETE FROM session_injections WHERE injected_at < now() - interval '7 days'")
+                if source in ("compact", "clear"):
+                    # The earlier recall injections are gone from the model's context, so let
+                    # hook_prompt offer them again.
+                    await conn.execute("DELETE FROM session_injections WHERE session_id=%s", (session_id,))
             glob = await (
                 await conn.execute(
                     f"SELECT name, type::text AS type, description FROM memories WHERE scope='global' AND status='active' "
