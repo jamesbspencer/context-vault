@@ -224,9 +224,9 @@ propose the test fact again; decline it.
   to each prompt that is long enough to search on. Prompts under 15 characters
   and slash commands are skipped.
 - **Review past sessions** with `/mcp__memd__daydream`. It turns queued
-  transcripts into memories, then looks for duplicates, contradictions and stale
-  facts. It applies additive edits only. Merges and archives wait for your
-  approval.
+  transcripts into memories, then looks for duplicates, contradictions,
+  oversized memories and stale facts. It applies additive edits only. Merges,
+  splits and archives wait for your approval.
 - **Ingest documentation**: ask Claude to run `memd_ingest_url` on a page. Later
   sessions can search it with `memd_doc_search`, and recall can surface it.
 - **From the shell**: `cli/memd_cli.py` has `search`, `list`, `get`, `history`,

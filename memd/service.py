@@ -278,7 +278,10 @@ class Memd:
                 )
             ).fetchone()
             await self._relink(conn, row["id"], scope, body)
-        return {"status": "saved", "memory": _memory_out(row, body=False)}
+        out: dict[str, Any] = {"status": "saved", "memory": _memory_out(row, body=False)}
+        if warn := dream.oversized_warning(description, body):
+            out["warning"] = warn
+        return out
 
     async def get(self, name: str, scope: str | None = None, count_access: bool = True) -> dict[str, Any]:
         async with self.pool.connection() as conn:
@@ -341,7 +344,10 @@ class Memd:
                 if locked["updated_at"] != row["updated_at"]:
                     continue
                 row = await self._apply_update(conn, locked, new_desc, new_body, type, status, norm_tags, emb, reason)
-            return {"status": "updated", "memory": _memory_out(row, body=False)}
+            out: dict[str, Any] = {"status": "updated", "memory": _memory_out(row, body=False)}
+            if warn := dream.oversized_warning(new_desc, new_body):
+                out["warning"] = warn
+            return out
         raise MemdError(f"'{name}' kept changing during the update; try again")
 
     async def _apply_update(self, conn, row, new_desc, new_body, type, status, tags, emb, reason) -> dict[str, Any]:
@@ -1477,7 +1483,7 @@ class Memd:
             await conn.execute("SET LOCAL statement_timeout = '10s'")
             active_rows = await (
                 await conn.execute(
-                    "SELECT name, scope, CASE WHEN body LIKE '%%[[%%' THEN body ELSE '' END AS body "
+                    "SELECT name, scope, type::text AS type, description, body "
                     f"FROM memories WHERE status = 'active' AND {sf} ORDER BY scope, name",
                     sargs,
                 )
@@ -1513,11 +1519,13 @@ class Memd:
 
         active_keys = {(r["scope"], r["name"]) for r in active_rows}
         broken_links, broken_total = dream.find_broken_links(active_rows, active_keys, limit=max_pairs)
+        oversized_memories, oversized_total = dream.find_oversized_memories(active_rows, limit=max_pairs)
         return {
             "scope": scope or "all",
             "active_memories": len(active_rows),
             "similarity_threshold": threshold,
             "stale_days": stale_days,
+            "oversized_token_limit": dream.OVERSIZED_TOKENS,
             "duplicate_pairs": [
                 {
                     "a": {
@@ -1538,6 +1546,8 @@ class Memd:
             ],
             "broken_links": broken_links,
             "broken_link_count": broken_total,
+            "oversized_memories": oversized_memories,
+            "oversized_memory_count": oversized_total,
             "stale_memories": [
                 {
                     "name": r["name"],

@@ -7,7 +7,11 @@ import re
 from collections.abc import Iterable, Mapping
 from typing import Any
 
+from . import chunker
+
 LINK_RE = re.compile(r"\[\[([A-Za-z0-9_ -]{1,100})\]\]")
+EMBED_TOKEN_LIMIT = 512  # bge-small-en-v1.5 context window
+OVERSIZED_TOKENS = 480  # headroom for [CLS]/[SEP] and tokenizer variance
 
 
 def link_slug(raw: str) -> str:
@@ -50,3 +54,52 @@ def find_broken_links(
             if len(broken) < limit:
                 broken.append({"source_name": name, "source_scope": scope, "missing_target": target})
     return broken, total
+
+
+def memory_token_count(description: str, body: str) -> int:
+    """Conservative estimated token count of the text embedded for a memory."""
+    return chunker.estimate_tokens(f"{description}\n\n{body}")
+
+
+def oversized_warning(
+    description: str,
+    body: str,
+    token_limit: int = OVERSIZED_TOKENS,
+) -> str | None:
+    """Return a non-blocking warning string if a memory exceeds the embedding window headroom."""
+    tokens = memory_token_count(description, body)
+    if tokens <= token_limit:
+        return None
+    return (
+        f"memory is ~{tokens} estimated tokens (threshold {token_limit}, model window {EMBED_TOKEN_LIMIT}); "
+        "tail content is truncated for semantic search. Consider splitting into linked memories."
+    )
+
+
+def find_oversized_memories(
+    rows: Iterable[Mapping[str, Any]],
+    token_limit: int = OVERSIZED_TOKENS,
+    limit: int = 50,
+) -> tuple[list[dict[str, Any]], int]:
+    """Flag active memories whose embedded text exceeds `token_limit` estimated tokens.
+
+    Returns `(items[:limit], total_count)` sorted largest-first, then by `(scope, name)`.
+    """
+    oversized: list[dict[str, Any]] = []
+    for row in rows:
+        desc = row.get("description") or ""
+        body = row.get("body") or ""
+        tokens = memory_token_count(desc, body)
+        if tokens > token_limit:
+            oversized.append(
+                {
+                    "name": row["name"],
+                    "scope": row["scope"],
+                    "type": row.get("type"),
+                    "description": desc,
+                    "estimated_tokens": tokens,
+                    "body_chars": len(body),
+                }
+            )
+    oversized.sort(key=lambda item: (-item["estimated_tokens"], item["scope"], item["name"]))
+    return oversized[:limit], len(oversized)
