@@ -1,4 +1,4 @@
-# memd-fetch address policy. Copy to /opt/memd/fetch.yaml.
+# memd-fetch address policy. Copy to <compose-dir>/fetch.yaml (e.g. /opt/memd/fetch.yaml).
 # Reconstructed from memd_fetch/policy.py; the original fetch.yaml was lost and
 # its allowlist contents are unknown.
 #

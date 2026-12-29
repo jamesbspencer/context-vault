@@ -4,6 +4,10 @@ Notable changes to `memd` (`context-vault`).
 
 ## Unreleased
 
+- **Version & path comment alignment (`memd/`, `memd_fetch/`, `memd_ui/`, `integrations/openwebui/memd_filter.py`, `fetch.yaml.example`)**:
+  - Bumped `__version__` in `memd`, `memd_fetch`, and `memd_ui` (and filter header `version`) from `0.1.0` to `0.1.2` to match the `v0.1.2` release tag (#32).
+  - Clarified `/opt/memd/...` path references in `fetch.yaml.example` and `integrations/openwebui/memd_filter.py` to note they depend on the deployment's Compose directory (#32).
+
 - **`memd-fetch` custom CA bundle documentation (`docs/reference.md`, `fetch.yaml.example`)**:
   - Documented the combined PEM `SSL_CERT_FILE` mount workaround for trusting local/private-CA or self-signed certificates on allowlisted internal HTTPS hosts without disabling public CA verification (#29).
 
