@@ -4,6 +4,12 @@ Notable changes to `memd` (`context-vault`).
 
 ## Unreleased
 
+## 0.1.3 — 2026-12-29
+
+- **Release `0.1.3`**:
+  - Bumped `__version__` in `memd`, `memd_fetch`, and `memd_ui` (and Open WebUI filter header `version`) to `0.1.3`.
+  - Includes PR #33 (`#27`), PR #34 (`#28`, `#30`, `#31`), PR #35 (`#29`), and PR #36 (`#32`).
+
 - **Version & path comment alignment (`memd/`, `memd_fetch/`, `memd_ui/`, `integrations/openwebui/memd_filter.py`, `fetch.yaml.example`)**:
   - Bumped `__version__` in `memd`, `memd_fetch`, and `memd_ui` (and filter header `version`) from `0.1.0` to `0.1.2` to match the `v0.1.2` release tag (#32).
   - Clarified `/opt/memd/...` path references in `fetch.yaml.example` and `integrations/openwebui/memd_filter.py` to note they depend on the deployment's Compose directory (#32).
