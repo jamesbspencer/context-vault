@@ -170,7 +170,7 @@ parameters, RPC ops, `memd-fetch` policy options, and database schema.
 
 | Tool | Purpose |
 |------|---------|
-| `memd_search`, `memd_get`, `memd_list`, `memd_dream_report` | Find, read, and audit memories (`memd_dream_report` scans for near-duplicates, broken `[[links]]`, and stale facts; search also covers document chunks) |
+| `memd_search`, `memd_get`, `memd_list`, `memd_dream_report` | Find, read, and audit memories (`memd_dream_report` scans for near-duplicates, broken `[[links]]`, oversized memories, and stale facts; search also covers document chunks) |
 | `memd_save`, `memd_update`, `memd_move`, `memd_forget` | Create, edit (with history; `status=active` revives an archived one), move/rename in place (preserving id, history, and in-scope backlink edges), and archive memories |
 | `memd_review_inbox`, `memd_inbox_done` | Review queued session transcripts. Transcripts memd can't read are parked with the error, not dropped; `memd_review_inbox(retry_unreadable=true)` requeues them after a fix and `dismiss_unreadable=true` drops them |
 | `memd_ingest_url` | Ingest a page or PDF and its sub-pages |
@@ -182,7 +182,7 @@ memd also serves MCP prompts, which Claude Code offers as slash commands:
 
 | Command | Arguments | What it does |
 |---------|-----------|--------------|
-| `/mcp__memd__daydream` | `scope` (optional: `global` or `project:<key>`), `focus` (optional theme) | **Phase 1:** works through the transcript inbox, turns durable facts from past sessions into memories (searching first, so existing ones get updated instead of duplicated) and marks the sessions done. **Phase 2:** reflects across memories to find duplicates, contradictions, stale facts and missing `[[links]]`. Links and sharper descriptions are applied directly; merges, archives and contradiction fixes are listed as proposals and wait for your approval. |
+| `/mcp__memd__daydream` | `scope` (optional: `global` or `project:<key>`), `focus` (optional theme) | **Phase 1:** works through the transcript inbox, turns durable facts from past sessions into memories (searching first, so existing ones get updated instead of duplicated) and marks the sessions done. **Phase 2:** reflects across memories to find duplicates, contradictions, stale facts, oversized memories and missing `[[links]]`. Links and sharper descriptions are applied directly; merges, archives, splits and contradiction fixes are listed as proposals and wait for your approval. |
 
 The session-start hook text suggests `/mcp__memd__daydream` whenever sessions are
 waiting in the inbox.

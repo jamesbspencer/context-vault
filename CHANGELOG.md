@@ -4,6 +4,12 @@ Notable changes to `memd` (`context-vault`).
 
 ## Unreleased
 
+- **Oversized-memory detection (`memd/dream.py`, `memd/service.py`, `memd/server.py`)**:
+  - Added pure helpers `memory_token_count`, `oversized_warning`, and `find_oversized_memories` in `memd/dream.py` reusing `chunker.estimate_tokens()` against a `480`-token threshold (`bge-small-en-v1.5`'s `512`-token window with headroom).
+  - Updated `memd_dream_report` to return `oversized_token_limit`, `oversized_memories` (sorted largest-first, capped by `max_pairs`), and `oversized_memory_count`, and added oversized-memory review guidance to the `daydream` Phase 2 prompt.
+  - Added a non-blocking `warning` field to `memd_save` and `memd_update` responses when a memory exceeds `480` estimated tokens.
+  - Added unit tests in `tests/test_dream_report.py`.
+
 - **Memory `tags` & `AND`/`OR` filtering (`memd/migrations/007_memory_tags.sql`, `memd/service.py`, `memd/server.py`, `cli/memd_cli.py`)**:
   - Added `tags text[] NOT NULL DEFAULT '{}'` and a GIN index (`memories_tags_gin`) to `memories` via migration `007_memory_tags.sql`.
   - Normalized memory tags to unique lowercase kebab-case slugs (max 32 tags, max 64 chars) and checked raw tag values against `memd/guard.py` in `save` and `update`.

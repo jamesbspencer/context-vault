@@ -114,6 +114,7 @@ async def memd_save(
     body: the fact; for feedback/project add **Why:** and **How to apply:** lines; link related memories with [[name]].
     tags: optional list of short tags (normalized to lowercase kebab-case).
     A near-duplicate is refused with the existing memory returned: update it instead, or force=true if truly different.
+    Includes a non-blocking `warning` field when estimated tokens exceed 480 (bge-small 512-token window headroom).
     """
     return await _svc().save(
         name, type, description, body, scope, source=resolve_mcp_source(ctx), force=force, tags=tags
@@ -135,6 +136,7 @@ async def memd_update(
 
     status='active' revives an archived memory; archive with memd_forget.
     tags replaces the tag list when given (pass [] to clear); omit to keep existing tags.
+    Includes a non-blocking `warning` field when estimated tokens exceed 480 (bge-small 512-token window headroom).
     """
     return await _svc().update(
         name, scope, description=description, body=body, type=type, status=status, tags=tags, reason=reason
@@ -186,10 +188,10 @@ async def memd_dream_report(
     max_pairs: int = 20,
     stale_days: int = 90,
 ) -> dict:
-    """Read-only consolidation pre-scan: near-duplicate memory pairs, broken [[wikilinks]], and stale memories.
+    """Read-only consolidation pre-scan: near-duplicate memory pairs, broken [[wikilinks]], oversized memories, and stale memories.
 
     scope: 'project:<key>' scans global + that project; 'global' scans global only; omit for all scopes.
-    max_pairs caps each returned list (duplicate_pairs, broken_links, stale_memories).
+    max_pairs caps each returned list (duplicate_pairs, broken_links, oversized_memories, stale_memories).
     """
     return await _svc().dream_report(
         scope=scope, similarity_threshold=similarity_threshold, max_pairs=max_pairs, stale_days=stale_days
@@ -291,13 +293,15 @@ If a result reports unreadable_sessions, tell the user once, with the error it g
 
 ## Phase 2: reflect across memories
 
-1. Start with memd_dream_report{scope_arg} to surface near-duplicate pairs, broken [[links]], and stale
-   memories in one call. Then call memd_list{scope_arg} for the full index, working through it by theme
-   (memd_get for members of each theme, memd_search for neighbours).
+1. Start with memd_dream_report{scope_arg} to surface near-duplicate pairs, broken [[links]], oversized
+   memories, and stale memories in one call. Then call memd_list{scope_arg} for the full index, working
+   through it by theme (memd_get for members of each theme, memd_search for neighbours).
 2. Look for:
    - duplicates or near-duplicates that should be one memory
    - contradictions between memories
    - stale facts: past deadlines, finished work, tools, files or hosts that no longer apply
+   - oversized memories (over ~480 estimated tokens): tail content is truncated for semantic search;
+     propose splitting them into focused, [[linked]] memories
    - related memories without [[links]] between them
    - vague descriptions that wouldn't help recall
 3. Apply additive, low-risk changes directly with memd_update: missing [[links]] and sharper descriptions.

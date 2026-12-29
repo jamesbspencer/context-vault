@@ -350,6 +350,8 @@ def cmd_restore(args: argparse.Namespace) -> int:
         return 0
     mem = res.get("memory") or res
     print(f"Restored {mem['name']} ({mem['scope']}) to version {args.version} (status={mem['status']}).")
+    if res.get("warning"):
+        print(f"Warning: {res['warning']}")
     return 0
 
 
