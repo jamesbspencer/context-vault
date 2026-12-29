@@ -242,5 +242,5 @@ hits = memd_rpc("search", {"query": "database migrations", "scope": "project:my-
 
 Guard `if recall:` before injecting the `<memd-recall>` string, and format or
 serialize `hits` before adding them to your Ollama, Gemini, or OpenAI prompt.
-See [reference.md](reference.md) for all 21 RPC ops and MCP tool parameters (and
+See [reference.md](reference.md) for all 22 RPC ops and MCP tool parameters (and
 `memd/service.py` for RPC-only op signatures).

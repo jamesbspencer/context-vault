@@ -51,7 +51,7 @@ refused too, unless allowlisted in `fetch.yaml`.
 
 ```
 memd/                 MCP server package (server.py: tools and HTTP app; service.py: logic)
-  migrations/         numbered SQL migrations (001–008), applied in order at startup
+  migrations/         numbered SQL migrations (001–009), applied in order at startup
   requirements.txt    direct dependencies
   constraints.txt     full pinned dependency set
 memd_fetch/           URL fetcher service (policy.py: address policy)
@@ -134,7 +134,7 @@ curl -s http://127.0.0.1:7811/healthz    # {"status":"ok","version":"0.1.0"}
 ```
 
 On first start, the memd logs show migrations `001_init.sql` through
-`008_memory_chunks.sql` being applied, then `memd 0.1.0 ready`.
+`009_memory_expires_at.sql` being applied, then `memd 0.1.0 ready`.
 
 ### 4. Connect your AI client
 
@@ -170,8 +170,8 @@ parameters, RPC ops, `memd-fetch` policy options, and database schema.
 
 | Tool | Purpose |
 |------|---------|
-| `memd_search`, `memd_get`, `memd_list`, `memd_dream_report` | Find, read, and audit memories (`memd_dream_report` scans for near-duplicates, broken `[[links]]`, oversized memories, and stale facts; search also covers document chunks) |
-| `memd_save`, `memd_update`, `memd_move`, `memd_forget` | Create, edit (with history; `status=active` revives an archived one), move/rename in place (preserving id, history, and in-scope backlink edges), and archive memories |
+| `memd_search`, `memd_get`, `memd_list`, `memd_dream_report` | Find, read, and audit memories (`memd_dream_report` scans for near-duplicates, broken `[[links]]`, expired/expiring items, oversized memories, and stale facts; search also covers document chunks and supports `since`/`until`/`include_expired`) |
+| `memd_save`, `memd_update`, `memd_move`, `memd_forget` | Create, edit (with history; `status=active` revives an archived one), move/rename in place (preserving id, history, and in-scope backlink edges), and archive memories (optional `expires_at` and `supersedes` lineage) |
 | `memd_review_inbox`, `memd_inbox_done` | Review queued session transcripts. Transcripts memd can't read are parked with the error, not dropped; `memd_review_inbox(retry_unreadable=true)` requeues them after a fix and `dismiss_unreadable=true` drops them |
 | `memd_ingest_url` | Ingest a page or PDF and its sub-pages |
 | `memd_doc_search`, `memd_doc_get`, `memd_doc_list`, `memd_doc_forget` | Work with ingested documents |
@@ -182,7 +182,7 @@ memd also serves MCP prompts, which Claude Code offers as slash commands:
 
 | Command | Arguments | What it does |
 |---------|-----------|--------------|
-| `/mcp__memd__daydream` | `scope` (optional: `global` or `project:<key>`), `focus` (optional theme) | **Phase 1:** works through the transcript inbox, turns durable facts from past sessions into memories (searching first, so existing ones get updated instead of duplicated) and marks the sessions done. **Phase 2:** reflects across memories to find duplicates, contradictions, stale facts, oversized memories and missing `[[links]]`. Links and sharper descriptions are applied directly; merges, archives, splits and contradiction fixes are listed as proposals and wait for your approval. |
+| `/mcp__memd__daydream` | `scope` (optional: `global` or `project:<key>`), `focus` (optional theme) | **Phase 1:** works through the transcript inbox, turns durable facts from past sessions into memories (searching first, so existing ones get updated instead of duplicated) and marks the sessions done. **Phase 2:** reflects across memories to find duplicates, contradictions, expired/expiring items, stale facts, oversized memories and missing `[[links]]`. Links and sharper descriptions are applied directly; merges, archives, splits and contradiction fixes are listed as proposals and wait for your approval. |
 
 The session-start hook text suggests `/mcp__memd__daydream` whenever sessions are
 waiting in the inbox.
@@ -219,7 +219,7 @@ python3 cli/memd_cli.py rpc doc_list '{}'           # call any RPC op
 Every subcommand except `doctor` and `rpc` accepts `--json` for scripting; pass
 `--timeout <seconds>` before the subcommand to override the 10 s default, and
 run `python3 cli/memd_cli.py <cmd> --help` for filter flags (`--scope`,
-`--type`, `--status`, `--exact-scope`, `--tag`, `--tag-mode`). `cli/memd_cli.py` is executable and can
+`--type`, `--status`, `--exact-scope`, `--tag`, `--tag-mode`, `--since`, `--until`, `--include-expired`). `cli/memd_cli.py` is executable and can
 be symlinked onto `PATH` (e.g., `~/.local/bin/memd`). Override the endpoint or
 token path with `MEMD_RPC_URL` and `MEMD_TOKEN_FILE`.
 

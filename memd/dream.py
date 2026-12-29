@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Iterable, Mapping
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from . import chunker
@@ -111,3 +112,52 @@ def find_oversized_memories(
             oversized.append(entry)
     oversized.sort(key=lambda item: (-item["estimated_tokens"], item["scope"], item["name"]))
     return oversized[:limit], len(oversized)
+
+
+def find_expiring_memories(
+    rows: Iterable[Mapping[str, Any]],
+    *,
+    expiring_soon_days: int = 14,
+    limit: int = 50,
+    now: datetime | None = None,
+) -> tuple[list[dict[str, Any]], int, list[dict[str, Any]], int]:
+    """Partition active memories with `expires_at` into expired and expiring-soon lists.
+
+    Returns `(expired[:limit], expired_total, expiring[:limit], expiring_total)`, each
+    sorted soonest `expires_at` first, then `(scope, name)`.
+    """
+    ref = now or datetime.now(timezone.utc)
+    cutoff = ref + timedelta(days=expiring_soon_days)
+    expired: list[tuple[datetime, str, str, dict[str, Any]]] = []
+    expiring: list[tuple[datetime, str, str, dict[str, Any]]] = []
+    for row in rows:
+        exp = row.get("expires_at")
+        if exp is None:
+            continue
+        if isinstance(exp, datetime):
+            exp_dt = exp if exp.tzinfo is not None else exp.replace(tzinfo=timezone.utc)
+            exp_dt = exp_dt.astimezone(timezone.utc)
+        else:
+            continue
+        if exp_dt > cutoff:
+            continue
+        entry: dict[str, Any] = {
+            "name": row["name"],
+            "scope": row["scope"],
+            "type": row.get("type"),
+            "description": row.get("description") or "",
+            "expires_at": exp_dt.isoformat(),
+        }
+        key = (exp_dt, row["scope"], row["name"], entry)
+        if exp_dt <= ref:
+            expired.append(key)
+        else:
+            expiring.append(key)
+    expired.sort(key=lambda t: (t[0], t[1], t[2]))
+    expiring.sort(key=lambda t: (t[0], t[1], t[2]))
+    return (
+        [t[3] for t in expired[:limit]],
+        len(expired),
+        [t[3] for t in expiring[:limit]],
+        len(expiring),
+    )

@@ -4,6 +4,14 @@ Notable changes to `memd` (`context-vault`).
 
 ## Unreleased
 
+- **Temporal validity (`memd/migrations/009_memory_expires_at.sql`, `memd/dream.py`, `memd/service.py`, `memd/server.py`, `cli/memd_cli.py`)**:
+  - Added nullable `expires_at timestamptz` and partial index `memories_expires_at` (`WHERE expires_at IS NOT NULL`) via migration `009_memory_expires_at.sql`, and exposed the existing `supersedes` column (`001_init.sql`) cleanly by memory reference (`"name"` or `"scope/name"`).
+  - Added strict timezone-aware ISO-8601 parsing for `expires_at`, `since`, and `until` (`Z` or explicit offset; naive timestamps rejected), rejecting `since > until` and self-superseding updates.
+  - Added optional `expires_at` and `supersedes` to `memd_save`/`memd_update` (`""` clears on update; past `expires_at` returns a non-blocking `warning`), omitted `expires_at` from serialized output when unset, captured both fields in `memory_history` snapshots for `restore`, and returned `supersedes`/`superseded_by` on `memd_get`.
+  - Filtered expired active memories (`expires_at IS NULL OR expires_at > now()`) by default in `search`, `list`, `hook_session_start`, `hook_prompt`, and save-time duplicate checks; added `since`, `until`, and `include_expired` to `memd_search`/`memd_list` and CLI `search`/`list`.
+  - Extended `memd_dream_report` with `expiring_soon_days` (default `14`), `expired_memories`/`expired_memory_count`, and `expiring_memories`/`expiring_memory_count`, and updated `daydream` Phase 2 guidance.
+  - Updated `cli/memd_cli.py` `get` output and `export` YAML frontmatter for `expires_at`, `supersedes`, and `superseded_by`, and added `tests/test_temporal.py`.
+
 - **Parent/child chunking for oversized memories (`memd/migrations/008_memory_chunks.sql`, `memd/search.py`, `memd/service.py`, `memd/server.py`, `memd/dream.py`)**:
   - Added `memory_chunks` table (mirroring document `chunks`: `vector(384)`, HNSW cosine index, generated `tsvector` with GIN index, `ON DELETE CASCADE`) via migration `008_memory_chunks.sql`.
   - Oversized memories (`> 480` estimated tokens) are now automatically split with `chunker.chunk_markdown()` on `save`/`update`, embedding each chunk with parent `description` + `heading_path` context and setting `memories.embedding` to the first chunk's vector. Short memories stay single-vector with zero child rows.
