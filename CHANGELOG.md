@@ -68,7 +68,7 @@ Notable changes to `memd` (`context-vault`).
   - Added an offline golden query evaluation test suite (`tests/test_search_eval.py`) verifying hybrid RRF ranking, `boost`, `SIM_WEIGHT`, scope isolation, and the loopback bind default without requiring PostgreSQL or an ONNX model.
 
 - **Manual GHCR container publish workflow (`.github/workflows/publish.yml`)**:
-  - Added a `workflow_dispatch` GitHub Actions workflow to build and publish `ghcr.io/<owner>/memd`, `ghcr.io/<owner>/memd-fetch`, and `ghcr.io/<owner>/memd-ui` (`linux/amd64`) using `GITHUB_TOKEN`, pinned Docker actions, `main`-scoped GHA layer caching, validated optional `tag` (rejecting `tag=latest` in favor of `main`-only `publish_latest`), and explicit per-image OCI `title`/`description` labels.
+  - Added a `workflow_dispatch` GitHub Actions workflow to build and publish `ghcr.io/<owner>/memd`, `ghcr.io/<owner>/memd-fetch`, and `ghcr.io/<owner>/memd-ui` (`linux/amd64`) using `GITHUB_TOKEN`, pinned Docker actions, `main`-scoped GHA layer caching, validated optional `tag` (rejecting `tag=latest` in favor of `main`-only `publish_latest`), explicit per-image OCI `title`/`description` labels, and an optional `create_release` input that creates a matching GitHub Release on `main` after publishing when `tag` is set (pre-flight validating tag/release uniqueness, syncing `--latest` with `publish_latest`, and attaching GHCR pull notes alongside `--generate-notes`).
   - Parameterized optional `MEMD_IMAGE_PREFIX` in `deploy/compose.yaml` (empty by default for local builds) so `/opt/memd/.env` can switch between local and GHCR images without editing `compose.yaml`.
 
 ## 2026-12-13
