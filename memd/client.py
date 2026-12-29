@@ -21,9 +21,10 @@ def sanitize_source(raw: Any, default: str = DEFAULT_SOURCE) -> str:
     """
     if not isinstance(raw, str):
         return default
-    if guard.find(raw[:512]):
+    stripped = raw.lstrip()
+    if guard.find(stripped[:512]):
         return default
-    bounded = raw.lstrip()[: MAX_SOURCE_LEN * 4]
+    bounded = stripped[: MAX_SOURCE_LEN * 4]
     cleaned = _NON_SLUG.sub("-", bounded.lower()).strip("._-")
     if not cleaned:
         return default

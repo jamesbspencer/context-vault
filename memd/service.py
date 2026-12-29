@@ -371,10 +371,13 @@ class Memd:
             raise MemdError("source must be a string")
         if type not in TYPES:
             raise MemdError(f"type must be one of {', '.join(TYPES)}")
+        if not isinstance(description, str) or not isinstance(body, str):
+            raise MemdError("description and body must be strings")
         description, body = description.strip(), body.strip()
         if not description or not body:
             raise MemdError("description and body are required")
         norm_tags = normalize_tags(tags)
+        created_dt = parse_timestamptz(created_at, "created_at") if created_at is not None else None
         exp_dt = parse_timestamptz(expires_at, "expires_at") if expires_at is not None else None
         if supersedes is not None and not isinstance(supersedes, str):
             raise MemdError("supersedes must be a memory name or 'scope/name'")
@@ -414,7 +417,7 @@ class Memd:
                     f"RETURNING {_MEMORY_COLS}",
                     (
                         name, scope, type, description, body, source, norm_tags or [], exp_dt, sup_id,
-                        _hash(description, body), emb, created_at, created_at,
+                        _hash(description, body), emb, created_dt, created_dt,
                     ),
                 )
             ).fetchone()
@@ -490,6 +493,13 @@ class Memd:
             raise MemdError(f"type must be one of {', '.join(TYPES)}")
         if status is not None and status not in MEMORY_STATUSES:
             raise MemdError(f"status must be one of {', '.join(MEMORY_STATUSES)}")
+        if not isinstance(reason, str):
+            raise MemdError("reason must be a string")
+        self._guard(reason)
+        if description is not None and not isinstance(description, str):
+            raise MemdError("description must be a string")
+        if body is not None and not isinstance(body, str):
+            raise MemdError("body must be a string")
         norm_tags = normalize_tags(tags)
         if tags is not None:
             self._guard(*tags)
@@ -566,6 +576,9 @@ class Memd:
         return row
 
     async def forget(self, name: str, reason: str, scope: str | None = None) -> dict[str, Any]:
+        if not isinstance(reason, str):
+            raise MemdError("reason must be a string")
+        self._guard(reason)
         async with self.pool.connection() as conn, conn.transaction():
             row = await self._find(conn, name, scope)
             await self._snapshot(conn, row, f"forget: {reason}")
@@ -993,9 +1006,11 @@ class Memd:
         include_expired: bool = False,
         since: str | None = None,
         until: str | None = None,
+        count_access: bool = True,
     ) -> list[dict[str, Any]]:
         norm_tags = normalize_tags(tags)
         _check_bool(include_expired, "include_expired")
+        _check_bool(count_access, "count_access")
         if tag_mode not in TAG_MODES:
             raise MemdError(f"tag_mode must be one of {', '.join(TAG_MODES)}")
         if kinds is not None:
@@ -1015,6 +1030,7 @@ class Memd:
             include_expired=include_expired,
             since=since,
             until=until,
+            count_access=count_access,
         )
         return [self._hit_out(h) for h in hits]
 
@@ -1370,6 +1386,25 @@ class Memd:
         return {"status": "done", "marked": cur.rowcount}
 
     # ── documents ──────────────────────────────────────────────────────────
+    def _validate_doc_metadata(self, tags: list[str] | None, note: str | None) -> tuple[list[str] | None, str | None]:
+        if note is not None:
+            if not isinstance(note, str):
+                raise MemdError("note must be a string")
+            if len(note) > 2000:
+                raise MemdError("note must be at most 2000 characters")
+            self._guard(note)
+        if tags is not None:
+            if not isinstance(tags, list) or not all(isinstance(t, str) for t in tags):
+                raise MemdError("tags must be a list of strings")
+            if len(tags) > MAX_TAGS:
+                raise MemdError(f"at most {MAX_TAGS} tags are allowed")
+            if any(len(t) > MAX_TAG_LEN for t in tags):
+                raise MemdError(f"each tag must be at most {MAX_TAG_LEN} characters")
+            if tags:
+                self._guard(*tags)
+            return normalize_tags(tags), note
+        return None, note
+
     async def ingest_url(
         self,
         url: str,
@@ -1387,6 +1422,7 @@ class Memd:
         page's path (see ingest.subpage_base). Each one is fetched through memd-fetch,
         so the address policy applies to it exactly as to the start page.
         """
+        tags, note = self._validate_doc_metadata(tags, note)
         if follow:
             max_pages = _clamp_int(self.s.crawl_max_pages if max_pages is None else max_pages, "max_pages", 0, 500)
             depth = _clamp_int(self.s.crawl_depth if depth is None else depth, "depth", 0, 3)
@@ -1681,21 +1717,7 @@ class Memd:
         check_scope(scope)
         _check_bool(refresh, "refresh")
         _check_bool(recursive, "recursive")
-        if note is not None:
-            if not isinstance(note, str):
-                raise MemdError("note must be a string")
-            if len(note) > 2000:
-                raise MemdError("note must be at most 2000 characters")
-            self._guard(note)
-        if tags is not None:
-            if not isinstance(tags, list) or not all(isinstance(t, str) for t in tags):
-                raise MemdError("tags must be a list of strings")
-            if len(tags) > MAX_TAGS:
-                raise MemdError(f"at most {MAX_TAGS} tags are allowed")
-            if any(len(t) > MAX_TAG_LEN for t in tags):
-                raise MemdError(f"each tag must be at most {MAX_TAG_LEN} characters")
-            if tags:
-                self._guard(*tags)
+        tags, note = self._validate_doc_metadata(tags, note)
 
         try:
             target, rel_path = await anyio.to_thread.run_sync(

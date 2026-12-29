@@ -185,7 +185,7 @@ def check_url(policy: Policy, url: str) -> tuple[str, str, int]:
     if not host:
         raise PolicyError("URL has no host", "bad_url")
     try:
-        port = parts.port or (443 if scheme == "https" else 80)
+        port = parts.port if parts.port is not None else (443 if scheme == "https" else 80)
     except ValueError as exc:
         raise PolicyError(f"invalid port: {exc}", "bad_url") from exc
 
