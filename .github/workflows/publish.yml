@@ -41,6 +41,9 @@ jobs:
           - image: memd-fetch
             dockerfile: Dockerfile.fetch
             description: "Policy-checked URL fetcher for memd"
+          - image: memd-ui
+            dockerfile: Dockerfile.ui
+            description: "Optional local-only read/audit web UI for memd"
 
     steps:
       - name: Validate inputs
