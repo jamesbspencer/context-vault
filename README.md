@@ -51,7 +51,7 @@ refused too, unless allowlisted in `fetch.yaml`.
 
 ```
 memd/                 MCP server package (server.py: tools and HTTP app; service.py: logic)
-  migrations/         numbered SQL migrations (001–007), applied in order at startup
+  migrations/         numbered SQL migrations (001–008), applied in order at startup
   requirements.txt    direct dependencies
   constraints.txt     full pinned dependency set
 memd_fetch/           URL fetcher service (policy.py: address policy)
@@ -134,7 +134,7 @@ curl -s http://127.0.0.1:7811/healthz    # {"status":"ok","version":"0.1.0"}
 ```
 
 On first start, the memd logs show migrations `001_init.sql` through
-`007_memory_tags.sql` being applied, then `memd 0.1.0 ready`.
+`008_memory_chunks.sql` being applied, then `memd 0.1.0 ready`.
 
 ### 4. Connect your AI client
 

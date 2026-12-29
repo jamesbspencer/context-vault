@@ -114,7 +114,7 @@ async def memd_save(
     body: the fact; for feedback/project add **Why:** and **How to apply:** lines; link related memories with [[name]].
     tags: optional list of short tags (normalized to lowercase kebab-case).
     A near-duplicate is refused with the existing memory returned: update it instead, or force=true if truly different.
-    Includes a non-blocking `warning` field when estimated tokens exceed 480 (bge-small 512-token window headroom).
+    Memories over 480 estimated tokens are split into child chunks for full search recall and return `chunks` plus a non-blocking `warning`.
     """
     return await _svc().save(
         name, type, description, body, scope, source=resolve_mcp_source(ctx), force=force, tags=tags
@@ -136,7 +136,7 @@ async def memd_update(
 
     status='active' revives an archived memory; archive with memd_forget.
     tags replaces the tag list when given (pass [] to clear); omit to keep existing tags.
-    Includes a non-blocking `warning` field when estimated tokens exceed 480 (bge-small 512-token window headroom).
+    Memories over 480 estimated tokens are split into child chunks for full search recall and return `chunks` plus a non-blocking `warning`.
     """
     return await _svc().update(
         name, scope, description=description, body=body, type=type, status=status, tags=tags, reason=reason
@@ -300,8 +300,10 @@ If a result reports unreadable_sessions, tell the user once, with the error it g
    - duplicates or near-duplicates that should be one memory
    - contradictions between memories
    - stale facts: past deadlines, finished work, tools, files or hosts that no longer apply
-   - oversized memories (over ~480 estimated tokens): tail content is truncated for semantic search;
-     propose splitting them into focused, [[linked]] memories
+   - oversized memories (over ~480 estimated tokens): new/updated memories are auto-chunked in
+     memory_chunks for full search recall (check each item's `chunks` count; 0 means un-backfilled —
+     run the `backfill_memory_chunks` RPC op). Propose splitting into focused, [[linked]] memories
+     when easier to maintain
    - related memories without [[links]] between them
    - vague descriptions that wouldn't help recall
 3. Apply additive, low-risk changes directly with memd_update: missing [[links]] and sharper descriptions.
@@ -363,6 +365,7 @@ RPC_OPS = {
     "doc_list": "doc_list",
     "doc_forget": "doc_forget",
     "dream_report": "dream_report",
+    "backfill_memory_chunks": "backfill_memory_chunks",
     "stats": "stats",
 }
 

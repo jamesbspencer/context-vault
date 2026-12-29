@@ -144,6 +144,10 @@ _MEMORY_COLS = (
     "id, name, scope, type::text AS type, description, body, status::text AS status, source, tags, "
     "created_at, updated_at, access_count, last_accessed_at"
 )
+_MEMORY_COLS_M = (
+    "m.id, m.name, m.scope, m.type::text AS type, m.description, m.body, m.status::text AS status, "
+    "m.source, m.tags, m.created_at, m.updated_at, m.access_count, m.last_accessed_at"
+)
 
 
 class Memd:
@@ -160,6 +164,40 @@ class Memd:
     async def _embed_passages(self, texts: list[str]) -> list[np.ndarray]:
         vecs = await anyio.to_thread.run_sync(self.embedder.passages, texts)
         return [_vec(v) for v in vecs]
+
+    async def _prepare_memory_embeddings(
+        self, description: str, body: str
+    ) -> tuple[np.ndarray, list[tuple[chunker.Chunk, np.ndarray]]]:
+        """Compute parent embedding and, for oversized memories, child chunk embeddings.
+
+        Short memories (<= OVERSIZED_TOKENS) stay single-vector with zero child chunks.
+        Oversized memories are split with `chunker.chunk_markdown` and each chunk is
+        embedded with the parent description and heading path so it keeps context.
+        """
+        if dream.memory_token_count(description, body) > dream.OVERSIZED_TOKENS:
+            chunks = chunker.chunk_markdown(body)
+            if chunks:
+                texts = [
+                    f"{description}\n{c.heading_path}\n{c.text}" if c.heading_path else f"{description}\n\n{c.text}"
+                    for c in chunks
+                ]
+                chunk_embs = await self._embed_passages(texts)
+                return chunk_embs[0], list(zip(chunks, chunk_embs, strict=True))
+        [emb] = await self._embed_passages([f"{description}\n\n{body}"])
+        return emb, []
+
+    async def _replace_memory_chunks(
+        self, conn, memory_id, chunk_pairs: list[tuple[chunker.Chunk, np.ndarray]], *, clear: bool = True
+    ) -> None:
+        if clear:
+            await conn.execute("DELETE FROM memory_chunks WHERE memory_id = %s", (memory_id,))
+        if chunk_pairs:
+            async with conn.cursor() as cur:
+                await cur.executemany(
+                    "INSERT INTO memory_chunks (memory_id, ord, heading_path, text, embedding) "
+                    "VALUES (%s, %s, %s, %s, %s)",
+                    [(memory_id, i, c.heading_path, c.text, e) for i, (c, e) in enumerate(chunk_pairs)],
+                )
 
     # ── memories ───────────────────────────────────────────────────────────
     async def _find(
@@ -245,7 +283,7 @@ class Memd:
         norm_tags = normalize_tags(tags)
         self._guard(name, description, body, source or "", *(tags or ()))
         source = sanitize_source(source, default="manual")
-        [emb] = await self._embed_passages([f"{description}\n\n{body}"])
+        emb, chunk_pairs = await self._prepare_memory_embeddings(description, body)
         async with self.pool.connection() as conn, conn.transaction():
             existing = await (
                 await conn.execute("SELECT status::text AS status FROM memories WHERE name=%s AND scope=%s", (name, scope))
@@ -277,9 +315,12 @@ class Memd:
                     (name, scope, type, description, body, source, norm_tags or [], _hash(description, body), emb, created_at, created_at),
                 )
             ).fetchone()
+            await self._replace_memory_chunks(conn, row["id"], chunk_pairs, clear=False)
             await self._relink(conn, row["id"], scope, body)
         out: dict[str, Any] = {"status": "saved", "memory": _memory_out(row, body=False)}
-        if warn := dream.oversized_warning(description, body):
+        if chunk_pairs:
+            out["chunks"] = len(chunk_pairs)
+        if warn := dream.oversized_warning(description, body, chunks=len(chunk_pairs) or None):
             out["warning"] = warn
         return out
 
@@ -338,19 +379,21 @@ class Memd:
             if not new_desc or not new_body:
                 raise MemdError("description and body cannot be empty")
             self._guard(new_desc, new_body)
-            [emb] = await self._embed_passages([f"{new_desc}\n\n{new_body}"])
+            emb, chunk_pairs = await self._prepare_memory_embeddings(new_desc, new_body)
             async with self.pool.connection() as conn, conn.transaction():
                 locked = await self._find(conn, row["name"], row["scope"], lock=True)
                 if locked["updated_at"] != row["updated_at"]:
                     continue
-                row = await self._apply_update(conn, locked, new_desc, new_body, type, status, norm_tags, emb, reason)
+                row = await self._apply_update(conn, locked, new_desc, new_body, type, status, norm_tags, emb, reason, chunk_pairs)
             out: dict[str, Any] = {"status": "updated", "memory": _memory_out(row, body=False)}
-            if warn := dream.oversized_warning(new_desc, new_body):
+            if chunk_pairs:
+                out["chunks"] = len(chunk_pairs)
+            if warn := dream.oversized_warning(new_desc, new_body, chunks=len(chunk_pairs) or None):
                 out["warning"] = warn
             return out
         raise MemdError(f"'{name}' kept changing during the update; try again")
 
-    async def _apply_update(self, conn, row, new_desc, new_body, type, status, tags, emb, reason) -> dict[str, Any]:
+    async def _apply_update(self, conn, row, new_desc, new_body, type, status, tags, emb, reason, chunk_pairs=()) -> dict[str, Any]:
         await self._snapshot(conn, row, reason)
         new_tags = list(row.get("tags") or []) if tags is None else tags
         row = await (
@@ -361,6 +404,7 @@ class Memd:
                 (new_desc, new_body, type, status, new_tags, _hash(new_desc, new_body), emb, row["id"]),
             )
         ).fetchone()
+        await self._replace_memory_chunks(conn, row["id"], list(chunk_pairs))
         await self._relink(conn, row["id"], row["scope"], new_body)
         return row
 
@@ -536,15 +580,20 @@ class Memd:
     # ── search ─────────────────────────────────────────────────────────────
     async def _candidates(self, conn, table: str, qvec, tsq: str, scope: str | None, extra: str, eargs: list):
         """Vector and FTS rankings (ID lists) for one table."""
-        sf, sargs = scope_filter(scope, "d.scope" if table == "chunks" else "scope")
+        scope_col = "d.scope" if table == "chunks" else ("m.scope" if table == "memory_chunks" else "scope")
+        sf, sargs = scope_filter(scope, scope_col)
         if table == "memories":
             base = f"FROM memories WHERE status = 'active' AND {sf} {extra}"
             id_col = "id"
+            emb, tsv = "embedding", "tsv"
+        elif table == "memory_chunks":
+            base = f"FROM memory_chunks mc JOIN memories m ON m.id = mc.memory_id WHERE m.status = 'active' AND {sf} {extra}"
+            id_col = "mc.id"
+            emb, tsv = "mc.embedding", "mc.tsv"
         else:
             base = f"FROM chunks c JOIN documents d ON d.id = c.document_id WHERE d.status = 'active' AND {sf} {extra}"
             id_col = "c.id"
-        emb = "embedding" if table == "memories" else "c.embedding"
-        tsv = "tsv" if table == "memories" else "c.tsv"
+            emb, tsv = "c.embedding", "c.tsv"
         vec = await (
             await conn.execute(
                 f"SELECT {id_col}::text AS id {base} ORDER BY {emb} <=> %s LIMIT {CANDIDATES}", [*sargs, *eargs, qvec]
@@ -608,14 +657,24 @@ class Memd:
         if "memory" in kinds:
             mconds: list[str] = []
             eargs: list[Any] = []
+            mc_conds: list[str] = []
+            mc_eargs: list[Any] = []
             if type:
                 mconds.append("AND type = %s::memory_type")
                 eargs.append(type)
+                mc_conds.append("AND m.type = %s::memory_type")
+                mc_eargs.append(type)
             if mem_tf:
                 mconds.append(f"AND {mem_tf}")
                 eargs += mem_targs
+                mc_tf, mc_targs = _tag_filter(tags, tag_mode, "m.tags")
+                mc_conds.append(f"AND {mc_tf}")
+                mc_eargs += mc_targs
             extra = " ".join(mconds)
+            mc_extra = " ".join(mc_conds)
             vec_ids, fts_ids = await self._candidates(conn, "memories", qvec, tsq, scope, extra, eargs)
+            mc_vec_ids, mc_fts_ids = await self._candidates(conn, "memory_chunks", qvec, tsq, scope, mc_extra, mc_eargs)
+            best_by_mem: dict[str, Hit] = {}
             fused = rrf([vec_ids, fts_ids])
             if fused:
                 rows = await (
@@ -625,7 +684,28 @@ class Memd:
                     )
                 ).fetchall()
                 for r in rows:
-                    hits.append(Hit("memory", str(r["id"]), boost("memory", fused[str(r["id"])], r, project_scope) + SIM_WEIGHT * float(r["sim"]), float(r["sim"]), r))
+                    mid = str(r["id"])
+                    score = boost("memory", fused[mid], r, project_scope) + SIM_WEIGHT * float(r["sim"])
+                    best_by_mem[mid] = Hit("memory", mid, score, float(r["sim"]), r)
+            mc_fused = rrf([mc_vec_ids, mc_fts_ids])
+            if mc_fused:
+                mc_rows = await (
+                    await conn.execute(
+                        f"SELECT {_MEMORY_COLS_M}, mc.id AS chunk_id, mc.text AS chunk_text, "
+                        f"1 - (mc.embedding <=> %s) AS sim "
+                        f"FROM memory_chunks mc JOIN memories m ON m.id = mc.memory_id "
+                        f"WHERE mc.id = ANY(%s::uuid[])",
+                        (qvec, list(mc_fused)),
+                    )
+                ).fetchall()
+                for r in mc_rows:
+                    mid = str(r["id"])
+                    cid = str(r["chunk_id"])
+                    score = boost("memory", mc_fused[cid], r, project_scope) + SIM_WEIGHT * float(r["sim"])
+                    prev = best_by_mem.get(mid)
+                    if prev is None or score > prev.score:
+                        best_by_mem[mid] = Hit("memory", mid, score, float(r["sim"]), r, excerpt=r["chunk_text"])
+            hits.extend(best_by_mem.values())
         if "doc" in kinds:
             dextra, deargs = (f"AND {doc_tf}", doc_targs) if doc_tf else ("", [])
             vec_ids, fts_ids = await self._candidates(conn, "chunks", qvec, tsq, scope, dextra, deargs)
@@ -666,7 +746,7 @@ class Memd:
                 "type": r["type"],
                 "description": r["description"],
                 "tags": list(r.get("tags") or []),
-                "excerpt": r["body"][:excerpt_chars],
+                "excerpt": (h.excerpt if h.excerpt is not None else r["body"])[:excerpt_chars],
                 "score": round(h.score, 5),
                 "similarity": round(h.similarity, 3),
             }
@@ -905,7 +985,8 @@ class Memd:
             for h in mems + docs:
                 r = h.row
                 if h.kind == "memory":
-                    body = r["body"] if len(r["body"]) <= 1200 else r["body"][:1200] + " …"
+                    src_body = h.excerpt if h.excerpt is not None else r["body"]
+                    body = src_body if len(src_body) <= 1200 else src_body[:1200] + " …"
                     part = f"[{r['type']}] {r['name']} ({r['scope']}): {r['description'][:500]}\n{body}"
                 else:
                     text = r["text"] if len(r["text"]) <= RECALL_DOC_CHARS else r["text"][:RECALL_DOC_CHARS] + " …"
@@ -1454,6 +1535,57 @@ class Memd:
             counts = await _inbox_counts(conn)
         return {**row, "inbox_pending": counts["pending"], "inbox_unreadable": counts["unreadable"]}
 
+    async def backfill_memory_chunks(self, scope: str | None = None) -> dict[str, Any]:
+        """Populate `memory_chunks` for pre-existing oversized active memories that have none yet."""
+        if scope is not None:
+            if not isinstance(scope, str):
+                raise MemdError("scope must be a string")
+            check_scope(scope)
+        sf, sargs = scope_filter(scope, "m.scope")
+        async with self.pool.connection() as conn:
+            rows = await (
+                await conn.execute(
+                    "SELECT m.id, m.name, m.scope, m.description, m.body, m.updated_at, "
+                    "(SELECT count(*) FROM memory_chunks mc WHERE mc.memory_id = m.id) AS nchunks "
+                    f"FROM memories m WHERE m.status = 'active' AND {sf} ORDER BY m.scope, m.name",
+                    sargs,
+                )
+            ).fetchall()
+        chunked = 0
+        chunks_created = 0
+        skipped_already_chunked = 0
+        skipped_concurrent = 0
+        for row in rows:
+            if dream.memory_token_count(row["description"], row["body"]) <= dream.OVERSIZED_TOKENS:
+                continue
+            if row["nchunks"]:
+                skipped_already_chunked += 1
+                continue
+            emb, chunk_pairs = await self._prepare_memory_embeddings(row["description"], row["body"])
+            if not chunk_pairs:
+                continue
+            async with self.pool.connection() as conn, conn.transaction():
+                locked = await (
+                    await conn.execute(
+                        "SELECT id, updated_at FROM memories WHERE id = %s FOR NO KEY UPDATE", (row["id"],)
+                    )
+                ).fetchone()
+                if not locked or locked["updated_at"] != row["updated_at"]:
+                    skipped_concurrent += 1
+                    continue
+                await conn.execute("UPDATE memories SET embedding = %s WHERE id = %s", (emb, row["id"]))
+                await self._replace_memory_chunks(conn, row["id"], chunk_pairs)
+            chunked += 1
+            chunks_created += len(chunk_pairs)
+        return {
+            "scope": scope or "all",
+            "scanned": len(rows),
+            "chunked": chunked,
+            "chunks_created": chunks_created,
+            "skipped_already_chunked": skipped_already_chunked,
+            "skipped_concurrent": skipped_concurrent,
+        }
+
     async def dream_report(
         self,
         scope: str | None = None,
@@ -1474,6 +1606,7 @@ class Memd:
         stale_days = _clamp_int(stale_days, "stale_days", 1, 3650)
 
         sf, sargs = scope_filter(scope)
+        sfm, sm_args = scope_filter(scope, "m.scope")
         sfa, sa_args = scope_filter(scope, "a.scope")
         sfb, sb_args = scope_filter(scope, "b.scope")
         max_dist = max(0.0, 1.0 - threshold)
@@ -1483,9 +1616,10 @@ class Memd:
             await conn.execute("SET LOCAL statement_timeout = '10s'")
             active_rows = await (
                 await conn.execute(
-                    "SELECT name, scope, type::text AS type, description, body "
-                    f"FROM memories WHERE status = 'active' AND {sf} ORDER BY scope, name",
-                    sargs,
+                    "SELECT m.name, m.scope, m.type::text AS type, m.description, m.body, "
+                    "(SELECT count(*) FROM memory_chunks mc WHERE mc.memory_id = m.id) AS nchunks "
+                    f"FROM memories m WHERE m.status = 'active' AND {sfm} ORDER BY m.scope, m.name",
+                    sm_args,
                 )
             ).fetchall()
             # Use a LATERAL top-10 HNSW neighbor lookup per active memory (O(N log N)) and

@@ -208,9 +208,18 @@ def test_save_and_update_emit_oversized_warning(monkeypatch: pytest.MonkeyPatch)
         async def transaction(self):
             yield
 
+        @asynccontextmanager
+        async def cursor(self):
+            yield self
+
         async def execute(self, sql, params=None):
+            if sql.startswith("DELETE FROM memory_chunks"):
+                return _Cur(None)
             one = self._rows.pop(0) if self._rows else None
             return _Cur(one)
+
+        async def executemany(self, sql, params):
+            return None
 
     class _Pool:
         def __init__(self, conns):
@@ -251,15 +260,17 @@ def test_save_and_update_emit_oversized_warning(monkeypatch: pytest.MonkeyPatch)
     assert res_short["status"] == "saved"
     assert "warning" not in res_short
 
-    # Oversized save -> non-blocking warning
+    # Oversized save -> indexed as child chunks + non-blocking warning
     long_mem = _make_row(long_body)
     memd_long = svc.Memd(settings, _Pool([_Conn([None, None, long_mem])]), embedder=None)
     res_long = asyncio.run(memd_long.save("long-note", "reference", "Long reference note", long_body, "global"))
     assert res_long["status"] == "saved"
-    assert "warning" in res_long and "truncated" in res_long["warning"]
+    assert res_long["chunks"] >= 2
+    assert "warning" in res_long and "child chunks" in res_long["warning"]
 
-    # Oversized update -> non-blocking warning
+    # Oversized update -> indexed as child chunks + non-blocking warning
     memd_upd = svc.Memd(settings, _Pool([_Conn([short_mem]), _Conn([short_mem, None, long_mem])]), embedder=None)
     res_upd = asyncio.run(memd_upd.update("long-note", scope="global", body=long_body, reason="expand"))
     assert res_upd["status"] == "updated"
-    assert "warning" in res_upd and "truncated" in res_upd["warning"]
+    assert res_upd["chunks"] >= 2
+    assert "warning" in res_upd and "child chunks" in res_upd["warning"]

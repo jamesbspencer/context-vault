@@ -4,6 +4,13 @@ Notable changes to `memd` (`context-vault`).
 
 ## Unreleased
 
+- **Parent/child chunking for oversized memories (`memd/migrations/008_memory_chunks.sql`, `memd/search.py`, `memd/service.py`, `memd/server.py`, `memd/dream.py`)**:
+  - Added `memory_chunks` table (mirroring document `chunks`: `vector(384)`, HNSW cosine index, generated `tsvector` with GIN index, `ON DELETE CASCADE`) via migration `008_memory_chunks.sql`.
+  - Oversized memories (`> 480` estimated tokens) are now automatically split with `chunker.chunk_markdown()` on `save`/`update`, embedding each chunk with parent `description` + `heading_path` context and setting `memories.embedding` to the first chunk's vector. Short memories stay single-vector with zero child rows.
+  - Updated `_search()` to query `memory_chunks` alongside `memories` (applying scope, `type`, and `tags` filters), deduplicate hits per parent memory by highest score, and surface the winning chunk text in `excerpt` and `hook_prompt` recall.
+  - Added `backfill_memory_chunks` RPC op to chunk pre-existing oversized active memories (migrations are SQL-only and cannot invoke `fastembed`).
+  - Added unit tests in `tests/test_memory_chunks.py`.
+
 - **Oversized-memory detection (`memd/dream.py`, `memd/service.py`, `memd/server.py`)**:
   - Added pure helpers `memory_token_count`, `oversized_warning`, and `find_oversized_memories` in `memd/dream.py` reusing `chunker.estimate_tokens()` against a `480`-token threshold (`bge-small-en-v1.5`'s `512`-token window with headroom).
   - Updated `memd_dream_report` to return `oversized_token_limit`, `oversized_memories` (sorted largest-first, capped by `max_pairs`), and `oversized_memory_count`, and added oversized-memory review guidance to the `daydream` Phase 2 prompt.
