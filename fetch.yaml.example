@@ -19,3 +19,8 @@ limits:
   connect_timeout: 10        # seconds
   total_timeout: 30          # seconds
   max_redirects: 5
+
+# For allowlisted internal HTTPS hosts using a private CA or self-signed cert,
+# mount a combined PEM bundle (system CAs + local CA) read-only into
+# memd-fetch and set SSL_CERT_FILE in Compose.
+# See docs/reference.md#custom--self-signed-ca-certificates.

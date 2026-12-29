@@ -154,6 +154,42 @@ dots and IPv6 literals (bracketed or bare) are canonicalized on load and in
 - Loopback (`127.0.0.0/8`, `::1/128`), unspecified (`0.0.0.0/8`, `::/128`), link-local and cloud metadata (`169.254.0.0/16`, `fe80::/10`, `fd00:ec2::254/128`), multicast/reserved ranges (`224.0.0.0/4`, `240.0.0.0/4`, `255.255.255.255/32`, `ff00::/8`), and the container's own IPv4/IPv6 Docker networks and default gateways (read from `/proc/net/route` and `/proc/net/ipv6_route`).
 - Non-allowlisted internal hostnames (`localhost`, single-label hosts, and `.local`, `.internal`, `.localhost`, `.localdomain`, `.home.arpa`).
 
+### Custom / Self-Signed CA Certificates
+
+`memd-fetch` calls `ssl.create_default_context()` using the container's default
+CA bundle. If an allowlisted internal HTTPS host uses a private CA or
+self-signed certificate (for example, behind a local reverse proxy), fetches
+fail with `CERTIFICATE_VERIFY_FAILED`.
+
+Build a combined PEM bundle that keeps the system CAs alongside your local
+CA/certificate (setting `SSL_CERT_FILE` to *only* the local certificate would
+break verification for public HTTPS sites):
+
+```bash
+# Example from your Compose directory (copy system CAs from the image, then append your CA)
+mkdir -p certs
+docker run --rm --entrypoint cat ghcr.io/jamesbspencer/memd-fetch:latest \
+  /etc/ssl/certs/ca-certificates.crt > ./certs/combined-ca.pem
+cat /path/to/local-ca.crt >> ./certs/combined-ca.pem
+chmod 644 ./certs/combined-ca.pem
+```
+
+Mount the bundle read-only into `memd-fetch` and set `SSL_CERT_FILE` in your
+Compose file:
+
+```yaml
+services:
+  memd-fetch:
+    environment:
+      SSL_CERT_FILE: /certs/combined-ca.pem
+    volumes:
+      - ./certs/combined-ca.pem:/certs/combined-ca.pem:ro
+```
+
+Recreate `memd-fetch` (`docker compose up -d memd-fetch`) after updating the
+bundle. Keep the CA certificate file world-readable (`0644`) so the non-root
+container user can read it; never put private keys in the bundle.
+
 ## Secret Guard (`memd/guard.py`)
 
 Memories (`memd_save`, `memd_update` including `tags` and `supersedes`, and `reason`/`to_scope`/`new_name` in `memd_move`) are rejected if they match any pattern below; ingested documents have matches replaced with `[REDACTED:<kind>]`:
