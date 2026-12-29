@@ -30,8 +30,9 @@ lowercase slug, max 64 chars). Direct `/api/rpc` `save` calls also honor
 
 > **Security note:** `memd` binds only to `127.0.0.1:7811`, requires
 > `Authorization: Bearer <token>` on `/mcp` and `/api/rpc`, and enforces
-> loopback-only `Host` / `Origin` headers (`127.0.0.1`, `localhost`, `[::1]`)
-> on `/mcp` for DNS-rebinding protection. Keep it local-only.
+> loopback-only `Origin` headers plus loopback `Host` headers (`127.0.0.1`,
+> `localhost`, `[::1]`)—plus any opt-in `MEMD_EXTRA_ALLOWED_HOSTS` entries—on
+> `/mcp` for DNS-rebinding protection. Keep it local-only.
 
 ---
 
@@ -214,6 +215,112 @@ wrapper.
 
 ---
 
+## Open WebUI
+
+Open WebUI (`v0.6.31+`) integrates with `memd` in two complementary ways:
+
+1. **MCP Streamable HTTP (`/mcp`)** — gives models explicit access to all
+   16 `memd_*` tools (`memd_search`, `memd_save`, `memd_update`, `memd_doc_*`, etc.).
+2. **Read/Recall Filter Function (`integrations/openwebui/memd_filter.py`)** —
+   automatically injects `<memd-context>` on the first user turn and
+   `<memd-recall>` on subsequent turns via `/api/rpc`, with per-model and
+   chat-tag scope overrides.
+
+### Networking options
+
+Both options keep `memd` bound strictly to `127.0.0.1:7811` on the host and
+keep Bearer auth required on `/mcp` and `/api/rpc`:
+
+- **Option 1 — Shared internal Docker network (preferred):** Create a
+  dedicated internal network (`docker network create --internal memd-clients`),
+  uncomment the `memd-clients` network block in `deploy/compose.yaml` (keeping
+  `ui-net` strictly for `memd` ↔ `memd-ui`), and attach Open WebUI to
+  `memd-clients`. `memd` is reachable on it as `memd-internal:7811`.
+  - `/api/rpc` does **not** enforce MCP's loopback `Host`-header check (only
+    Bearer auth), so `http://memd-internal:7811/api/rpc` works out of the box
+    for the Filter Function.
+  - For `/mcp`, opt in explicitly by setting
+    `MEMD_EXTRA_ALLOWED_HOSTS: "memd-internal:*"` in `deploy/compose.yaml`
+    (then install it to `/opt/memd/compose.yaml` and restart `memd`). DNS-rebinding
+    protection and loopback `allowed_origins` remain enabled; note that `memd`
+    binds `0.0.0.0:7811` inside its container networks (so `MEMD_EXTRA_ALLOWED_HOSTS`
+    applies across all container interfaces, gated by the Bearer token). Only
+    attach trusted containers to `memd-clients`, and remember that the single
+    Bearer token grants full read/write/ingest access on `/mcp` and `/api/rpc`.
+  - Plaintext `http://` should only be used on isolated internal Docker networks
+    or loopback; use `https://` over any routed network.
+- **Option 2 — Host networking / native install (Linux):** Run Open WebUI with
+  `network_mode: host` (or natively on the host) and leave
+  `MEMD_EXTRA_ALLOWED_HOSTS` unset. Both `/mcp` and `/api/rpc` stay on
+  `http://127.0.0.1:7811`. (Note: `network_mode: host` gives Open WebUI access
+  to other host loopback services.)
+
+### 1. Connect MCP tools (`MCP Streamable HTTP`)
+
+In Open WebUI (**Admin Settings → Integrations / External Tools → + Add Connection**):
+
+| Setting | Option 1 (internal Docker network) | Option 2 (`network_mode: host`) |
+|---------|------------------------------------|---------------------------------|
+| Type | `MCP (Streamable HTTP)` | `MCP (Streamable HTTP)` |
+| URL | `http://memd-internal:7811/mcp` | `http://127.0.0.1:7811/mcp` |
+| Auth | Bearer (`secrets/api_token`) | Bearer (`secrets/api_token`) |
+| Optional header | `X-Memd-Client: open-webui` | `X-Memd-Client: open-webui` |
+
+Click **Verify Connection**, then **Save**. Enable the connection per chat
+(**`+` → Tools**) or by default per model (**Workspace → Models → Tools**).
+Set a stable `WEBUI_SECRET_KEY` in Open WebUI's environment so stored tool
+credentials survive container restarts.
+
+### 2. Install the read/recall Filter Function
+
+Copy [`integrations/openwebui/memd_filter.py`](../integrations/openwebui/memd_filter.py)
+into Open WebUI (**Workspace → Functions → + New Function**, type **Filter**),
+save it, and enable it globally or on specific models. The filter is strictly
+read/recall (`outlet` is a pass-through), uses HTTP(S) without proxies or
+redirects, never logs the token, and fails open if `memd` is unreachable.
+
+Key Valves:
+
+| Valve | Default | Meaning |
+|-------|---------|---------|
+| `rpc_url` | `http://memd-internal:7811/api/rpc` | `memd` RPC URL (`http://127.0.0.1:7811/api/rpc` for Option 2) |
+| `allowed_rpc_hosts` | `memd-internal` | Non-loopback hostnames permitted for `rpc_url` (loopback is always allowed) |
+| `api_token` / `token_file` | `""` | Bearer token; when empty, falls back to `MEMD_API_TOKEN`, `MEMD_API_TOKEN_FILE`, `MEMD_TOKEN_FILE`, `/run/secrets/api_token`, or `/opt/memd/secrets/api_token` (token files must be regular, non-symlink files <= 4 KiB) |
+| `default_scope` | `global` | Fallback scope (`global` or `project:<key>`) |
+| `model_scopes` | `""` | Per-model overrides as JSON or `model=scope` pairs (e.g. `qwen3-coder=project:context-vault, llama3.2=global`) |
+| `inject_session_start` | `true` | Inject `<memd-context>` on the first user turn of a chat |
+| `inject_prompt_recall` | `true` | Inject `<memd-recall>` on user turns (>= 15 chars, excluding `/`-prefixed commands) |
+| `timeout_seconds` | `3.0` | Per-request timeout (max `15.0` s) |
+| `client_name` | `open-webui` | Value sent in `X-Memd-Client` |
+
+**Scope override precedence** (highest to lowest):
+
+1. **Chat tags**: `memd:scope:<scope>` (e.g., `memd:scope:project:my-app`,
+   `memd:scope:global`), `memd:project:<key>`, `memd:global`, or
+   `memd:<project-key>` (e.g., `memd:my-app`). Note: on a multi-user Open WebUI
+   instance, chat tags let any user query any `memd` scope because `memd` is
+   single-user and has no per-user RBAC.
+2. **`model_scopes` Valve**: exact match, then case-insensitive match on
+   `body["model"]`.
+3. **Model metadata tags** (**Workspace → Models → Tags**): same `memd:` tag
+   syntax as chat tags.
+4. **`default_scope` Valve**: fallback (`global` by default; `global` keeps
+   both `hook_session_start` and `hook_prompt` strictly scoped to `global`).
+
+Invalid scope overrides are ignored with a warning and fall through to the next
+level.
+
+### Troubleshooting
+
+- `421 Invalid Host header` on `/mcp`: for Option 1, set
+  `MEMD_EXTRA_ALLOWED_HOSTS: "memd-internal:*"` on `memd` and restart it. For
+  Option 2, use `http://127.0.0.1:7811/mcp` from `network_mode: host`.
+- `401 unauthorized`: verify the Bearer token matches `/opt/memd/secrets/api_token`.
+- No recall injected: check Open WebUI logs for `memd filter:` warnings (token
+  missing, host not in `allowed_rpc_hosts`, or timeout).
+
+---
+
 ## Ollama & Local Models
 
 Ollama is an inference server rather than an MCP client, so connect `memd` in
@@ -235,14 +342,9 @@ Generic MCP server parameters:
 | Header | `Authorization: Bearer <token from /opt/memd/secrets/api_token>` |
 | Optional header | `X-Memd-Client: <client-slug>` (overrides MCP `clientInfo.name` for memory `source` attribution) |
 
-**Dockerized frontends (e.g., Open WebUI):** A bridge-networked container
-cannot reach the host's `127.0.0.1:7811`, and connecting via
-`host.docker.internal` or a Docker service name will fail `memd`'s loopback
-`Host`-header check (`421 Invalid Host header`). On Linux, run the frontend
-with `network_mode: host` (or natively on the host) so
-`http://127.0.0.1:7811/mcp` works without widening `memd`'s bind address. For
-Open WebUI (`v0.6.31+`), add it under **Admin Panel → Settings → External
-Tools** as type **MCP (Streamable HTTP)**.
+**Dockerized frontends (e.g., Open WebUI):** See the dedicated
+[Open WebUI](#open-webui) section above for both shared internal Docker
+networking (preferred) and `network_mode: host` options.
 
 **Stdio-only MCP clients:** Use a local `mcp-remote` bridge with `--allow-http`
 for plaintext loopback (e.g., `mcp-remote@<pinned-version> http://127.0.0.1:7811/mcp --allow-http --header "Authorization: Bearer ..."`).

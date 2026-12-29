@@ -65,9 +65,11 @@ cli/
   memd_cli.py         host CLI (doctor, stats, search, get, list, history, restore, export, rpc; stdlib only)
 hooks/
   memd_hook.py        lifecycle hook script for Claude Code, Gemini CLI, and Codex CLI (stdlib only)
+integrations/
+  openwebui/          Open WebUI read/recall Filter Function (memd_filter.py)
 tests/                unit test suite (pytest, no DB or model required)
 docs/
-  clients.md          client reference: Claude Code, Gemini, Codex/ChatGPT, Ollama, and RPC scripts
+  clients.md          client reference: Claude Code, Gemini, Codex/ChatGPT, Open WebUI, Ollama, and RPC scripts
   claude-code.md      step-by-step Claude Code setup guide
   reference.md        MCP tool signatures, RPC API, fetch policy, and DB schema
 Dockerfile            memd image
@@ -154,7 +156,8 @@ See [docs/clients.md](docs/clients.md) for client setup instructions, including:
   [docs/claude-code.md](docs/claude-code.md))
 - **Gemini CLI & Antigravity** (plus optional `--client gemini` hooks)
 - **OpenAI Codex CLI & ChatGPT** (plus optional `--client codex` hooks)
-- **Ollama & local model frontends** (Open WebUI, Cline, Continue, Goose, OpenCode, Cursor)
+- **Open WebUI** (native MCP Streamable HTTP tools + read/recall Filter Function with per-model/chat-tag scope overrides)
+- **Ollama & local model frontends** (Cline, Continue, Goose, OpenCode, Cursor)
 - **Custom `/api/rpc` scripts**
 
 ### 5. Allow internal hosts (optional)
@@ -294,6 +297,7 @@ memd reads its settings from the environment (`memd/config.py`):
 | `MEMD_DEDUP_THRESHOLD` | `0.95` | Similarity above which `memd_save` refuses a near-duplicate |
 | `MEMD_MAX_CHUNKS`, `MEMD_MAX_TEXT_BYTES` | `400`, `1000000` | Per-document limits |
 | `MEMD_CRAWL_DEPTH`, `MEMD_CRAWL_MAX_PAGES` | `1`, `25` | Sub-page crawl defaults |
+| `MEMD_EXTRA_ALLOWED_HOSTS` | empty | Optional comma-separated extra `Host` patterns for `/mcp` (e.g. `memd-internal:*` for trusted internal Docker clients such as Open WebUI) |
 
 memd-fetch reads `MEMD_FETCH_POLICY` (default `/etc/memd-fetch/fetch.yaml`) and `MEMD_FETCH_PORT` (default `8080`).
 
@@ -328,7 +332,9 @@ JSON logs.
 
 - `401 unauthorized`: the token in the client doesn't match `secrets/api_token`.
 - `421` / `Invalid Host header`: the MCP endpoint accepts only `127.0.0.1`,
-  `localhost` and `[::1]` (DNS-rebinding protection).
+  `localhost` and `[::1]` by default (DNS-rebinding protection). For trusted
+  internal Docker clients (e.g. Open WebUI), set opt-in
+  `MEMD_EXTRA_ALLOWED_HOSTS` (e.g. `memd-internal:*`).
 - An ingest returns `blocked_address` / `blocked_host`: the target resolves to
   a private or internal address. Add it to `allow_hosts` in `fetch.yaml`.
 - memd stays `starting`: the first start loads the model and runs migrations,

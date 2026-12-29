@@ -45,6 +45,9 @@ services:
       # Memory stays at 0.68 because useful matches score ~0.69 (0.72 dropped them).
       MEMD_HOOK_MIN_SIM_MEMORY: "0.68"
       MEMD_HOOK_MIN_SIM_DOC: "0.78"
+      # Optional: allow additional Host headers on /mcp for trusted internal Docker clients (e.g. Open WebUI).
+      # Keep DNS-rebinding protection enabled and never attach untrusted containers to the same network.
+      # MEMD_EXTRA_ALLOWED_HOSTS: "memd-internal:*"
     volumes:
       - ${MEMD_HOST_TRANSCRIPTS_DIR:-${HOME}/.claude/projects}:/transcripts:ro
       # Optional read-only local docs mount for memd_ingest_local (uncomment after creating the host directory):
@@ -57,6 +60,9 @@ services:
       egress: {}
       ui-net:
         aliases: [memd-internal]
+      # Optional dedicated internal network for trusted external clients (e.g. Open WebUI):
+      # memd-clients:
+      #   aliases: [memd-internal]
     depends_on:
       memd-db: { condition: service_healthy }
       memd-fetch: { condition: service_healthy }
@@ -124,4 +130,5 @@ networks:
   db-net: { internal: true }
   fetch-net: { internal: true }
   ui-net: { internal: true }
+  # memd-clients: { external: true }   # created with: docker network create --internal memd-clients
   egress: {}

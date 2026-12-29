@@ -4,7 +4,8 @@ Instructions for coding agents working in this repository.
 
 `memd` is a local-only memory service for Claude Code and other MCP/RPC clients:
 an MCP server (`memd/`), a URL fetcher (`memd_fetch/`), an optional read/audit
-web UI (`memd_ui/`), a hook script (`hooks/memd_hook.py`), a host CLI
+web UI (`memd_ui/`), a hook script (`hooks/memd_hook.py`), an Open WebUI filter
+(`integrations/openwebui/memd_filter.py`), a host CLI
 (`cli/memd_cli.py`), and pgvector storage,
 run with Docker Compose from `/opt/memd`. See [README.md](README.md) for
 architecture and installation, [docs/claude-code.md](docs/claude-code.md) for
