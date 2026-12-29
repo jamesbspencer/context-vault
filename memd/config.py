@@ -54,6 +54,9 @@ class Settings:
     # most sub-pages one ingest may add.
     crawl_depth: int = 1
     crawl_max_pages: int = 25
+    # Read-only local document mount for memd_ingest_local.
+    docs_dir: str = "/docs"
+    local_max_files: int = 100
 
     @property
     def dsn(self) -> str:
@@ -79,6 +82,8 @@ def load() -> Settings:
         model_dir=os.environ.get("MEMD_MODEL_DIR") or None,
         host_transcripts_dir=os.environ.get("MEMD_HOST_TRANSCRIPTS_DIR", ""),
         transcripts_dir=os.environ.get("MEMD_TRANSCRIPTS_DIR", "/transcripts"),
+        docs_dir=os.environ.get("MEMD_DOCS_DIR") or "/docs",
+        local_max_files=_int("MEMD_LOCAL_MAX_FILES", 100),
         hook_min_sim_memory=_float("MEMD_HOOK_MIN_SIM_MEMORY", 0.65),
         hook_min_sim_doc=_float("MEMD_HOOK_MIN_SIM_DOC", 0.70),
         dedup_threshold=_float("MEMD_DEDUP_THRESHOLD", 0.95),

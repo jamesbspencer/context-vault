@@ -4,6 +4,12 @@ Notable changes to `memd` (`context-vault`).
 
 ## Unreleased
 
+- **Local read-only document ingestion (`memd/local_docs.py`, `memd/config.py`, `memd/service.py`, `memd/server.py`, `tests/test_local_docs.py`)**:
+  - Added `memd_ingest_local` MCP tool and `ingest_local` RPC op to ingest UTF-8 text/markup files (`.md`, `.markdown`, `.txt`, `.rst`, `.adoc`) from a read-only mount (`MEMD_DOCS_DIR`, default `/docs`), storing canonical `local://<rel_posix_path>` URIs in the existing `documents`/`chunks` tables with no schema migration.
+  - Enforced mount-root containment in `memd/local_docs.py`: rejects absolute paths, `..` traversal, backslashes, NUL bytes, hidden dotfiles/dotdirs, symlinks (`O_NOFOLLOW`), binary/non-UTF-8 files, and oversized files; directory walks skip symlinks and dotfiles and isolate per-file failures.
+  - Routed all local content through `chunker.clean`, `guard.redact` (text and title), and `ingest.wrap_untrusted`; added optional commented `/docs:ro` mount template in `deploy/compose.yaml` and `MEMD_LOCAL_MAX_FILES` (default `100`, max `500`).
+  - Added unit tests in `tests/test_local_docs.py` and updated `tests/test_mcp_annotations.py` (16 tools).
+
 - **Gemini CLI & Codex CLI hook adapters (`hooks/memd_hook.py`, `docs/clients.md`, `tests/test_hook.py`)**:
   - Added optional `--client {claude,gemini,codex}` flag (default `claude`) to `hooks/memd_hook.py`, keeping Claude Code invocations backwards-compatible and rejecting duplicate `--client` flags.
   - Mapped `prompt` to `BeforeAgent` for Gemini CLI and `UserPromptSubmit` for Codex CLI (both using `SessionStart` for `session-start`), reusing `/api/rpc` (`hook_session_start`, `hook_prompt`) with no server or migration changes.

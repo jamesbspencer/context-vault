@@ -18,8 +18,8 @@ with unset flags explicitly `false`): read-only lookup tools (`memd_search`, `me
 `idempotentHint=true`; `memd_forget`, `memd_doc_forget`, and `memd_review_inbox`
 (which can irreversibly drop parked sessions via `dismiss_unreadable=true`) set
 `destructiveHint=true`; `memd_update` and `memd_move` keep `destructiveHint=false` because
-prior versions are preserved in `memory_history` (content changes are reversible via `restore`, and moves/renames are reversible via `memd_move`); and `memd_ingest_url` sets
-`openWorldHint=true`.
+prior versions are preserved in `memory_history` (content changes are reversible via `restore`, and moves/renames are reversible via `memd_move`); and `memd_ingest_url` sets `openWorldHint=true` (`memd_ingest_local` is local-only,
+so all four hint booleans remain `false`).
 
 `MemoryType` is one of `user`, `feedback`, `project`, or `reference`.
 `scope` is either `global` or `project:<key>` (matching `^project:[A-Za-z0-9._-]{1,200}$`).
@@ -28,7 +28,7 @@ prior versions are preserved in `memory_history` (content changes are reversible
 
 | Tool | Parameters | Description |
 |------|------------|-------------|
-| `memd_search` | `query: str`, `scope?: str`, `type?: MemoryType`, `k: int = 5` (clamped `1..25`), `tags?: list[str]`, `tag_mode: "any" \| "all" = "any"`, `since?: str`, `until?: str`, `include_expired: bool = False` | Hybrid full-text + semantic search (RRF) over memories and ingested document chunks (`type`, `tags`, `since`, or `until` restricts search to memories only; `tag_mode="any"` is OR, `"all"` is AND). `tags` filters are normalized to lowercase kebab-case (document tags from `memd_ingest_url` are stored verbatim). `scope`: `project:<key>` searches global + that project; `global` searches global only; omitted searches all scopes. `since`/`until` accept ISO-8601 timestamps with timezone and filter `updated_at` on memories. Active memories past `expires_at` are hidden unless `include_expired=true`; memory results include `expires_at` when set (omitted when unset). |
+| `memd_search` | `query: str`, `scope?: str`, `type?: MemoryType`, `k: int = 5` (clamped `1..25`), `tags?: list[str]`, `tag_mode: "any" \| "all" = "any"`, `since?: str`, `until?: str`, `include_expired: bool = False` | Hybrid full-text + semantic search (RRF) over memories and ingested document chunks (`type`, `tags`, `since`, or `until` restricts search to memories only; `tag_mode="any"` is OR, `"all"` is AND). `tags` filters are normalized to lowercase kebab-case (document tags from `memd_ingest_url` and `memd_ingest_local` are stored verbatim). `scope`: `project:<key>` searches global + that project; `global` searches global only; omitted searches all scopes. `since`/`until` accept ISO-8601 timestamps with timezone and filter `updated_at` on memories. Active memories past `expires_at` are hidden unless `include_expired=true`; memory results include `expires_at` when set (omitted when unset). |
 | `memd_get` | `name: str`, `scope?: str` | Return full memory body, metadata (including `expires_at` when set), `[[name]]` links, and lineage (`supersedes` / `superseded_by` when present). Pass `scope` if the name exists in multiple scopes. |
 | `memd_save` | `name: str`, `type: MemoryType`, `description: str`, `body: str`, `scope: str`, `tags?: list[str]`, `expires_at?: str`, `supersedes?: str`, `force: bool = False` | Create a memory (`name` is slugified to kebab-case `^[a-z0-9][a-z0-9-]{0,99}$`; `tags` are normalized to unique lowercase kebab-case slugs, max 32). Optional `expires_at` (ISO-8601 with timezone; past timestamps are allowed with a non-blocking `warning`) hides the memory from default search/recall after expiry; optional `supersedes` accepts a memory name (same scope or `global`) or `scope/name`. Records advisory `source` from `X-Memd-Client` header → MCP `clientInfo.name` → `"mcp"` (normalized to a lowercase slug, max 64 chars). Refuses text matching `memd/guard.py` and near-duplicates above `MEMD_DEDUP_THRESHOLD` unless `force=true`. Memories over `480` estimated tokens are split into child chunks in `memory_chunks` for full search recall and return `chunks` plus a non-blocking `warning`. |
 | `memd_update` | `name: str`, `reason: str`, `scope?: str`, `description?: str`, `body?: str`, `type?: MemoryType`, `status?: "active"`, `tags?: list[str]`, `expires_at?: str`, `supersedes?: str` | Update given fields and snapshot the previous version in `memory_history`. `tags` replaces the list when provided (pass `[]` to clear); omit to keep existing tags. `expires_at` and `supersedes` accept `""` to clear (omit to keep existing); past `expires_at` emits a non-blocking `warning`, and self-supersede is refused. `status="active"` revives an archived memory; use `memd_forget` to archive. Memories over `480` estimated tokens are re-chunked in `memory_chunks` and return `chunks` plus a non-blocking `warning`. |
@@ -52,6 +52,7 @@ All returned document text is redacted via `memd/guard.py` and wrapped in
 | Tool | Parameters | Description |
 |------|------------|-------------|
 | `memd_ingest_url` | `url: str`, `scope: str = "global"`, `tags?: list[str]`, `note?: str`, `refresh: bool = False`, `follow: bool = True`, `max_pages?: int`, `depth?: int` | Fetch a web page or PDF via `memd-fetch`, chunk and embed it. With `follow=true`, crawls same-host sub-pages (default `depth=1`, `max_pages=25`; max `depth=3`, `max_pages=500`). |
+| `memd_ingest_local` | `path: str = ""`, `scope: str = "global"`, `tags?: list[str]`, `note?: str`, `refresh: bool = False`, `recursive: bool = True`, `max_files?: int` | Ingest UTF-8 text/markup files (`.md`, `.markdown`, `.txt`, `.rst`, `.adoc`) from `MEMD_DOCS_DIR` (default `/docs`, read-only mount), stored under `local://<rel_posix_path>`. Refuses traversal, hidden dotfiles/dotdirs, and symlinks; `max_files` defaults to `MEMD_LOCAL_MAX_FILES` (`100`, clamped `1..500`). |
 | `memd_doc_search` | `query: str`, `scope?: str`, `k: int = 5` (clamped `1..25`) | Search ingested document chunks only. |
 | `memd_doc_get` | `document_id: str`, `chunks?: list[int]` | Return document metadata and requested chunk indices (pass `chunks=[]` for metadata only, or omit for all chunks). |
 | `memd_doc_list` | `scope?: str`, `tag?: str` | List active ingested documents. |
@@ -75,7 +76,7 @@ Every endpoint except `GET /healthz` requires `Authorization: Bearer <token>`.
 
 `save`, `get`, `update`, `move`, `forget`, `list`, `history`, `restore`, `search`,
 `hook_session_start`, `hook_prompt`, `inbox_add`, `inbox_review`, `inbox_done`,
-`ingest_url`, `doc_search`, `doc_get`, `doc_list`, `doc_forget`, `dream_report`,
+`ingest_url`, `ingest_local`, `doc_search`, `doc_get`, `doc_list`, `doc_forget`, `dream_report`,
 `backfill_memory_chunks`, `stats`.
 
 Note that `history`, `restore`, `hook_session_start`, `hook_prompt`, `inbox_add`,

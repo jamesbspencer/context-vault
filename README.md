@@ -3,14 +3,15 @@
 A local-only memory service for AI coding assistants—built for Claude Code and
 usable from any MCP Streamable HTTP or JSON-RPC client (Gemini CLI, Antigravity,
 Codex CLI, Ollama frontends, custom scripts, etc.). `memd` is an MCP server,
-running in Docker, that stores memories and ingested web documents in PostgreSQL
+running in Docker, that stores memories and ingested documents (web and local) in PostgreSQL
 with pgvector, so the same memory is available from every project and client.
 
 - **Memories**: short typed facts (`user`, `feedback`, `project`, `reference`),
   scoped `global` or `project:<key>`. They're versioned, linked with `[[name]]`,
   deduplicated by similarity, and archived (soft-deleted) rather than removed.
-- **Documents**: web pages and PDFs fetched by URL, including their sub-pages,
-  then chunked, embedded and searchable. Fetched content is treated as untrusted
+- **Documents**: web pages and PDFs fetched by URL (including their sub-pages),
+  or local UTF-8 text/markup files from an optional read-only mount (`/docs:ro`),
+  then chunked, embedded and searchable. Ingested content is treated as untrusted
   and wrapped as such when it's returned to the model.
 - **Search**: hybrid keyword (Postgres full-text) and semantic (bge-small
   embeddings) search, merged with reciprocal-rank fusion.
@@ -122,7 +123,8 @@ printf 'MEMD_UID=%s\nMEMD_GID=%s\n' "$(id -u)" "$(id -g)" > /opt/memd/.env
 
 Optional `.env` settings: `MEMD_IMAGE_PREFIX` (registry prefix ending in `/`,
 e.g. `ghcr.io/<owner>/`, default empty for local builds), `MEMD_TAG` (image tag,
-default `latest`), and `MEMD_HOST_TRANSCRIPTS_DIR` (default `$HOME/.claude/projects`).
+default `latest`), `MEMD_HOST_TRANSCRIPTS_DIR` (default `$HOME/.claude/projects`),
+and `MEMD_HOST_DOCS_DIR` (optional, default `./docs` when enabling the `/docs:ro` mount).
 
 ### 3. Start the stack
 
@@ -173,7 +175,7 @@ parameters, RPC ops, `memd-fetch` policy options, and database schema.
 | `memd_search`, `memd_get`, `memd_list`, `memd_dream_report` | Find, read, and audit memories (`memd_dream_report` scans for near-duplicates, broken `[[links]]`, expired/expiring items, oversized memories, and stale facts; search also covers document chunks and supports `since`/`until`/`include_expired`) |
 | `memd_save`, `memd_update`, `memd_move`, `memd_forget` | Create, edit (with history; `status=active` revives an archived one), move/rename in place (preserving id, history, and in-scope backlink edges), and archive memories (optional `expires_at` and `supersedes` lineage) |
 | `memd_review_inbox`, `memd_inbox_done` | Review queued session transcripts. Transcripts memd can't read are parked with the error, not dropped; `memd_review_inbox(retry_unreadable=true)` requeues them after a fix and `dismiss_unreadable=true` drops them |
-| `memd_ingest_url` | Ingest a page or PDF and its sub-pages |
+| `memd_ingest_url`, `memd_ingest_local` | Ingest a web page/PDF and its sub-pages, or local UTF-8 text/markup files from the optional read-only `/docs:ro` mount |
 | `memd_doc_search`, `memd_doc_get`, `memd_doc_list`, `memd_doc_forget` | Work with ingested documents |
 
 ### Prompts
@@ -227,9 +229,9 @@ token path with `MEMD_RPC_URL` and `MEMD_TOKEN_FILE`.
 
 `POST /api/rpc` with `{"op": "<op>", "args": {...}}` and the same Bearer token
 exposes the service directly, for hooks and scripts. Ops: `save`, `get`,
-`update`, `move`, `forget`, `list`, `history`, `restore`, `search`, `ingest_url`,
+`update`, `move`, `forget`, `list`, `history`, `restore`, `search`, `ingest_url`, `ingest_local`,
 `doc_search`, `doc_get`, `doc_list`, `doc_forget`, `inbox_add`,
-`inbox_review`, `inbox_done`, `hook_session_start`, `hook_prompt`, `dream_report`, `stats`.
+`inbox_review`, `inbox_done`, `hook_session_start`, `hook_prompt`, `dream_report`, `backfill_memory_chunks`, `stats`.
 
 ```bash
 curl -s -X POST http://127.0.0.1:7811/api/rpc \
@@ -262,6 +264,7 @@ memd reads its settings from the environment (`memd/config.py`):
 | `MEMD_EMBEDDER` | `fastembed` | `fake` gives deterministic vectors for tests |
 | `MEMD_TRANSCRIPTS_DIR` | `/transcripts` | Container path where Claude Code transcripts are mounted |
 | `MEMD_HOST_TRANSCRIPTS_DIR` | none (`$HOME/.claude/projects` in compose) | Host path prefix rewritten to `MEMD_TRANSCRIPTS_DIR` when reading queued transcripts |
+| `MEMD_DOCS_DIR`, `MEMD_LOCAL_MAX_FILES` | `/docs`, `100` | Read-only local documents mount path for `memd_ingest_local` and default directory scan limit (max `500`) |
 | `MEMD_HOOK_MIN_SIM_MEMORY` / `_DOC` | `0.65` / `0.70` (`0.68` / `0.78` in compose) | Similarity thresholds for prompt-hook recall |
 | `MEMD_DEDUP_THRESHOLD` | `0.95` | Similarity above which `memd_save` refuses a near-duplicate |
 | `MEMD_MAX_CHUNKS`, `MEMD_MAX_TEXT_BYTES` | `400`, `1000000` | Per-document limits |
