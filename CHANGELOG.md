@@ -6,7 +6,7 @@ Notable changes to `memd` (`context-vault`).
 
 - **Open WebUI integration (`integrations/openwebui/memd_filter.py`, `memd/config.py`, `memd/server.py`, `deploy/compose.yaml`, `docs/clients.md`, `tests/test_openwebui_filter.py`)**:
   - Added opt-in `MEMD_EXTRA_ALLOWED_HOSTS` (validated comma-separated `Host` patterns, bare wildcards/schemes/paths/control chars rejected) to `memd/config.py` and `memd/server.py` so trusted internal Docker clients (e.g., `memd-internal:*`) can reach `/mcp` while keeping DNS-rebinding protection and loopback `allowed_origins` enabled.
-  - Added strictly read/recall Open WebUI Filter Function (`integrations/openwebui/memd_filter.py`) injecting `<memd-context>` on first turn and `<memd-recall>` on follow-up turns via `/api/rpc` (defaulting to shared internal Docker network `http://memd-internal:7811/api/rpc`, also supporting host-mode `http://127.0.0.1:7811/api/rpc`).
+  - Added strictly read/recall Open WebUI Filter Function (`integrations/openwebui/memd_filter.py`) injecting `<memd-context>` (`session_start_every_turn=True` by default) and `<memd-recall>` (`dedup_per_session=False` by default so ephemeral Open WebUI injections are not dropped on turn 2+) via `/api/rpc` (defaulting to shared internal Docker network `http://memd-internal:7811/api/rpc`, also supporting host-mode `http://127.0.0.1:7811/api/rpc`).
   - Added validated scope override precedence: chat tags (`memd:scope:<scope>` / `memd:<project-key>`) → `model_scopes` Valve (JSON or `model=scope` pairs) → model metadata tags → `default_scope`.
   - Documented both networking options, MCP Streamable HTTP setup, Filter Function Valves, and troubleshooting in `docs/clients.md`, and added unit tests in `tests/test_openwebui_filter.py`.
 

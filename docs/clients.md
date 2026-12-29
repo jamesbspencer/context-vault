@@ -222,9 +222,9 @@ Open WebUI (`v0.6.31+`) integrates with `memd` in two complementary ways:
 1. **MCP Streamable HTTP (`/mcp`)** — gives models explicit access to all
    16 `memd_*` tools (`memd_search`, `memd_save`, `memd_update`, `memd_doc_*`, etc.).
 2. **Read/Recall Filter Function (`integrations/openwebui/memd_filter.py`)** —
-   automatically injects `<memd-context>` on the first user turn and
-   `<memd-recall>` on subsequent turns via `/api/rpc`, with per-model and
-   chat-tag scope overrides.
+   automatically injects `<memd-context>` and `<memd-recall>` via `/api/rpc`
+   on every qualifying user turn (both configurable via Valves) with per-model
+   and chat-tag scope overrides.
 
 ### Networking options
 
@@ -288,8 +288,10 @@ Key Valves:
 | `api_token` / `token_file` | `""` | Bearer token; when empty, falls back to `MEMD_API_TOKEN`, `MEMD_API_TOKEN_FILE`, `MEMD_TOKEN_FILE`, `/run/secrets/api_token`, or `/opt/memd/secrets/api_token` (token files must be regular, non-symlink files <= 4 KiB) |
 | `default_scope` | `global` | Fallback scope (`global` or `project:<key>`) |
 | `model_scopes` | `""` | Per-model overrides as JSON or `model=scope` pairs (e.g. `qwen3-coder=project:context-vault, llama3.2=global`) |
-| `inject_session_start` | `true` | Inject `<memd-context>` on the first user turn of a chat |
+| `inject_session_start` | `true` | Inject `<memd-context>` (global/project memory index) into requests |
+| `session_start_every_turn` | `true` | Re-inject `<memd-context>` on every user turn (recommended because Open WebUI filter injections are ephemeral); when `false`, inject only on turn 1 |
 | `inject_prompt_recall` | `true` | Inject `<memd-recall>` on user turns (>= 15 chars, excluding `/`-prefixed commands) |
+| `dedup_per_session` | `false` | Pass `chat_id` as `session_id` to suppress repeat recalls within a chat; keep `false` for Open WebUI because injected system blocks are not saved in chat history |
 | `timeout_seconds` | `3.0` | Per-request timeout (max `15.0` s) |
 | `client_name` | `open-webui` | Value sent in `X-Memd-Client` |
 
