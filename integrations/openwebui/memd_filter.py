@@ -2,7 +2,7 @@
 title: memd Memory Filter (Read/Recall)
 author: memd (context-vault)
 description: Injects <memd-context> and <memd-recall> per turn (configurable) from memd's /api/rpc. Strictly read/recall, fail-open, with per-model and chat-tag scope overrides.
-version: 0.1.0
+version: 0.1.2
 requirements: pydantic
 """
 
@@ -377,7 +377,8 @@ class Filter:
             default="",
             description=(
                 "Bearer token for memd. Leave blank to read MEMD_API_TOKEN env var or "
-                "MEMD_API_TOKEN_FILE / MEMD_TOKEN_FILE (/run/secrets/api_token, /opt/memd/secrets/api_token)."
+                "MEMD_API_TOKEN_FILE / MEMD_TOKEN_FILE (/run/secrets/api_token, or "
+                "<compose-dir>/secrets/api_token such as /opt/memd/secrets/api_token)."
             ),
         )
         token_file: str = Field(
