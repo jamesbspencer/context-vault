@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Optional extra image tag (e.g. v0.1.0; 'latest' is controlled by publish_latest on main)"
+        description: "Optional extra image tag (e.g. v0.1.3; 'latest' is controlled by publish_latest on main)"
         required: false
         default: ""
         type: string
@@ -12,6 +12,11 @@ on:
         description: "Also tag and push :latest (only applied when dispatched from main)"
         required: false
         default: true
+        type: boolean
+      create_release:
+        description: "Create a GitHub Release for tag after publishing (requires tag and main branch)"
+        required: false
+        default: false
         type: boolean
 
 permissions: {}
@@ -22,10 +27,71 @@ concurrency:
 
 env:
   REGISTRY: ghcr.io
+  SHORT_SHA_LEN: "7"
 
 jobs:
+  preflight:
+    name: Validate Inputs
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.validate.outputs.tag }}
+    steps:
+      - name: Validate inputs and release target
+        id: validate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          CUSTOM_TAG: ${{ inputs.tag }}
+          PUBLISH_LATEST: ${{ inputs.publish_latest }}
+          CREATE_RELEASE: ${{ inputs.create_release }}
+          REF_NAME: ${{ github.ref }}
+        run: |
+          if [[ -n "$CUSTOM_TAG" ]]; then
+            if [[ "${CUSTOM_TAG,,}" == "latest" ]]; then
+              echo "::error::Use the publish_latest input on main instead of passing tag=latest."
+              exit 1
+            fi
+            if [[ ! "$CUSTOM_TAG" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$ ]]; then
+              echo "::error::Invalid Docker tag format: must match ^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$"
+              exit 1
+            fi
+          fi
+          if [[ "$CREATE_RELEASE" == "true" ]]; then
+            if [[ "$REF_NAME" != "refs/heads/main" ]]; then
+              echo "::error::create_release requires dispatching from main (got ${REF_NAME})."
+              exit 1
+            fi
+            if [[ -z "$CUSTOM_TAG" ]]; then
+              echo "::error::create_release requires a non-empty tag input (e.g. v0.1.3)."
+              exit 1
+            fi
+            if [[ "$CUSTOM_TAG" == *".."* || "$CUSTOM_TAG" == *"." || "$CUSTOM_TAG" == *".lock" ]]; then
+              echo "::error::Invalid Git tag name for release: ${CUSTOM_TAG}"
+              exit 1
+            fi
+            if gh release view "$CUSTOM_TAG" --repo "$REPO" >/dev/null 2>&1; then
+              echo "::error::GitHub Release '${CUSTOM_TAG}' already exists in ${REPO}."
+              exit 1
+            fi
+            if EXISTING_SHA="$(gh api "repos/${REPO}/git/ref/tags/${CUSTOM_TAG}" --jq '.object.sha' 2>/dev/null)"; then
+              if [[ "$EXISTING_SHA" != "$SHA" ]]; then
+                echo "::error::Git tag '${CUSTOM_TAG}' already exists pointing to ${EXISTING_SHA} (expected ${SHA})."
+                exit 1
+              fi
+            fi
+          fi
+          if [[ "$PUBLISH_LATEST" == "true" && "$REF_NAME" != "refs/heads/main" ]]; then
+            echo "::notice::Skipping :latest tag because workflow was dispatched from ${REF_NAME} (only main publishes :latest)."
+          fi
+          echo "tag=${CUSTOM_TAG}" >> "$GITHUB_OUTPUT"
+
   publish:
     name: Build & Publish (${{ matrix.image }})
+    needs: preflight
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
@@ -46,28 +112,6 @@ jobs:
             description: "Optional local-only read/audit web UI for memd"
 
     steps:
-      - name: Validate inputs
-        id: validate
-        env:
-          CUSTOM_TAG: ${{ inputs.tag }}
-          PUBLISH_LATEST: ${{ inputs.publish_latest }}
-          REF_NAME: ${{ github.ref }}
-        run: |
-          if [[ -n "$CUSTOM_TAG" ]]; then
-            if [[ "$CUSTOM_TAG" == "latest" ]]; then
-              echo "::error::Use the publish_latest input on main instead of passing tag=latest."
-              exit 1
-            fi
-            if [[ ! "$CUSTOM_TAG" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$ ]]; then
-              echo "::error::Invalid Docker tag format: must match ^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$"
-              exit 1
-            fi
-          fi
-          if [[ "$PUBLISH_LATEST" == "true" && "$REF_NAME" != "refs/heads/main" ]]; then
-            echo "::notice::Skipping :latest tag because workflow was dispatched from ${REF_NAME} (only main publishes :latest)."
-          fi
-          echo "tag=${CUSTOM_TAG}" >> "$GITHUB_OUTPUT"
-
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -85,6 +129,8 @@ jobs:
 
       - name: Extract Docker metadata
         id: meta
+        env:
+          DOCKER_METADATA_SHORT_SHA_LENGTH: ${{ env.SHORT_SHA_LEN }}
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.REGISTRY }}/${{ github.repository_owner }}/${{ matrix.image }}
@@ -92,7 +138,7 @@ jobs:
             latest=false
           tags: |
             type=sha,prefix=sha-
-            type=raw,value=${{ steps.validate.outputs.tag }},enable=${{ steps.validate.outputs.tag != '' }}
+            type=raw,value=${{ needs.preflight.outputs.tag }},enable=${{ needs.preflight.outputs.tag != '' }}
             type=raw,value=latest,enable=${{ inputs.publish_latest && github.ref == 'refs/heads/main' }}
           labels: |
             org.opencontainers.image.title=${{ matrix.image }}
@@ -130,3 +176,79 @@ jobs:
               fi
             done <<< "$IMAGE_TAGS"
           } >> "$GITHUB_STEP_SUMMARY"
+
+  release:
+    name: Create GitHub Release
+    needs: publish
+    if: needs.publish.result == 'success' && inputs.create_release && inputs.tag != '' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Create release for published images
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          OWNER: ${{ github.repository_owner }}
+          REPO: ${{ github.repository }}
+          SERVER_URL: ${{ github.server_url }}
+          SHA: ${{ github.sha }}
+          SHORT_SHA_LEN: ${{ env.SHORT_SHA_LEN }}
+          RUN_ID: ${{ github.run_id }}
+          PUBLISH_LATEST: ${{ inputs.publish_latest }}
+          REGISTRY: ${{ env.REGISTRY }}
+        run: |
+          if [[ ! "$TAG" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$ || "$TAG" == *".."* || "$TAG" == *"." || "$TAG" == *".lock" ]]; then
+            echo "::error::Invalid release tag: ${TAG}"
+            exit 1
+          fi
+          SHORT_SHA="${SHA:0:${SHORT_SHA_LEN}}"
+          OWNER_LOWER="${OWNER,,}"
+          EXTRA_TAGS="\`:sha-${SHORT_SHA}\`"
+          if [[ "$PUBLISH_LATEST" == "true" ]]; then
+            EXTRA_TAGS="\`:sha-${SHORT_SHA}\`, \`:latest\`"
+          fi
+
+          RUN_URL="${SERVER_URL}/${REPO}/actions/runs/${RUN_ID}"
+          NOTES="$(cat <<EOF
+          ## Container Images (GHCR)
+
+          Built from commit \`${SHORT_SHA}\` via [Publish Containers to GHCR run \`${RUN_ID}\`](${RUN_URL}):
+
+          - \`${REGISTRY}/${OWNER_LOWER}/memd:${TAG}\` (also ${EXTRA_TAGS})
+          - \`${REGISTRY}/${OWNER_LOWER}/memd-fetch:${TAG}\` (also ${EXTRA_TAGS})
+          - \`${REGISTRY}/${OWNER_LOWER}/memd-ui:${TAG}\` (also ${EXTRA_TAGS})
+
+          ### Pull with Docker Compose
+
+          Set in \`/opt/memd/.env\`:
+          \`\`\`dotenv
+          MEMD_IMAGE_PREFIX=${REGISTRY}/${OWNER_LOWER}/
+          MEMD_TAG=${TAG}
+          \`\`\`
+
+          Then pull and start:
+          \`\`\`bash
+          docker compose pull
+          docker compose --profile ui pull memd-ui   # optional read/audit web UI
+          docker compose up -d                      # add --profile ui if using memd-ui
+          \`\`\`
+          EOF
+          )"
+
+          ARGS=(
+            "$TAG"
+            --repo "$REPO"
+            --target "$SHA"
+            --title "$TAG"
+            --generate-notes
+            --notes "$NOTES"
+          )
+          if [[ "$PUBLISH_LATEST" == "true" ]]; then
+            ARGS+=(--latest)
+          else
+            ARGS+=(--latest=false)
+          fi
+
+          gh release create "${ARGS[@]}"

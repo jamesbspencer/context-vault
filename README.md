@@ -107,7 +107,9 @@ The memd build downloads the embedding model (`BAAI/bge-small-en-v1.5`, about
 Alternatively, you can trigger the manual **Publish Containers to GHCR** workflow
 (`.github/workflows/publish.yml`) to build `linux/amd64` images at
 `ghcr.io/<owner>/memd`, `ghcr.io/<owner>/memd-fetch`, and
-`ghcr.io/<owner>/memd-ui`, then set `MEMD_IMAGE_PREFIX=ghcr.io/<owner>/` in
+`ghcr.io/<owner>/memd-ui` (and optionally create a matching GitHub Release via
+`create_release=true` on `main` with a `tag`), then set
+`MEMD_IMAGE_PREFIX=ghcr.io/<owner>/` (and optionally `MEMD_TAG=<tag>`) in
 `/opt/memd/.env` and pull them with `docker compose pull` (add `--profile ui`
 to pull `memd-ui`).
 
