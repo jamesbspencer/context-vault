@@ -4,6 +4,9 @@ Notable changes to `memd` (`context-vault`).
 
 ## Unreleased
 
+- **`memd-fetch` custom CA bundle documentation (`docs/reference.md`, `fetch.yaml.example`)**:
+  - Documented the combined PEM `SSL_CERT_FILE` mount workaround for trusting local/private-CA or self-signed certificates on allowlisted internal HTTPS hosts without disabling public CA verification (#29).
+
 - **`memd-fetch` hardening (`memd_fetch/policy.py`, `memd_fetch/fetcher.py`, `tests/test_policy.py`, `tests/test_fetcher.py`)**:
   - Added `resolve_checked_all()` and multi-IP fallback in `GuardedBackend.connect_tcp()` (including `httpcore.ConnectTimeout`) with a shared per-hop connect deadline split across remaining validated IPs so unreachable dual-stack IPv6 `AAAA` records fall back cleanly to IPv4 without multiplying `connect_timeout` (#28).
   - Hardened `_parse_host_entry()` with strict ASCII port validation (`1..65535`), trailing-dot stripping on hostnames, strict IPv6 canonicalization (`IPv6Address.compressed`, rejecting trailing dots/whitespace/unclosed brackets), matching IPv6 canonicalization and empty-userinfo rejection in `check_url()`, and `dns_error` handling for malformed resolved IPs in `check_ip()` (#30).
