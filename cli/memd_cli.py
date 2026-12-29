@@ -261,6 +261,9 @@ def cmd_list(args: argparse.Namespace) -> int:
         payload["type"] = args.type
     if args.exact_scope:
         payload["exact_scope"] = True
+    if args.tags:
+        payload["tags"] = args.tags
+        payload["tag_mode"] = args.tag_mode
     rows = rpc_call("list", payload, timeout=args.timeout)
     if args.json:
         _print_json(rows)
@@ -279,6 +282,9 @@ def cmd_search(args: argparse.Namespace) -> int:
         payload["scope"] = args.scope
     if args.type:
         payload["type"] = args.type
+    if args.tags:
+        payload["tags"] = args.tags
+        payload["tag_mode"] = args.tag_mode
     hits = rpc_call("search", payload, timeout=args.timeout)
     if args.json:
         _print_json(hits)
@@ -304,6 +310,8 @@ def cmd_get(args: argparse.Namespace) -> int:
         return 0
     print(f"# {mem['name']} ({mem['scope']}, {mem['type']}, {mem['status']})")
     print(f"Description: {mem['description']}")
+    if mem.get("tags"):
+        print(f"Tags: {', '.join(mem['tags'])}")
     if mem.get("links_to"):
         print(f"Links to: {', '.join(mem['links_to'])}")
     if mem.get("linked_from"):
@@ -403,7 +411,7 @@ def render_markdown(mem: dict[str, Any]) -> str:
         val = mem.get(key)
         if val is not None:
             lines.append(f"{key}: {_yaml_scalar(val)}")
-    for list_key in ("links_to", "linked_from"):
+    for list_key in ("tags", "links_to", "linked_from"):
         items = mem.get(list_key) or []
         if items:
             lines.append(f"{list_key}:")
@@ -564,6 +572,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--type", choices=("user", "feedback", "project", "reference"), help="Filter by memory type")
     sp.add_argument("--status", default="active", choices=("active", "archived", "pending_review"))
     sp.add_argument("--exact-scope", action="store_true", help="Match only the given scope (do not include global)")
+    sp.add_argument("--tag", action="append", dest="tags", help="Filter by tag (repeatable)")
+    sp.add_argument("--tag-mode", choices=("any", "all"), default="any", help="Match any (OR) or all (AND) --tag values")
     sp.add_argument("--json", action="store_true", help="Output raw JSON")
     sp.set_defaults(func=cmd_list)
 
@@ -571,6 +581,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("query", help="Search query")
     sp.add_argument("--scope", help="Scope ('global' or 'project:<key>')")
     sp.add_argument("--type", choices=("user", "feedback", "project", "reference"), help="Filter memories by type")
+    sp.add_argument("--tag", action="append", dest="tags", help="Filter by tag (repeatable)")
+    sp.add_argument("--tag-mode", choices=("any", "all"), default="any", help="Match any (OR) or all (AND) --tag values")
     sp.add_argument("-k", type=int, default=5, help="Maximum results (1..25, default: 5)")
     sp.add_argument("--json", action="store_true", help="Output raw JSON")
     sp.set_defaults(func=cmd_search)

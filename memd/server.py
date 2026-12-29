@@ -27,6 +27,7 @@ from .service import Memd, MemdError
 log = logging.getLogger("memd")
 
 MemoryType = Literal["user", "feedback", "project", "reference"]
+TagMode = Literal["any", "all"]
 
 
 class _State:
@@ -75,12 +76,20 @@ def _ann(
 
 
 @mcp.tool(annotations=_ann("Search Memories & Documents", read_only=True, idempotent=True))
-async def memd_search(query: str, scope: str | None = None, type: MemoryType | None = None, k: int = 5) -> dict:
+async def memd_search(
+    query: str,
+    scope: str | None = None,
+    type: MemoryType | None = None,
+    k: int = 5,
+    tags: list[str] | None = None,
+    tag_mode: TagMode = "any",
+) -> dict:
     """Hybrid (keyword + semantic) search over memories and ingested document chunks.
 
     scope: 'project:<key>' searches global + that project; 'global' searches global only; omit for all scopes.
+    tags: optional list of tags to filter by (restricts search to memories). tag_mode: 'any' (OR) or 'all' (AND).
     """
-    return {"results": await _svc().search(query, scope=scope, type=type, k=k)}
+    return {"results": await _svc().search(query, scope=scope, type=type, k=k, tags=tags, tag_mode=tag_mode)}
 
 
 @mcp.tool(annotations=_ann("Get Memory", read_only=True, idempotent=True))
@@ -96,15 +105,19 @@ async def memd_save(
     description: str,
     body: str,
     scope: str,
+    tags: list[str] | None = None,
     force: bool = False,
     ctx: Context | None = None,
 ) -> dict:
     """Create a memory. name: short kebab-case slug. description: one line used for recall.
 
     body: the fact; for feedback/project add **Why:** and **How to apply:** lines; link related memories with [[name]].
+    tags: optional list of short tags (normalized to lowercase kebab-case).
     A near-duplicate is refused with the existing memory returned: update it instead, or force=true if truly different.
     """
-    return await _svc().save(name, type, description, body, scope, source=resolve_mcp_source(ctx), force=force)
+    return await _svc().save(
+        name, type, description, body, scope, source=resolve_mcp_source(ctx), force=force, tags=tags
+    )
 
 
 @mcp.tool(annotations=_ann("Update Memory"))
@@ -116,12 +129,16 @@ async def memd_update(
     body: str | None = None,
     type: MemoryType | None = None,
     status: Literal["active"] | None = None,
+    tags: list[str] | None = None,
 ) -> dict:
     """Edit a memory (only the fields given). The previous version is kept in history.
 
     status='active' revives an archived memory; archive with memd_forget.
+    tags replaces the tag list when given (pass [] to clear); omit to keep existing tags.
     """
-    return await _svc().update(name, scope, description=description, body=body, type=type, status=status, reason=reason)
+    return await _svc().update(
+        name, scope, description=description, body=body, type=type, status=status, tags=tags, reason=reason
+    )
 
 
 @mcp.tool(annotations=_ann("Forget Memory", destructive=True))
@@ -149,9 +166,17 @@ async def memd_move(
 
 
 @mcp.tool(annotations=_ann("List Memories", read_only=True, idempotent=True))
-async def memd_list(scope: str | None = None, type: MemoryType | None = None) -> dict:
-    """Compact index of active memories (name, type, description)."""
-    return {"memories": await _svc().list(scope=scope, type=type)}
+async def memd_list(
+    scope: str | None = None,
+    type: MemoryType | None = None,
+    tags: list[str] | None = None,
+    tag_mode: TagMode = "any",
+) -> dict:
+    """Compact index of active memories (name, type, description, tags).
+
+    tags: optional list of tags to filter by. tag_mode: 'any' (OR) or 'all' (AND).
+    """
+    return {"memories": await _svc().list(scope=scope, type=type, tags=tags, tag_mode=tag_mode)}
 
 
 @mcp.tool(annotations=_ann("Dream Report", read_only=True, idempotent=True))
