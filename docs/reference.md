@@ -30,8 +30,8 @@ prior versions are preserved in `memory_history` (content changes are reversible
 |------|------------|-------------|
 | `memd_search` | `query: str`, `scope?: str`, `type?: MemoryType`, `k: int = 5` (clamped `1..25`), `tags?: list[str]`, `tag_mode: "any" \| "all" = "any"` | Hybrid full-text + semantic search (RRF) over memories and ingested document chunks (`type` or `tags` restricts search to memories only when `kinds` is omitted; `tag_mode="any"` is OR, `"all"` is AND). `tags` filters are normalized to lowercase kebab-case (document tags from `memd_ingest_url` are stored verbatim). `project:<key>` searches global + that project; `global` searches global only; omitted searches all scopes. |
 | `memd_get` | `name: str`, `scope?: str` | Return full memory body, metadata, and `[[name]]` links. Pass `scope` if the name exists in multiple scopes. |
-| `memd_save` | `name: str`, `type: MemoryType`, `description: str`, `body: str`, `scope: str`, `tags?: list[str]`, `force: bool = False` | Create a memory (`name` is slugified to kebab-case `^[a-z0-9][a-z0-9-]{0,99}$`; `tags` are normalized to unique lowercase kebab-case slugs, max 32). Records advisory `source` from `X-Memd-Client` header → MCP `clientInfo.name` → `"mcp"` (normalized to a lowercase slug, max 64 chars). Refuses text matching `memd/guard.py` and near-duplicates above `MEMD_DEDUP_THRESHOLD` unless `force=true`. Includes a non-blocking `warning` when estimated tokens exceed `480` (`bge-small` 512-token window headroom). |
-| `memd_update` | `name: str`, `reason: str`, `scope?: str`, `description?: str`, `body?: str`, `type?: MemoryType`, `status?: "active"`, `tags?: list[str]` | Update given fields and snapshot the previous version in `memory_history`. `tags` replaces the list when provided (pass `[]` to clear); omit to keep existing tags. `status="active"` revives an archived memory; use `memd_forget` to archive. Includes a non-blocking `warning` when estimated tokens exceed `480`. |
+| `memd_save` | `name: str`, `type: MemoryType`, `description: str`, `body: str`, `scope: str`, `tags?: list[str]`, `force: bool = False` | Create a memory (`name` is slugified to kebab-case `^[a-z0-9][a-z0-9-]{0,99}$`; `tags` are normalized to unique lowercase kebab-case slugs, max 32). Records advisory `source` from `X-Memd-Client` header → MCP `clientInfo.name` → `"mcp"` (normalized to a lowercase slug, max 64 chars). Refuses text matching `memd/guard.py` and near-duplicates above `MEMD_DEDUP_THRESHOLD` unless `force=true`. Memories over `480` estimated tokens are split into child chunks in `memory_chunks` for full search recall and return `chunks` plus a non-blocking `warning`. |
+| `memd_update` | `name: str`, `reason: str`, `scope?: str`, `description?: str`, `body?: str`, `type?: MemoryType`, `status?: "active"`, `tags?: list[str]` | Update given fields and snapshot the previous version in `memory_history`. `tags` replaces the list when provided (pass `[]` to clear); omit to keep existing tags. `status="active"` revives an archived memory; use `memd_forget` to archive. Memories over `480` estimated tokens are re-chunked in `memory_chunks` and return `chunks` plus a non-blocking `warning`. |
 | `memd_move` | `name: str`, `reason: str`, `from_scope?: str`, `to_scope?: str`, `new_name?: str` | Atomically re-scope (`global` or `project:<key>`) and/or rename a memory's slug in place, preserving its `id`, `memory_history`, and in-scope `links`-table backlink edges while re-resolving outgoing links in the target scope and re-linking cross-scope referrers that lose visibility. Literal `[[old-name]]` text in other memories is not rewritten (`affected_backlinks` lists referrers to update). Snapshots prior `(scope, name)` in `memory_history` (revert a move/rename with `memd_move`; `restore` only restores content fields). Requires `to_scope`, `new_name`, or both. |
 | `memd_forget` | `name: str`, `reason: str`, `scope?: str` | Soft-delete (archive) a memory. Snapshot is kept in `memory_history`. |
 | `memd_list` | `scope?: str`, `type?: MemoryType`, `tags?: list[str]`, `tag_mode: "any" \| "all" = "any"` | Compact index of active memories (`name`, `type`, `description`, `tags`). Filter by `tags` with `tag_mode="any"` (OR) or `"all"` (AND). |
@@ -75,12 +75,14 @@ Every endpoint except `GET /healthz` requires `Authorization: Bearer <token>`.
 
 `save`, `get`, `update`, `move`, `forget`, `list`, `history`, `restore`, `search`,
 `hook_session_start`, `hook_prompt`, `inbox_add`, `inbox_review`, `inbox_done`,
-`ingest_url`, `doc_search`, `doc_get`, `doc_list`, `doc_forget`, `dream_report`, `stats`.
+`ingest_url`, `doc_search`, `doc_get`, `doc_list`, `doc_forget`, `dream_report`,
+`backfill_memory_chunks`, `stats`.
 
 Note that `history`, `restore`, `hook_session_start`, `hook_prompt`, `inbox_add`,
-and `stats` are exposed on `/api/rpc` (for hooks and administration; see
-[Host CLI](../README.md#host-cli) for `cli/memd_cli.py`) rather than as MCP
-tools.
+`backfill_memory_chunks` (optional `scope` arg; chunks pre-existing oversized
+active memories that have no `memory_chunks` rows yet), and `stats` are exposed
+on `/api/rpc` (for hooks and administration; see [Host CLI](../README.md#host-cli)
+for `cli/memd_cli.py`) rather than as MCP tools.
 
 ## `memd-fetch` API & Policy (`:8080`, internal only)
 
@@ -139,3 +141,4 @@ advisory lock and are recorded in `schema_migrations`.
 | `005_inbox_unreadable.sql` | Adds `unreadable_at` and `last_error` to `inbox` so unreadable transcripts are parked instead of dropped. |
 | `006_inbox_scope_unknown.sql` | Adds `scope_unknown` boolean to `inbox` so sessions whose git identity could not be resolved prompt for scope during `daydream`. |
 | `007_memory_tags.sql` | Adds `tags text[] NOT NULL DEFAULT '{}'` and GIN index `memories_tags_gin` to `memories` for `AND`/`OR` tag filtering. |
+| `008_memory_chunks.sql` | Adds `memory_chunks` (`vector(384)`, HNSW cosine index, generated `tsvector` + GIN index, `ON DELETE CASCADE`) for parent/child chunking of oversized memories. |

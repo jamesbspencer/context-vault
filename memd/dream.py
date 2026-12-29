@@ -65,11 +65,18 @@ def oversized_warning(
     description: str,
     body: str,
     token_limit: int = OVERSIZED_TOKENS,
+    chunks: int | None = None,
 ) -> str | None:
     """Return a non-blocking warning string if a memory exceeds the embedding window headroom."""
     tokens = memory_token_count(description, body)
     if tokens <= token_limit:
         return None
+    if chunks is not None:
+        noun = "chunk" if chunks == 1 else "chunks"
+        return (
+            f"memory is ~{tokens} estimated tokens (threshold {token_limit}, model window {EMBED_TOKEN_LIMIT}); "
+            f"indexed as {chunks} child {noun} for full search recall. Consider splitting into linked memories if easier to maintain."
+        )
     return (
         f"memory is ~{tokens} estimated tokens (threshold {token_limit}, model window {EMBED_TOKEN_LIMIT}); "
         "tail content is truncated for semantic search. Consider splitting into linked memories."
@@ -91,15 +98,16 @@ def find_oversized_memories(
         body = row.get("body") or ""
         tokens = memory_token_count(desc, body)
         if tokens > token_limit:
-            oversized.append(
-                {
-                    "name": row["name"],
-                    "scope": row["scope"],
-                    "type": row.get("type"),
-                    "description": desc,
-                    "estimated_tokens": tokens,
-                    "body_chars": len(body),
-                }
-            )
+            entry: dict[str, Any] = {
+                "name": row["name"],
+                "scope": row["scope"],
+                "type": row.get("type"),
+                "description": desc,
+                "estimated_tokens": tokens,
+                "body_chars": len(body),
+            }
+            if "nchunks" in row:
+                entry["chunks"] = int(row["nchunks"] or 0)
+            oversized.append(entry)
     oversized.sort(key=lambda item: (-item["estimated_tokens"], item["scope"], item["name"]))
     return oversized[:limit], len(oversized)

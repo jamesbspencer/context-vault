@@ -44,6 +44,7 @@ class Hit:
     score: float
     similarity: float
     row: dict[str, Any] = field(repr=False)
+    excerpt: str | None = None
 
 
 def boost(
