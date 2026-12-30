@@ -18,8 +18,7 @@ from .client import sanitize_source
 from .config import Settings
 from .embed import Embedder
 from .errors import MemdError
-from .search import CANDIDATES, SIM_WEIGHT, Hit, boost, rrf, scope_filter, tsquery_from
-from .store import MEMORY_COLS as _MEMORY_COLS
+from .search import Hit, scope_filter
 from .store import MemoryStore, PostgresStore
 from .validation import (
     DOC_STATUSES,
@@ -39,7 +38,6 @@ from .validation import clamp_int as _clamp_int
 from .validation import combine_warnings as _combine_warnings
 from .validation import iso as _iso
 from .validation import memory_out as _memory_out
-from .validation import not_expired_sql as _not_expired_sql
 from .validation import parse_date_range as _parse_date_range
 from .validation import past_expiry_warning as _past_expiry_warning
 from .validation import tag_filter as _tag_filter
@@ -51,12 +49,6 @@ CRAWL_CONCURRENCY = 4  # sub-pages fetched and embedded at once
 
 def _vec(v: list[float]) -> np.ndarray:
     return np.asarray(v, dtype=np.float32)
-
-
-_MEMORY_COLS_M = (
-    "m.id, m.name, m.scope, m.type::text AS type, m.description, m.body, m.status::text AS status, "
-    "m.source, m.tags, m.expires_at, m.supersedes, m.created_at, m.updated_at, m.access_count, m.last_accessed_at"
-)
 
 
 class Memd:
@@ -396,38 +388,6 @@ class Memd:
         )
 
     # ── search ─────────────────────────────────────────────────────────────
-    async def _candidates(self, conn, table: str, qvec, tsq: str, scope: str | None, extra: str, eargs: list):
-        """Vector and FTS rankings (ID lists) for one table."""
-        scope_col = "d.scope" if table == "chunks" else ("m.scope" if table == "memory_chunks" else "scope")
-        sf, sargs = scope_filter(scope, scope_col)
-        if table == "memories":
-            base = f"FROM memories WHERE status = 'active' AND {sf} {extra}"
-            id_col = "id"
-            emb, tsv = "embedding", "tsv"
-        elif table == "memory_chunks":
-            base = f"FROM memory_chunks mc JOIN memories m ON m.id = mc.memory_id WHERE m.status = 'active' AND {sf} {extra}"
-            id_col = "mc.id"
-            emb, tsv = "mc.embedding", "mc.tsv"
-        else:
-            base = f"FROM chunks c JOIN documents d ON d.id = c.document_id WHERE d.status = 'active' AND {sf} {extra}"
-            id_col = "c.id"
-            emb, tsv = "c.embedding", "c.tsv"
-        vec = await (
-            await conn.execute(
-                f"SELECT {id_col}::text AS id {base} ORDER BY {emb} <=> %s LIMIT {CANDIDATES}", [*sargs, *eargs, qvec]
-            )
-        ).fetchall()
-        fts: list = []
-        if tsq:
-            fts = await (
-                await conn.execute(
-                    f"SELECT {id_col}::text AS id {base} AND {tsv} @@ to_tsquery('english', %s) "
-                    f"ORDER BY ts_rank_cd({tsv}, to_tsquery('english', %s)) DESC LIMIT {CANDIDATES}",
-                    [*sargs, *eargs, tsq, tsq],
-                )
-            ).fetchall()
-        return [r["id"] for r in vec], [r["id"] for r in fts]
-
     async def _search(
         self,
         query: str,
@@ -454,136 +414,26 @@ class Memd:
             raise MemdError(f"type must be one of {', '.join(TYPES)}")
         _check_bool(include_expired, "include_expired")
         since_dt, until_dt = _parse_date_range(since, until)
-        mem_tf, mem_targs = _tag_filter(tags, tag_mode, "tags")
-        doc_tf, doc_targs = _tag_filter(tags, tag_mode, "d.tags")
+        _tag_filter(tags, tag_mode, "tags")
         if qvec is None:
             qvec = await self._embed_query(query)
-        if conn is None:
-            async with self.pool.connection() as own:
-                return await self._search(
-                    query,
-                    scope,
-                    kinds,
-                    k,
-                    type,
-                    min_sim,
-                    exclude,
-                    conn=own,
-                    qvec=qvec,
-                    count_access=count_access,
-                    tags=tags,
-                    tag_mode=tag_mode,
-                    include_expired=include_expired,
-                    since=since,
-                    until=until,
-                )
-        tsq = tsquery_from(query)
-        hits: list[Hit] = []
-        project_scope = scope if scope and scope != "global" else None
-        if "memory" in kinds:
-            mconds: list[str] = []
-            eargs: list[Any] = []
-            mc_conds: list[str] = []
-            mc_eargs: list[Any] = []
-            if not include_expired:
-                mconds.append(f"AND {_not_expired_sql()}")
-                mc_conds.append(f"AND {_not_expired_sql('m.')}")
-            if type:
-                mconds.append("AND type = %s::memory_type")
-                eargs.append(type)
-                mc_conds.append("AND m.type = %s::memory_type")
-                mc_eargs.append(type)
-            if mem_tf:
-                mconds.append(f"AND {mem_tf}")
-                eargs += mem_targs
-                mc_tf, mc_targs = _tag_filter(tags, tag_mode, "m.tags")
-                mc_conds.append(f"AND {mc_tf}")
-                mc_eargs += mc_targs
-            if since_dt is not None:
-                mconds.append("AND updated_at >= %s")
-                eargs.append(since_dt)
-                mc_conds.append("AND m.updated_at >= %s")
-                mc_eargs.append(since_dt)
-            if until_dt is not None:
-                mconds.append("AND updated_at <= %s")
-                eargs.append(until_dt)
-                mc_conds.append("AND m.updated_at <= %s")
-                mc_eargs.append(until_dt)
-            extra = " ".join(mconds)
-            mc_extra = " ".join(mc_conds)
-            vec_ids, fts_ids = await self._candidates(conn, "memories", qvec, tsq, scope, extra, eargs)
-            mc_vec_ids, mc_fts_ids = await self._candidates(conn, "memory_chunks", qvec, tsq, scope, mc_extra, mc_eargs)
-            best_by_mem: dict[str, Hit] = {}
-            fused = rrf([vec_ids, fts_ids])
-            if fused:
-                rows = await (
-                    await conn.execute(
-                        f"SELECT {_MEMORY_COLS}, 1 - (embedding <=> %s) AS sim FROM memories WHERE id = ANY(%s::uuid[])",
-                        (qvec, list(fused)),
-                    )
-                ).fetchall()
-                for r in rows:
-                    mid = str(r["id"])
-                    score = boost("memory", fused[mid], r, project_scope) + SIM_WEIGHT * float(r["sim"])
-                    best_by_mem[mid] = Hit("memory", mid, score, float(r["sim"]), r)
-            mc_fused = rrf([mc_vec_ids, mc_fts_ids])
-            if mc_fused:
-                mc_rows = await (
-                    await conn.execute(
-                        f"SELECT {_MEMORY_COLS_M}, mc.id AS chunk_id, mc.text AS chunk_text, "
-                        f"1 - (mc.embedding <=> %s) AS sim "
-                        f"FROM memory_chunks mc JOIN memories m ON m.id = mc.memory_id "
-                        f"WHERE mc.id = ANY(%s::uuid[])",
-                        (qvec, list(mc_fused)),
-                    )
-                ).fetchall()
-                for r in mc_rows:
-                    mid = str(r["id"])
-                    cid = str(r["chunk_id"])
-                    score = boost("memory", mc_fused[cid], r, project_scope) + SIM_WEIGHT * float(r["sim"])
-                    prev = best_by_mem.get(mid)
-                    if prev is None or score > prev.score:
-                        best_by_mem[mid] = Hit("memory", mid, score, float(r["sim"]), r, excerpt=r["chunk_text"])
-            hits.extend(best_by_mem.values())
-        if "doc" in kinds:
-            dconds: list[str] = []
-            deargs: list[Any] = []
-            if doc_tf:
-                dconds.append(f"AND {doc_tf}")
-                deargs += doc_targs
-            if since_dt is not None:
-                dconds.append("AND d.fetched_at >= %s")
-                deargs.append(since_dt)
-            if until_dt is not None:
-                dconds.append("AND d.fetched_at <= %s")
-                deargs.append(until_dt)
-            dextra = " ".join(dconds)
-            vec_ids, fts_ids = await self._candidates(conn, "chunks", qvec, tsq, scope, dextra, deargs)
-            fused = rrf([vec_ids, fts_ids])
-            if fused:
-                rows = await (
-                    await conn.execute(
-                        "SELECT c.id, c.document_id, c.ord, c.heading_path, c.text, d.title, d.final_url, d.scope, "
-                        "1 - (c.embedding <=> %s) AS sim FROM chunks c JOIN documents d ON d.id = c.document_id "
-                        "WHERE c.id = ANY(%s::uuid[])",
-                        (qvec, list(fused)),
-                    )
-                ).fetchall()
-                for r in rows:
-                    hits.append(Hit("doc", str(r["id"]), boost("doc", fused[str(r["id"])], r, project_scope) + SIM_WEIGHT * float(r["sim"]), float(r["sim"]), r))
-        if min_sim:
-            hits = [h for h in hits if h.similarity >= min_sim.get(h.kind, 0.0)]
-        if exclude:
-            hits = [h for h in hits if h.id not in exclude]
-        hits.sort(key=lambda h: h.score, reverse=True)
-        hits = hits[:k]
-        mem_ids = [h.id for h in hits if h.kind == "memory"]
-        if mem_ids and count_access:
-            await conn.execute(
-                "UPDATE memories SET access_count = access_count + 1, last_accessed_at = now() WHERE id = ANY(%s::uuid[])",
-                (mem_ids,),
-            )
-        return hits
+        return await self.store.hybrid_search(
+            query=query,
+            scope=scope,
+            kinds=kinds,
+            k=k,
+            type=type,
+            min_sim=min_sim,
+            exclude=exclude,
+            qvec=qvec,
+            count_access=count_access,
+            tags=tags,
+            tag_mode=tag_mode,
+            include_expired=include_expired,
+            since_dt=since_dt,
+            until_dt=until_dt,
+            conn=conn,
+        )
 
     @staticmethod
     def _hit_out(h: Hit, excerpt_chars: int = 400) -> dict[str, Any]:

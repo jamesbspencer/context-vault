@@ -579,9 +579,10 @@ def test_cli_export_passes_include_expired_with_legacy_fallback(monkeypatch, tmp
     ]
 
 
-def test_not_expired_sql_rejects_unexpected_alias(monkeypatch):
-    svc_mod = _load_service_module(monkeypatch)
-    assert svc_mod._not_expired_sql("") == "(expires_at IS NULL OR expires_at > now())"
-    assert svc_mod._not_expired_sql("m.") == "(m.expires_at IS NULL OR m.expires_at > now())"
+def test_not_expired_sql_rejects_unexpected_alias():
+    from memd import validation
+
+    assert validation.not_expired_sql("") == "(expires_at IS NULL OR expires_at > now())"
+    assert validation.not_expired_sql("m.") == "(m.expires_at IS NULL OR m.expires_at > now())"
     with pytest.raises(ValueError, match="unexpected alias"):
-        svc_mod._not_expired_sql("evil; DROP TABLE memories; --")
+        validation.not_expired_sql("evil; DROP TABLE memories; --")
