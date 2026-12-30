@@ -107,7 +107,7 @@ curl -s http://127.0.0.1:7811/healthz
   `hook_prompt`, and `inbox_add` for Claude Code only), so renaming those breaks
   it. Pipe-test changes with a JSON payload on stdin before committing.
 - **Hook output** is capped at `CONTEXT_LIMIT` (`9,000` chars in
-  `memd/service.py`), because Claude Code caps hook `additionalContext` at
+  `memd/hooks_inbox.py`), because Claude Code caps hook `additionalContext` at
   `10,000`.
 - **Host CLI** (`cli/memd_cli.py`): keep it standard-library only, loopback-only
   (bypassing `http_proxy`, with redirects and non-HTTP handlers disabled), and
