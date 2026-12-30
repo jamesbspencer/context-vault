@@ -40,3 +40,22 @@ def test_common_secret_shapes_detected_and_redacted():
         assert f"[REDACTED:{kind}]" in redacted
         assert secret not in redacted
         assert count >= 1
+
+
+def test_prefixed_env_assignments_detected_and_placeholders_allowed():
+    for sample in (
+        "db_password=supersecret123",
+        "POSTGRES_PASSWORD=supersecret123",
+        "MEMD_API_TOKEN=supersecret123",
+        "service_auth_token: supersecret123",
+        "https://example.com/?api_key=supersecret123",
+        "https://example.com/?a=1&access_token=supersecret123",
+        "foo;password=supersecret123",
+        "{password: supersecret123}",
+    ):
+        assert "password-assignment" in guard.find(sample), sample
+    redacted, count = guard.redact("export POSTGRES_PASSWORD=supersecret123")
+    assert redacted == "export [REDACTED:password-assignment]"
+    assert count == 1
+    assert guard.find("DB_PASSWORD=${DB_PASSWORD}") == []
+    assert guard.find("POSTGRES_PASSWORD=<redacted>") == []
