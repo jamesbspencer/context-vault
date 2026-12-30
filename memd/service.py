@@ -13,12 +13,12 @@ import numpy as np
 import psycopg
 from psycopg_pool import AsyncConnectionPool
 
-from . import chunker, documents, dream, guard, hooks_inbox, ingest, local_docs
+from . import chunker, documents, dream, guard, ingest, local_docs
 from .client import sanitize_source
 from .config import Settings
 from .embed import Embedder
 from .errors import MemdError
-from .search import Hit, scope_filter
+from .search import Hit
 from .store import MemoryStore, PostgresStore
 from .validation import (
     DOC_STATUSES,
@@ -514,8 +514,7 @@ class Memd:
         source: str | None = None,
         scope_unknown: bool = False,
     ) -> str:
-        return await hooks_inbox.hook_session_start(
-            self.pool,
+        return await self.store.hook_session_start(
             self._key_memo,
             project_key,
             session_id=session_id,
@@ -532,8 +531,7 @@ class Memd:
         repo_ids: list[str] | None = None,
         scope_unknown: bool = False,
     ) -> str:
-        return await hooks_inbox.hook_prompt(
-            self.pool,
+        return await self.store.hook_prompt(
             self._key_memo,
             self._embed_query,
             self._search,
@@ -554,8 +552,7 @@ class Memd:
         repo_ids: list[str] | None = None,
         scope_unknown: bool = False,
     ) -> dict[str, Any]:
-        return await hooks_inbox.inbox_add(
-            self.pool,
+        return await self.store.inbox_add(
             self._key_memo,
             session_id,
             transcript_path,
@@ -572,8 +569,7 @@ class Memd:
         retry_unreadable: bool = False,
         dismiss_unreadable: bool = False,
     ) -> dict[str, Any]:
-        return await hooks_inbox.inbox_review(
-            self.pool,
+        return await self.store.inbox_review(
             self.s,
             limit=limit,
             max_chars=max_chars,
@@ -583,7 +579,7 @@ class Memd:
         )
 
     async def inbox_done(self, session_ids: list[str]) -> dict[str, Any]:
-        return await hooks_inbox.inbox_done(self.pool, session_ids)
+        return await self.store.inbox_done(session_ids)
 
     # ── documents ──────────────────────────────────────────────────────────
     def _validate_doc_metadata(self, tags: list[str] | None, note: str | None) -> tuple[list[str] | None, str | None]:
@@ -739,8 +735,7 @@ class Memd:
         except ingest.IngestError as exc:
             raise MemdError(str(exc)) from exc
         check_scope(scope)
-        async with self.pool.connection() as conn:
-            existing = await documents.lookup_existing(conn, url, scope)
+        existing = await self.store.lookup_existing_document(url, scope)
         # Pages ingested before links were recorded have NULL links: fetch them again
         # (unconditionally, since a 304 carries no links) when their links are needed.
         need_links = bool(
@@ -748,14 +743,9 @@ class Memd:
             and existing["content_type"] in ("text/html", "application/xhtml+xml")
         )
         if existing and not refresh and existing["status"] == "active" and not need_links:
-            return {
-                "status": "exists",
-                "document_id": str(existing["id"]),
-                "title": existing["title"],
-                "url": existing["final_url"],
-                "chunks": existing["nchunks"],
-                "hint": "Already ingested. Pass refresh=true to re-fetch.",
-            }, existing["links"] or []
+            return documents.build_exists_response(
+                existing, refresh_hint="Already ingested. Pass refresh=true to re-fetch."
+            ), existing["links"] or []
         conditional = existing and refresh and not need_links
         try:
             fetched = await ingest.fetch(
@@ -768,12 +758,14 @@ class Memd:
             raise MemdError(f"could not ingest {url}: {exc}") from exc
 
         if fetched.get("status") == "not_modified" and existing:
-            async with self.pool.connection() as conn:
-                await conn.execute("UPDATE documents SET fetched_at = now(), status='active' WHERE id = %s", (existing["id"],))
-            return {
-                "status": "unchanged", "document_id": str(existing["id"]), "title": existing["title"],
-                "url": existing["final_url"], "chunks": existing["nchunks"],
-            }, existing["links"] or []
+            out = await self.store.mark_document_unchanged(
+                existing,
+                title=existing["title"],
+                final_url=existing["final_url"],
+                tags=tags,
+                note=note,
+            )
+            return out, existing["links"] or []
 
         links = [str(x) for x in (fetched.get("links") or [])][:1000]
         final_url = fetched["final_url"]
@@ -784,24 +776,21 @@ class Memd:
             empty_text_msg="refused: no readable text was extracted from the page",
         )
 
-        async with self.pool.connection() as conn:
-            if not existing:
-                existing = await (
-                    await conn.execute(
-                        "SELECT id, content_hash, (SELECT count(*) FROM chunks c WHERE c.document_id = d.id) AS nchunks "
-                        "FROM documents d WHERE final_url = %s AND scope = %s",
-                        (final_url, scope),
-                    )
-                ).fetchone()
-            if existing and existing["content_hash"] == content_hash:
-                await conn.execute(
-                    "UPDATE documents SET fetched_at = now(), status='active', etag=%s, last_modified=%s, links=%s WHERE id = %s",
-                    (fetched.get("etag"), fetched.get("last_modified"), links, existing["id"]),
-                )
-                return {
-                    "status": "unchanged", "document_id": str(existing["id"]), "title": title,
-                    "url": final_url, "chunks": existing["nchunks"],
-                }, links
+        if not existing:
+            existing = await self.store.lookup_document_by_final_url(final_url, scope)
+        if existing and existing["content_hash"] == content_hash:
+            out = await self.store.mark_document_unchanged(
+                existing,
+                title=title,
+                final_url=final_url,
+                tags=tags,
+                note=note,
+                etag=fetched.get("etag"),
+                last_modified=fetched.get("last_modified"),
+                links=links,
+                update_http_meta=True,
+            )
+            return out, links
 
         chunks = await documents.chunk_off_loop(
             text,
@@ -815,9 +804,7 @@ class Memd:
         try:
             doc_id, status = await self._store_document(existing, meta, url, scope, tags, note, parent_id, chunks, embs)
         except psycopg.errors.UniqueViolation:
-            out = await documents.handle_unique_violation(
-                self.pool, existing, final_url, title, scope, url, is_local=False
-            )
+            out = await self.store.handle_document_unique_violation(existing, final_url, title, scope, url)
             if out is None:
                 raise
             return out, links
@@ -833,7 +820,7 @@ class Memd:
         ), links
 
     async def _store_document(self, existing, meta, url, scope, tags, note, parent_id, chunks, embs):
-        return await documents.store_document(self.pool, existing, meta, url, scope, tags, note, parent_id, chunks, embs)
+        return await self.store.store_document(existing, meta, url, scope, tags, note, parent_id, chunks, embs)
 
     async def ingest_local(
         self,
@@ -924,17 +911,11 @@ class Memd:
         refresh: bool,
     ) -> dict[str, Any]:
         local_uri = local_docs.to_local_uri(rel_path)
-        async with self.pool.connection() as conn:
-            existing = await documents.lookup_existing(conn, local_uri, scope)
+        existing = await self.store.lookup_existing_document(local_uri, scope)
         if existing and not refresh and existing["status"] == "active":
-            return {
-                "status": "exists",
-                "document_id": str(existing["id"]),
-                "title": existing["title"],
-                "url": existing["final_url"],
-                "chunks": existing["nchunks"],
-                "hint": "Already ingested. Pass refresh=true to re-read.",
-            }
+            return documents.build_exists_response(
+                existing, refresh_hint="Already ingested. Pass refresh=true to re-read."
+            )
 
         try:
             raw_title, content_type, raw_text = await anyio.to_thread.run_sync(
@@ -953,24 +934,9 @@ class Memd:
         )
 
         if existing and existing["content_hash"] == content_hash:
-            was_archived = existing["status"] == "archived"
-            async with self.pool.connection() as conn:
-                await conn.execute(
-                    "UPDATE documents SET fetched_at = now(), status='active', "
-                    "tags = CASE WHEN %s::text[] IS NULL THEN tags ELSE %s::text[] END, "
-                    "note = COALESCE(%s, note) WHERE id = %s",
-                    (tags, tags, note, existing["id"]),
-                )
-            out: dict[str, Any] = {
-                "status": "restored" if was_archived else "unchanged",
-                "document_id": str(existing["id"]),
-                "title": title,
-                "url": local_uri,
-                "chunks": existing["nchunks"],
-            }
-            if was_archived:
-                out["hint"] = "Previously archived; restored to active."
-            return out
+            return await self.store.mark_document_unchanged(
+                existing, title=title, final_url=local_uri, tags=tags, note=note
+            )
 
         chunks = await documents.chunk_off_loop(
             text,
@@ -984,9 +950,7 @@ class Memd:
         try:
             doc_id, status = await self._store_document(existing, meta, local_uri, scope, tags, note, None, chunks, embs)
         except psycopg.errors.UniqueViolation:
-            out = await documents.handle_unique_violation(
-                self.pool, existing, local_uri, title, scope, local_uri, is_local=True
-            )
+            out = await self.store.handle_document_unique_violation(existing, local_uri, title, scope, local_uri)
             if out is None:
                 raise
             return out
@@ -1009,26 +973,7 @@ class Memd:
         if chunks is not None:
             if not isinstance(chunks, list) or not all(isinstance(c, int) and not isinstance(c, bool) for c in chunks):
                 raise MemdError("chunks must be a list of integers")
-        async with self.pool.connection() as conn:
-            doc = await (
-                await conn.execute(
-                    "SELECT id, url, final_url, title, scope, content_type, fetched_at, status::text AS status, tags, note, redactions, "
-                    "parent_id, (SELECT count(*) FROM documents s WHERE s.parent_id = d.id AND s.status = 'active') AS nsub "
-                    "FROM documents d WHERE id = %s::uuid",
-                    (document_id,),
-                )
-            ).fetchone()
-            if not doc:
-                raise MemdError(f"no document {document_id}")
-            if chunks == []:
-                rows = []
-            else:
-                q = "SELECT ord, heading_path, text FROM chunks WHERE document_id = %s"
-                args: list[Any] = [doc["id"]]
-                if chunks is not None:
-                    q += " AND ord = ANY(%s::int[])"
-                    args.append(chunks)
-                rows = await (await conn.execute(q + " ORDER BY ord", args)).fetchall()
+        doc, rows = await self.store.get_document(document_id, chunks)
         return {
             "document_id": str(doc["id"]),
             "title": doc["title"],
@@ -1050,24 +995,9 @@ class Memd:
     async def doc_list(self, scope: str | None = None, tag: str | None = None, status: str = "active") -> list[dict[str, Any]]:
         if status not in DOC_STATUSES:
             raise MemdError(f"status must be one of {', '.join(DOC_STATUSES)}")
-        conds, args = ["d.status = %s::doc_status"], [status]
         if scope:
             check_scope(scope)
-            sf, sargs = scope_filter(scope, "d.scope")
-            conds.append(sf)
-            args += sargs
-        if tag:
-            conds.append("%s = ANY(d.tags)")
-            args.append(tag)
-        async with self.pool.connection() as conn:
-            rows = await (
-                await conn.execute(
-                    "SELECT d.id, d.title, d.final_url, d.scope, d.fetched_at, d.tags, d.parent_id, "
-                    "(SELECT count(*) FROM chunks c WHERE c.document_id = d.id) AS nchunks "
-                    f"FROM documents d WHERE {' AND '.join(conds)} ORDER BY d.fetched_at DESC",
-                    args,
-                )
-            ).fetchall()
+        rows = await self.store.list_documents(scope=scope, tag=tag, status=status)
         return [
             {"document_id": str(r["id"]), "title": r["title"], "url": r["final_url"], "scope": r["scope"],
              "fetched_at": _iso(r["fetched_at"]), "tags": r["tags"], "chunks": r["nchunks"],
@@ -1077,19 +1007,7 @@ class Memd:
 
     async def doc_forget(self, document_id: str, include_subpages: bool = True) -> dict[str, Any]:
         document_id = _check_uuid(document_id)
-        async with self.pool.connection() as conn, conn.transaction():
-            cur = await conn.execute(
-                "UPDATE documents SET status='archived' WHERE id = %s::uuid AND status='active'", (document_id,)
-            )
-            if not cur.rowcount:
-                raise MemdError(f"no active document {document_id}")
-            subs = 0
-            if include_subpages:
-                cur = await conn.execute(
-                    "UPDATE documents SET status='archived' WHERE parent_id = %s::uuid AND status='active'", (document_id,)
-                )
-                subs = cur.rowcount
-        return {"status": "archived", "document_id": document_id, "subpages_archived": subs}
+        return await self.store.forget_document(document_id, include_subpages=include_subpages)
 
     async def stats(self) -> dict[str, Any]:
         return await self.store.get_stats()

@@ -223,16 +223,18 @@ class _FakeConn:
             uri, _, scope = params
             row = self.store.get((uri, scope))
             return _FakeCursor(row)
-        if norm.startswith("UPDATE documents SET fetched_at = now()"):
+        if "UPDATE documents d SET fetched_at = now()" in norm:
             self.updates.append((norm, params))
-            tags, _, note, doc_id = params
+            doc_id, tags, _, note = params
             for row in self.store.values():
                 if row["id"] == doc_id:
+                    old_status = row["status"]
                     row["status"] = "active"
                     if tags is not None:
                         row["tags"] = tags
                     if note is not None:
                         row["note"] = note
+                    return _FakeCursor({"old_status": old_status})
             return _FakeCursor()
         raise AssertionError(f"unexpected SQL: {norm}")
 

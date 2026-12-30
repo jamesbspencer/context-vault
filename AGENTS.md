@@ -28,6 +28,9 @@ The Claude Code registration command and hook JSON appear in both
 - `deploy/compose.yaml` is the source of `/opt/memd/compose.yaml`. Edit the repo
   copy, then install it with `install -m 640 deploy/compose.yaml /opt/memd/compose.yaml`.
   Never leave changes only in `/opt/memd`; that is how the original was lost.
+- Keep `CHANGELOG.md` (under `## Unreleased`) and `TODO.md` (when present)
+  updated with merged PRs, current `main` SHA, branch, test status, and remaining
+  items before closing out a slice or opening a PR.
 
 ## Build and verify
 
@@ -80,8 +83,7 @@ curl -s http://127.0.0.1:7811/healthz
   a Vault path), never contain its value.
 - **Fetch policy** (`memd_fetch/policy.py`): loopback, link-local, metadata,
   and the container's own networks stay blocked even when allowlisted. Any new
-  redirect or connection path must go through `check_url` / `resolve_checked`
-  (`resolve_checked_all`).
+  redirect or connection path must go through `check_url` / `resolve_checked_all`.
 - **Tool names**: every MCP tool is prefixed `memd_` (`memd_search`,
   `memd_doc_list`, …), as are tool names mentioned in hint and hook text. RPC
   op names (`/api/rpc`) and `Memd` service methods are unprefixed; do not

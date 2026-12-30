@@ -52,7 +52,7 @@ TIMEOUTS = {"session-start": 5, "prompt": 3, "pre-compact": 5, "session-end": 5}
 GIT_TIMEOUT = 1.0
 # Pre-compact and session-end have budget to spare and decide where the transcript's facts go.
 GIT_TIMEOUTS = {"session-start": GIT_TIMEOUT, "prompt": GIT_TIMEOUT, "pre-compact": 3.0, "session-end": 3.0}
-# Same rule as Memd.hook_prompt (memd/service.py): keep the two in step. Checking it here
+# Same rule as hooks_inbox.hook_prompt (memd/hooks_inbox.py): keep the two in step. Checking it here
 # saves the git call and the HTTP round trip for prompts the server would ignore anyway.
 MIN_PROMPT_CHARS = 15
 PROMPT_MAX_CHARS = 2000  # the server only embeds this much

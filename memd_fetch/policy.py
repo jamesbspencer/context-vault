@@ -283,8 +283,3 @@ def resolve_checked_all(policy: Policy, host: str, port: int, resolver: Resolver
     for ip in ips:
         check_ip(policy, host, ip)
     return list(ips)
-
-
-def resolve_checked(policy: Policy, host: str, port: int, resolver: Resolver = system_resolver) -> str:
-    """Resolve `host` and check every address; return the first (the one to connect to)."""
-    return resolve_checked_all(policy, host, port, resolver)[0]
