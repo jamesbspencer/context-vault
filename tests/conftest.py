@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 
 _OPTIONAL_DEPS = ("anyio", "numpy", "httpx", "psycopg", "psycopg_pool")
-_CACHED_MEMD = ("memd.service", "memd.documents", "memd.ingest", "memd.config")
+_CACHED_MEMD = ("memd.service", "memd.hooks_inbox", "memd.documents", "memd.ingest", "memd.config")
 
 
 def _install_missing_stubs(

@@ -2,14 +2,11 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import re
-import time
-import uuid
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -18,179 +15,45 @@ import numpy as np
 import psycopg
 from psycopg_pool import AsyncConnectionPool
 
-from . import chunker, documents, dream, guard, inbox, ingest, local_docs
+from . import chunker, documents, dream, guard, hooks_inbox, ingest, local_docs
 from .client import sanitize_source
 from .config import Settings
 from .embed import Embedder
 from .errors import MemdError
+from .hooks_inbox import inbox_counts as _inbox_counts
 from .search import CANDIDATES, SIM_WEIGHT, Hit, boost, rrf, scope_filter, tsquery_from
+from .validation import (
+    DOC_STATUSES,
+    MAX_TAG_LEN,
+    MAX_TAGS,
+    MEMORY_STATUSES,
+    TAG_MODES,
+    TYPES,
+    check_scope,
+    normalize_tags,
+    parse_timestamptz,
+    slugify,
+)
+from .validation import check_bool as _check_bool
+from .validation import check_uuid as _check_uuid
+from .validation import clamp_int as _clamp_int
+from .validation import combine_warnings as _combine_warnings
+from .validation import hash_parts as _hash
+from .validation import iso as _iso
+from .validation import memory_out as _memory_out
+from .validation import not_expired_sql as _not_expired_sql
+from .validation import parse_date_range as _parse_date_range
+from .validation import past_expiry_warning as _past_expiry_warning
+from .validation import tag_filter as _tag_filter
 
 log = logging.getLogger(__name__)
 
-TYPES = ("user", "feedback", "project", "reference")
-MEMORY_STATUSES = ("active", "archived", "pending_review")  # enum memory_status
-DOC_STATUSES = ("active", "archived")  # enum doc_status
-TAG_MODES = ("any", "all")
-MAX_TAGS = 32
-MAX_TAG_LEN = 64
-PROMPT_MAX_CHARS = 2000  # of a prompt embedded for recall; hooks/memd_hook.py sends no more
-RECALL_DOC_CHARS = 2000  # of a document chunk shown in recall
-KEY_MEMO_TTL = 60.0  # seconds; lets hand edits of project_keys take effect without a restart
-_REPO_ID = re.compile(r"^[0-9a-f]{16,64}$")
-_SCOPE = re.compile(r"^(global|project:[A-Za-z0-9._-]{1,200})$")
 _LINK = dream.LINK_RE
 CRAWL_CONCURRENCY = 4  # sub-pages fetched and embedded at once
-CONTEXT_LIMIT = 9_000  # Claude Code caps hook additionalContext at 10,000 chars
-
-
-def slugify(name: str) -> str:
-    slug = re.sub(r"[^a-z0-9]+", "-", name.strip().lower()).strip("-")
-    if not slug:
-        raise MemdError("name must contain letters or digits")
-    return slug[:100]
-
-
-def normalize_tags(tags: list[str] | tuple[str, ...] | None) -> list[str] | None:
-    """Validate and normalize memory tags to unique lowercase kebab-case slugs (preserving order)."""
-    if tags is None:
-        return None
-    if not isinstance(tags, (list, tuple)) or not all(isinstance(t, str) for t in tags):
-        raise MemdError("tags must be a list of strings")
-    out: list[str] = []
-    seen: set[str] = set()
-    for raw in tags:
-        slug = re.sub(r"[^a-z0-9]+", "-", raw.strip().lower()).strip("-")[:MAX_TAG_LEN]
-        if not slug:
-            raise MemdError("each tag must contain letters or digits")
-        if slug not in seen:
-            seen.add(slug)
-            out.append(slug)
-    if len(out) > MAX_TAGS:
-        raise MemdError(f"at most {MAX_TAGS} tags are allowed per memory")
-    return out
-
-
-def _tag_filter(tags: list[str] | None, tag_mode: str, col: str = "tags") -> tuple[str, list[Any]]:
-    if tag_mode not in TAG_MODES:
-        raise MemdError(f"tag_mode must be one of {', '.join(TAG_MODES)}")
-    norm = normalize_tags(tags)
-    if not norm:
-        return "", []
-    op = "@>" if tag_mode == "all" else "&&"
-    return f"{col} {op} %s::text[]", [norm]
-
-
-def check_scope(scope: str) -> str:
-    if not _SCOPE.match(scope or ""):
-        raise MemdError("scope must be 'global' or 'project:<key>' (the key is in the memd session context)")
-    return scope
 
 
 def _vec(v: list[float]) -> np.ndarray:
     return np.asarray(v, dtype=np.float32)
-
-
-def _hash(*parts: str) -> str:
-    return hashlib.sha256("\x1f".join(parts).encode()).hexdigest()
-
-
-async def _inbox_counts(conn) -> dict[str, int]:
-    """Sessions awaiting review: `pending` (readable or not yet tried) and `unreadable` (parked)."""
-    return await (await conn.execute(
-        "SELECT count(*) FILTER (WHERE unreadable_at IS NULL) AS pending, "
-        "count(*) FILTER (WHERE unreadable_at IS NOT NULL) AS unreadable FROM inbox WHERE reviewed_at IS NULL"
-    )).fetchone()
-
-
-def _check_uuid(value: str) -> str:
-    try:
-        return str(uuid.UUID(str(value)))
-    except ValueError:
-        raise MemdError(f"not a document id: {str(value)[:80]!r}") from None
-
-
-def _clamp_int(value: Any, name: str, lo: int, hi: int | None = None) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise MemdError(f"{name} must be an integer")
-    return max(lo, min(value, hi)) if hi is not None else max(lo, value)
-
-
-def _iso(dt: datetime | None) -> str | None:
-    return dt.isoformat() if dt else None
-
-
-def parse_timestamptz(value: Any, field: str) -> datetime:
-    """Parse a strict ISO-8601 timestamp with timezone into UTC."""
-    if not isinstance(value, str):
-        raise MemdError(f"{field} must be an ISO-8601 timestamp string with timezone")
-    raw = value.strip()
-    if not raw:
-        raise MemdError(f"{field} must not be empty")
-    if raw.endswith(("Z", "z")):
-        raw = raw[:-1] + "+00:00"
-    try:
-        dt = datetime.fromisoformat(raw)
-        if dt.tzinfo is None or dt.utcoffset() is None:
-            raise MemdError(f"{field} must include a timezone offset or 'Z'")
-        return dt.astimezone(timezone.utc)
-    except (ValueError, OverflowError):
-        raise MemdError(f"{field} must be a valid ISO-8601 timestamp with timezone (e.g. '2027-01-15T00:00:00Z')") from None
-
-
-def _parse_date_range(since: str | None, until: str | None) -> tuple[datetime | None, datetime | None]:
-    since_dt = parse_timestamptz(since, "since") if since is not None else None
-    until_dt = parse_timestamptz(until, "until") if until is not None else None
-    if since_dt is not None and until_dt is not None and since_dt > until_dt:
-        raise MemdError("since must be earlier than or equal to until")
-    return since_dt, until_dt
-
-
-def _not_expired_sql(alias: str = "") -> str:
-    if alias not in ("", "m."):
-        raise ValueError(f"unexpected alias: {alias!r}")
-    return f"({alias}expires_at IS NULL OR {alias}expires_at > now())"
-
-
-def _check_bool(value: Any, field: str) -> bool:
-    if not isinstance(value, bool):
-        raise MemdError(f"{field} must be a boolean")
-    return value
-
-
-def _past_expiry_warning(expires_at: datetime | None, now: datetime | None = None) -> str | None:
-    if expires_at is None:
-        return None
-    ref = now or datetime.now(timezone.utc)
-    if expires_at <= ref:
-        return (
-            f"expires_at ({expires_at.isoformat()}) is in the past; "
-            "this memory will be hidden from default search and hook recall."
-        )
-    return None
-
-
-def _combine_warnings(*warnings: str | None) -> str | None:
-    parts = [w for w in warnings if w]
-    return " ".join(parts) if parts else None
-
-
-def _memory_out(row: dict[str, Any], body: bool = True) -> dict[str, Any]:
-    out = {
-        "name": row["name"],
-        "scope": row["scope"],
-        "type": row["type"],
-        "description": row["description"],
-        "status": row["status"],
-        "tags": list(row.get("tags") or []),
-        "updated_at": _iso(row["updated_at"]),
-    }
-    if row.get("expires_at") is not None:
-        out["expires_at"] = _iso(row["expires_at"])
-    if body:
-        out["body"] = row["body"]
-        out["created_at"] = _iso(row["created_at"])
-        out["source"] = row["source"]
-    return out
 
 
 _MEMORY_COLS = (
@@ -1030,85 +893,6 @@ class Memd:
         return [self._hit_out(h) for h in hits]
 
     # ── hooks ──────────────────────────────────────────────────────────────
-    async def _resolve_key(self, conn, project_key: str | None, repo_ids: list[str] | None) -> str | None:
-        """Map the hook's directory-name key to a key unique to the repository.
-
-        repo_ids identify one repository (hashes of its origin URL and its path). A key whose
-        registry rows match any of them is that repository's, and ids not yet registered are
-        added to it, so a changed remote or a moved checkout keeps its key. Otherwise the first
-        repository registered under a name keeps the plain name, and another repository with
-        the same name gets `<name>-<first 8 chars of its first id>` (hook_session_start tells
-        the user). Without repo_ids (`git config memd.key`), the key is used as given.
-        """
-        if not project_key:
-            return None
-        check_scope(f"project:{project_key}")  # before anything is registered under it
-        if not repo_ids:
-            return project_key
-        if not isinstance(repo_ids, list) or not all(isinstance(r, str) and _REPO_ID.match(r) for r in repo_ids):
-            raise MemdError("repo_ids must be a list of 16-64 hex character ids")
-        repo_ids = list(dict.fromkeys(repo_ids))[:4]
-        memo_key = (project_key, tuple(repo_ids))
-        memo = self._key_memo.get(memo_key)
-        if memo and time.monotonic() - memo[0] < KEY_MEMO_TTL:  # saves the registry round trip per prompt
-            return memo[1]
-        async with conn.transaction():
-            # Serialise registrations of one name, so two new repositories can't both take it.
-            await conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (project_key,))
-            known = await (
-                await conn.execute("SELECT repo_id, key FROM project_keys WHERE repo_id = ANY(%s)", (repo_ids,))
-            ).fetchall()
-            by_id = {r["repo_id"]: r["key"] for r in known}
-            key = next((by_id[r] for r in repo_ids if r in by_id), None)
-            if key is None:
-                taken = await (
-                    await conn.execute("SELECT 1 FROM project_keys WHERE key=%s LIMIT 1", (project_key,))
-                ).fetchone()
-                key = f"{project_key[:191]}-{repo_ids[0][:8]}" if taken else project_key
-            for rid in repo_ids:
-                if rid not in by_id:
-                    await conn.execute(
-                        "INSERT INTO project_keys (key, repo_id) VALUES (%s, %s) ON CONFLICT DO NOTHING", (key, rid)
-                    )
-        if len(self._key_memo) > 2000:
-            self._key_memo.clear()
-        self._key_memo[memo_key] = (time.monotonic(), key)
-        return key
-
-    async def _key_note(self, conn, requested: str | None, key: str | None) -> str | None:
-        """A note for the user when the key needs their attention, shown at every session start
-        until it no longer applies (so it can't be missed when an earlier hook call registered it)."""
-        if not requested or not key:
-            return None
-        if key != requested:
-            # Renamed because another repository has the name; worth saying until this scope is in use.
-            used = await (await conn.execute(
-                "SELECT 1 FROM memories WHERE scope=%s LIMIT 1", (f"project:{key}",)
-            )).fetchone()
-            if used:
-                return None
-            return (
-                f"project:{requested} belongs to another repository with the same name, so this one uses "
-                f"project:{key}. If it is the same project (a moved or re-cloned checkout), run "
-                f"`git config memd.key {requested}` in it to share project:{requested}."
-            )
-        # Plain key: warn while another repository with the same name has a renamed scope that
-        # isn't in use yet: if the name existed before registration, this repository may have
-        # taken over memories that belong to the other one.
-        other = await (await conn.execute(
-            "SELECT k.key FROM project_keys k WHERE length(k.key) = length(%s) + 9 AND left(k.key, length(%s) + 1) = %s || '-' "
-            "AND k.key ~ '-[0-9a-f]{8}$' "
-            "AND NOT EXISTS (SELECT 1 FROM memories m WHERE m.scope = 'project:' || k.key) LIMIT 1",
-            (requested, requested, requested),
-        )).fetchone()
-        if other:
-            return (
-                f"another repository named {requested!r} uses project:{other['key']}. If project:{requested}'s "
-                f"memories belong to that one instead of this one, run `git config memd.key <new name>` here and "
-                f"`git config memd.key {requested}` there."
-            )
-        return None
-
     async def hook_session_start(
         self,
         project_key: str | None,
@@ -1117,69 +901,15 @@ class Memd:
         source: str | None = None,
         scope_unknown: bool = False,
     ) -> str:
-        async with self.pool.connection() as conn:
-            requested = project_key
-            project_key = await self._resolve_key(conn, project_key, repo_ids)
-            key_note = await self._key_note(conn, requested, project_key) if repo_ids else None
-            scope = f"project:{project_key}" if project_key else None
-            if session_id:
-                await conn.execute("DELETE FROM session_injections WHERE injected_at < now() - interval '7 days'")
-                if source in ("compact", "clear"):
-                    # The earlier recall injections are gone from the model's context, so let
-                    # hook_prompt offer them again.
-                    await conn.execute("DELETE FROM session_injections WHERE session_id=%s", (session_id,))
-            glob = await (
-                await conn.execute(
-                    f"SELECT name, type::text AS type, description FROM memories WHERE scope='global' AND status='active' "
-                    f"AND {_not_expired_sql()} AND type IN ('user','feedback') ORDER BY type, updated_at DESC"
-                )
-            ).fetchall()
-            proj = []
-            if scope:
-                proj = await (
-                    await conn.execute(
-                        f"SELECT name, type::text AS type, description FROM memories WHERE scope=%s AND status='active' "
-                        f"AND {_not_expired_sql()} ORDER BY type, updated_at DESC",
-                        (scope,),
-                    )
-                ).fetchall()
-            ndocs = (await (await conn.execute(
-                "SELECT count(*) AS n FROM documents WHERE status='active' AND scope IN ('global', %s)", (scope or "global",)
-            )).fetchone())["n"]
-            inbox_counts = await _inbox_counts(conn)
-        lines = ["<memd-context>"]
-        if scope:
-            lines.append(f"memd scope for this project: {scope}  (pass it as `scope` when saving project memories)")
-        elif scope_unknown:
-            lines.append(
-                "memd couldn't determine this project's scope (git was too slow to answer). Search without a scope, "
-                "and ask the user which scope to use before saving project memories."
-            )
-        else:
-            lines.append("memd: no project scope for this directory; save memories with scope 'global'.")
-        if key_note:
-            lines.append(f"Note for the user: {key_note}")
-        lines.append("Use the memd MCP tools (memd_search, memd_get, memd_save, …) for memory; do not write memory files.")
-        if glob:
-            lines.append("\nGlobal memories (user / feedback):")
-            lines += [f"- [{r['type']}] {r['name']}: {r['description']}" for r in glob]
-        if proj:
-            lines.append(f"\nProject memories ({scope}):")
-            lines += [f"- [{r['type']}] {r['name']}: {r['description']}" for r in proj]
-        if ndocs:
-            lines.append(f"\n{ndocs} ingested document(s) are searchable with memd_doc_search.")
-        if inbox_counts["pending"]:
-            lines.append(f"\n{inbox_counts['pending']} past session(s) await memory review: run /mcp__memd__daydream when convenient.")
-        if inbox_counts["unreadable"]:
-            lines.append(
-                f"\n{inbox_counts['unreadable']} queued session transcript(s) could not be read (memd_review_inbox shows "
-                "why); tell the user, since it usually means the transcripts mount is misconfigured."
-            )
-        lines.append("</memd-context>")
-        text = "\n".join(lines)
-        if len(text) > CONTEXT_LIMIT:
-            text = text[: CONTEXT_LIMIT - 60] + "\n… (truncated; use memd_list)\n</memd-context>"
-        return text
+        return await hooks_inbox.hook_session_start(
+            self.pool,
+            self._key_memo,
+            project_key,
+            session_id=session_id,
+            repo_ids=repo_ids,
+            source=source,
+            scope_unknown=scope_unknown,
+        )
 
     async def hook_prompt(
         self,
@@ -1189,69 +919,18 @@ class Memd:
         repo_ids: list[str] | None = None,
         scope_unknown: bool = False,
     ) -> str:
-        prompt = (prompt or "").strip()
-        # hooks/memd_hook.py applies the same rule (MIN_PROMPT_CHARS) before calling: keep in step.
-        if len(prompt) < 15 or prompt.startswith("/"):
-            return ""
-        # Embed before taking a connection, then do everything on one connection.
-        prompt = prompt[:PROMPT_MAX_CHARS]
-        qvec = await self._embed_query(prompt)
-        async with self.pool.connection() as conn:
-            project_key = await self._resolve_key(conn, project_key, repo_ids)
-            exclude: set[str] = set()
-            if session_id:
-                rows = await (
-                    await conn.execute("SELECT item_id::text AS id FROM session_injections WHERE session_id=%s", (session_id,))
-                ).fetchall()
-                exclude = {r["id"] for r in rows}
-            # No key normally means "not in a project" (search everything); when the hook couldn't
-            # tell, stay in global scope so another repository's project memories don't leak in.
-            scope = f"project:{project_key}" if project_key else ("global" if scope_unknown else None)
-            hits = await self._search(
-                prompt,
-                scope,
-                ("memory", "doc"),
-                k=10,
-                min_sim={"memory": self.s.hook_min_sim_memory, "doc": self.s.hook_min_sim_doc},
-                exclude=exclude,
-                conn=conn,
-                qvec=qvec,
-                count_access=False,  # automatic recall isn't use; counting it would feed back into ranking
-            )
-            mems = [h for h in hits if h.kind == "memory"][:3]
-            docs = [h for h in hits if h.kind == "doc"][:1]
-            if not mems and not docs:
-                return ""
-            closing = "</memd-recall>"
-            parts = ["<memd-recall>"]
-            used = len(parts[0]) + len(closing) + 4
-            shown: list[Hit] = []
-            for h in mems + docs:
-                r = h.row
-                if h.kind == "memory":
-                    src_body = h.excerpt if h.excerpt is not None else r["body"]
-                    body = src_body if len(src_body) <= 1200 else src_body[:1200] + " …"
-                    part = f"[{r['type']}] {r['name']} ({r['scope']}): {r['description'][:500]}\n{body}"
-                else:
-                    text = r["text"] if len(r["text"]) <= RECALL_DOC_CHARS else r["text"][:RECALL_DOC_CHARS] + " …"
-                    part = ingest.wrap_untrusted(r["final_url"], r["title"], r["heading_path"], text)
-                # Leave out a part that doesn't fit rather than cutting it: a cut could drop the
-                # closing tag that marks where untrusted text ends.
-                if used + len(part) + 2 > CONTEXT_LIMIT:
-                    continue
-                parts.append(part)
-                used += len(part) + 2
-                shown.append(h)
-            if not shown:
-                return ""
-            parts.append(closing)
-            if session_id:
-                async with conn.cursor() as cur:
-                    await cur.executemany(
-                        "INSERT INTO session_injections (session_id, item_id) VALUES (%s, %s) ON CONFLICT DO NOTHING",
-                        [(session_id, h.id) for h in shown],
-                    )
-        return "\n\n".join(parts)
+        return await hooks_inbox.hook_prompt(
+            self.pool,
+            self._key_memo,
+            self._embed_query,
+            self._search,
+            self.s,
+            prompt,
+            project_key,
+            session_id,
+            repo_ids=repo_ids,
+            scope_unknown=scope_unknown,
+        )
 
     # ── inbox ──────────────────────────────────────────────────────────────
     async def inbox_add(
@@ -1262,26 +941,15 @@ class Memd:
         repo_ids: list[str] | None = None,
         scope_unknown: bool = False,
     ) -> dict[str, Any]:
-        if not session_id or not transcript_path:
-            raise MemdError("session_id and transcript_path are required")
-        if not transcript_path.startswith("/"):
-            raise MemdError("transcript_path must be an absolute path")
-        async with self.pool.connection() as conn:
-            project_key = await self._resolve_key(conn, project_key, repo_ids)
-            await conn.execute(
-                "INSERT INTO inbox (session_id, transcript_path, project_key, scope_unknown) VALUES (%s, %s, %s, %s) "
-                "ON CONFLICT (session_id) DO UPDATE SET transcript_path = EXCLUDED.transcript_path, "
-                "project_key = COALESCE(EXCLUDED.project_key, inbox.project_key), "
-                "scope_unknown = (EXCLUDED.project_key IS NULL AND (EXCLUDED.scope_unknown OR inbox.scope_unknown)), "
-                "queued_at = now(), reviewed_at = NULL, unreadable_at = NULL, last_error = NULL",
-                (session_id, transcript_path, project_key, bool(scope_unknown and not project_key)),
-            )
-        return {"status": "queued", "session_id": session_id}
-
-    def _read_transcript(self, transcript_path: str, max_chars: int) -> str:
-        """Blocking (path resolution and file reads): call through a worker thread."""
-        path = inbox.map_path(transcript_path, self.s.host_transcripts_dir, self.s.transcripts_dir)
-        return inbox.excerpt(path, max_chars)
+        return await hooks_inbox.inbox_add(
+            self.pool,
+            self._key_memo,
+            session_id,
+            transcript_path,
+            project_key=project_key,
+            repo_ids=repo_ids,
+            scope_unknown=scope_unknown,
+        )
 
     async def inbox_review(
         self,
@@ -1291,95 +959,18 @@ class Memd:
         retry_unreadable: bool = False,
         dismiss_unreadable: bool = False,
     ) -> dict[str, Any]:
-        limit = _clamp_int(limit, "limit", 1, 5)
-        max_chars = _clamp_int(max_chars, "max_chars", 1, 500_000)
-        min_chars = _clamp_int(min_chars, "min_chars", 0)
-        if max_chars < min_chars:
-            raise MemdError("max_chars must be >= min_chars")
-        items: list[dict[str, Any]] = []
-        skipped = 0
-        async with self.pool.connection() as conn:
-            if dismiss_unreadable:
-                await conn.execute(
-                    "UPDATE inbox SET reviewed_at = now() WHERE reviewed_at IS NULL AND unreadable_at IS NOT NULL"
-                )
-            elif retry_unreadable:
-                await conn.execute(
-                    "UPDATE inbox SET unreadable_at = NULL, last_error = NULL WHERE reviewed_at IS NULL AND unreadable_at IS NOT NULL"
-                )
-            # Keep going through batches until `limit` sessions are found or the inbox runs out:
-            # a batch made only of short or unreadable sessions must not end daydream's phase 1.
-            while len(items) < limit:
-                rows = await (
-                    await conn.execute(
-                        "SELECT session_id, transcript_path, project_key, scope_unknown, queued_at FROM inbox "
-                        "WHERE reviewed_at IS NULL AND unreadable_at IS NULL AND NOT (session_id = ANY(%s)) "
-                        "ORDER BY queued_at LIMIT 50",
-                        ([i["session_id"] for i in items],),
-                    )
-                ).fetchall()
-                if not rows:
-                    break
-                for r in rows:
-                    if len(items) >= limit:
-                        break
-                    try:
-                        text = await anyio.to_thread.run_sync(self._read_transcript, r["transcript_path"], max_chars)
-                    except (OSError, ValueError) as exc:  # inbox.TranscriptPathError is a ValueError
-                        # Never drop a session on a guess: a missing file may be pruned or may be a
-                        # wrong mount or MEMD_HOST_TRANSCRIPTS_DIR. Park it with the reason; the
-                        # user retries after a fix or dismisses (memd_review_inbox).
-                        log.warning("inbox %s unreadable: %s", r["session_id"], exc)
-                        await conn.execute(
-                            "UPDATE inbox SET unreadable_at = now(), last_error = %s WHERE session_id = %s",
-                            (f"{type(exc).__name__}: {exc}"[:500], r["session_id"]),
-                        )
-                        continue
-                    if len(text) < min_chars:
-                        await conn.execute("UPDATE inbox SET reviewed_at = now() WHERE session_id = %s", (r["session_id"],))
-                        skipped += 1
-                        continue
-                    items.append(
-                        {
-                            "session_id": r["session_id"],
-                            "scope": (
-                                f"project:{r['project_key']}" if r["project_key"]
-                                else "unknown" if r["scope_unknown"] else "global"
-                            ),
-                            "queued_at": _iso(r["queued_at"]),
-                            "transcript": text,
-                        }
-                    )
-            counts = await _inbox_counts(conn)
-            examples = []
-            if counts["unreadable"]:
-                examples = await (await conn.execute(
-                    "SELECT session_id, last_error AS error FROM inbox WHERE reviewed_at IS NULL AND unreadable_at IS NOT NULL "
-                    "ORDER BY unreadable_at DESC LIMIT 3"
-                )).fetchall()
-        out: dict[str, Any] = {
-            "sessions": items,
-            "auto_skipped_short_sessions": skipped,
-            "pending_after_these": max(0, counts["pending"] - len(items)),
-            "next_step": "Extract durable user/feedback/project/reference facts, save or update them, then call memd_inbox_done with these session_ids.",
-        }
-        if counts["unreadable"]:
-            out["unreadable_sessions"] = counts["unreadable"]
-            out["unreadable_examples"] = [dict(e) for e in examples]
-            out["unreadable_hint"] = (
-                "These transcripts could not be read and are parked, not lost. Tell the user: the files may "
-                "have been deleted, or the transcripts mount or MEMD_HOST_TRANSCRIPTS_DIR may be wrong. After a fix, call "
-                "memd_review_inbox(retry_unreadable=true); if the user doesn't want them, "
-                "memd_review_inbox(dismiss_unreadable=true)."
-            )
-        return out
+        return await hooks_inbox.inbox_review(
+            self.pool,
+            self.s,
+            limit=limit,
+            max_chars=max_chars,
+            min_chars=min_chars,
+            retry_unreadable=retry_unreadable,
+            dismiss_unreadable=dismiss_unreadable,
+        )
 
     async def inbox_done(self, session_ids: list[str]) -> dict[str, Any]:
-        async with self.pool.connection() as conn:
-            cur = await conn.execute(
-                "UPDATE inbox SET reviewed_at = now() WHERE session_id = ANY(%s) AND reviewed_at IS NULL", (session_ids,)
-            )
-        return {"status": "done", "marked": cur.rowcount}
+        return await hooks_inbox.inbox_done(self.pool, session_ids)
 
     # ── documents ──────────────────────────────────────────────────────────
     def _validate_doc_metadata(self, tags: list[str] | None, note: str | None) -> tuple[list[str] | None, str | None]:
