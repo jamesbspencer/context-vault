@@ -7,7 +7,8 @@ from typing import Any
 
 from memd import chunker, dream
 from memd.errors import MemdError
-from memd.validation import TAG_MODES, check_scope, iso, slugify
+from memd.search import Hit
+from memd.validation import TAG_MODES, check_scope, iso, normalize_tags, slugify
 
 
 def _copy_row(row: dict[str, Any]) -> dict[str, Any]:
@@ -430,3 +431,66 @@ class FakeMemoryStore:
         active.sort(key=lambda r: (r["scope"], r["name"]))
         stale.sort(key=lambda r: (r["updated_at"], r["scope"], r["name"]))
         return active, [], stale[:max_pairs]
+
+    async def hybrid_search(
+        self,
+        *,
+        query: str,
+        scope: str | None,
+        kinds: tuple[str, ...],
+        k: int,
+        type: str | None,
+        min_sim: dict[str, float] | None,
+        exclude: set[str] | None,
+        qvec: Any,
+        count_access: bool,
+        tags: list[str] | None,
+        tag_mode: str,
+        include_expired: bool,
+        since_dt: datetime | None,
+        until_dt: datetime | None,
+        conn: Any = None,
+    ) -> list[Hit]:
+        if tag_mode not in TAG_MODES:
+            raise MemdError(f"tag_mode must be one of {', '.join(TAG_MODES)}")
+        norm_tags = normalize_tags(tags)
+        if "memory" not in kinds:
+            return []
+        q = query.lower()
+        hits: list[Hit] = []
+        now = datetime.now(timezone.utc)
+        for r in self.rows.values():
+            if r["status"] != "active":
+                continue
+            if not include_expired and r.get("expires_at") is not None and r["expires_at"] <= now:
+                continue
+            if scope and r["scope"] not in (scope, "global"):
+                continue
+            if type is not None and r["type"] != type:
+                continue
+            if norm_tags:
+                row_tags = set(r.get("tags") or [])
+                if tag_mode == "all" and not set(norm_tags).issubset(row_tags):
+                    continue
+                if tag_mode == "any" and not row_tags.intersection(norm_tags):
+                    continue
+            if since_dt is not None and r["updated_at"] < since_dt:
+                continue
+            if until_dt is not None and r["updated_at"] > until_dt:
+                continue
+            if exclude and r["id"] in exclude:
+                continue
+            hay = f"{r['name']} {r['description']} {r['body']}".lower()
+            if q and q not in hay:
+                continue
+            sim = 0.9
+            if min_sim and sim < min_sim.get("memory", 0.0):
+                continue
+            hits.append(Hit("memory", r["id"], sim, sim, _copy_row(r)))
+        hits.sort(key=lambda h: h.score, reverse=True)
+        hits = hits[:k]
+        if count_access:
+            for h in hits:
+                self.rows[h.id]["access_count"] += 1
+                self.rows[h.id]["last_accessed_at"] = self._tick()
+        return hits

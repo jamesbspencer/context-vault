@@ -292,7 +292,11 @@ def test_fake_store_stats_backfill_and_dream_report(monkeypatch):
     async def _fake_prepare(desc, body):
         return [0.0], [(chunker.Chunk(heading_path="", text=body[:50]), [0.0])]
 
+    async def _fake_embed_query(text):
+        return [0.0]
+
     svc._prepare_memory_embeddings = _fake_prepare
+    svc._embed_query = _fake_embed_query
 
     stats = asyncio.run(svc.stats())
     assert stats["memories"] == 1
@@ -308,3 +312,7 @@ def test_fake_store_stats_backfill_and_dream_report(monkeypatch):
     assert report["broken_link_count"] == 1
     assert len(report["stale_memories"]) == 1
     assert report["stale_memories"][0]["name"] == "stale-note"
+
+    hits = asyncio.run(svc.search("missing-target", scope="global", k=5))
+    assert len(hits) == 1
+    assert hits[0]["name"] == "stale-note"
