@@ -204,3 +204,99 @@ def test_fetch_preserves_conditional_headers_on_same_url_redirect():
     assert seen[1][0] == "https://example.com/start"
     assert seen[1][1]["if-none-match"] == '"abc"'
     assert seen[1][1]["if-modified-since"] == "Mon, 01 Jan 2026 00:00:00 GMT"
+
+
+def test_fetch_error_and_redirect_guard_branches():
+    pol = policy.Policy(max_redirects=1, max_bytes=10)
+
+    # Redirect without Location
+    with patch.object(
+        fetcher.httpcore,
+        "ConnectionPool",
+        return_value=_FakePool([_FakeStreamResp(302, [])], []),
+    ):
+        with pytest.raises(fetcher.FetchError) as exc_info:
+            fetcher.fetch(pol, "https://example.com/start")
+        assert exc_info.value.code == "bad_redirect"
+
+    # Too many redirects
+    with patch.object(
+        fetcher.httpcore,
+        "ConnectionPool",
+        return_value=_FakePool(
+            [
+                _FakeStreamResp(302, [(b"Location", b"https://example.com/hop1")]),
+                _FakeStreamResp(302, [(b"Location", b"https://example.com/hop2")]),
+            ],
+            [],
+        ),
+    ):
+        with pytest.raises(fetcher.FetchError) as exc_info:
+            fetcher.fetch(pol, "https://example.com/start")
+        assert exc_info.value.code == "too_many_redirects"
+
+    # HTTP >= 400
+    with patch.object(
+        fetcher.httpcore,
+        "ConnectionPool",
+        return_value=_FakePool([_FakeStreamResp(404, [])], []),
+    ):
+        with pytest.raises(fetcher.FetchError) as exc_info:
+            fetcher.fetch(pol, "https://example.com/missing")
+        assert exc_info.value.code == "http_error"
+
+    # Unsupported content type
+    with patch.object(
+        fetcher.httpcore,
+        "ConnectionPool",
+        return_value=_FakePool([_FakeStreamResp(200, [(b"Content-Type", b"application/octet-stream")])], []),
+    ):
+        with pytest.raises(fetcher.FetchError) as exc_info:
+            fetcher.fetch(pol, "https://example.com/bin")
+        assert exc_info.value.code == "unsupported_type"
+
+    # Content-Length over max_bytes
+    with patch.object(
+        fetcher.httpcore,
+        "ConnectionPool",
+        return_value=_FakePool(
+            [_FakeStreamResp(200, [(b"Content-Type", b"text/plain"), (b"Content-Length", b"100")], b"hi")],
+            [],
+        ),
+    ):
+        with pytest.raises(fetcher.FetchError) as exc_info:
+            fetcher.fetch(pol, "https://example.com/big-hdr")
+        assert exc_info.value.code == "too_large"
+
+    # Streamed body over max_bytes
+    with patch.object(
+        fetcher.httpcore,
+        "ConnectionPool",
+        return_value=_FakePool([_FakeStreamResp(200, [(b"Content-Type", b"text/plain")], b"0123456789ABCDEF")], []),
+    ):
+        with pytest.raises(fetcher.FetchError) as exc_info:
+            fetcher.fetch(pol, "https://example.com/big-body")
+        assert exc_info.value.code == "too_large"
+
+    # Redirect to blocked URL (disallowed scheme) rejected by check_url on hop 2
+    with patch.object(
+        fetcher.httpcore,
+        "ConnectionPool",
+        return_value=_FakePool([_FakeStreamResp(302, [(b"Location", b"ftp://example.com/secret")])], []),
+    ):
+        with pytest.raises(policy.PolicyError):
+            fetcher.fetch(pol, "https://example.com/start")
+
+    # PolicyError wrapped in httpcore.ConnectError.__cause__ is unwrapped
+    class _RaisingPool(_FakePool):
+        @contextlib.contextmanager
+        def stream(self, _method: str, _url: str, headers: list[tuple[bytes, bytes]], **_kwargs):
+            pe = policy.PolicyError("blocked host", "ip_blocked")
+            err = fetcher.httpcore.ConnectError("connect failed")
+            err.__cause__ = pe
+            raise err
+            yield  # pragma: no cover
+
+    with patch.object(fetcher.httpcore, "ConnectionPool", return_value=_RaisingPool([], [])):
+        with pytest.raises(policy.PolicyError, match="blocked host"):
+            fetcher.fetch(pol, "https://example.com/start")

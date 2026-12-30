@@ -495,18 +495,20 @@ def _get_for_export(name: str, scope: str, *, token: str, timeout: float) -> dic
     return mem
 
 
-def cmd_export(args: argparse.Namespace) -> int:
+def _resolve_export_root(out_dir: str) -> Path:
     try:
-        raw_out = Path(args.out_dir).expanduser()
+        raw_out = Path(out_dir).expanduser()
         if raw_out.is_symlink() and not raw_out.exists():
             raise CLIError(f"export target is a dangling symlink: {raw_out}")
         out_root = raw_out.resolve()
         if out_root.exists() and not out_root.is_dir():
             raise CLIError(f"export target exists and is not a directory: {out_root}")
     except (OSError, RuntimeError) as exc:
-        raise CLIError(f"cannot access export target {args.out_dir!r}: {exc}") from None
+        raise CLIError(f"cannot access export target {out_dir!r}: {exc}") from None
+    return out_root
 
-    token = read_token()
+
+def _collect_export_items(args: argparse.Namespace, *, token: str) -> tuple[tuple[str, ...], list[dict[str, Any]]]:
     statuses = ("active", "archived", "pending_review") if args.status == "all" else (args.status,)
     items: list[dict[str, Any]] = []
     seen: set[tuple[str, str]] = set()
@@ -533,13 +535,22 @@ def cmd_export(args: argparse.Namespace) -> int:
             if key not in seen:
                 seen.add(key)
                 items.append(r)
+    return statuses, items
 
-    # Fetch and validate all memories before mutating the export directory.
+
+def _stage_export_files(
+    items: list[dict[str, Any]],
+    *,
+    statuses: tuple[str, ...],
+    status_arg: str,
+    token: str,
+    timeout: float,
+) -> list[tuple[Path, str]]:
     staged: list[tuple[Path, str]] = []
     seen_folded: dict[str, str] = {}
     for r in items:
-        mem = _get_for_export(r["name"], r["scope"], token=token, timeout=args.timeout)
-        if args.status != "all" and mem.get("status") not in statuses:
+        mem = _get_for_export(r["name"], r["scope"], token=token, timeout=timeout)
+        if status_arg != "all" and mem.get("status") not in statuses:
             continue
         rel = _export_relpath(mem["scope"], mem["name"])
         rel_posix = rel.as_posix()
@@ -548,7 +559,10 @@ def cmd_export(args: argparse.Namespace) -> int:
             raise CLIError(f"case-insensitive export path collision: {seen_folded[folded]!r} vs {rel_posix!r}")
         seen_folded[folded] = rel_posix
         staged.append((rel, render_markdown(mem)))
+    return staged
 
+
+def _write_staged_export(out_root: Path, staged: list[tuple[Path, str]]) -> list[str]:
     try:
         out_root.mkdir(parents=True, exist_ok=True, mode=0o700)
     except OSError as exc:
@@ -575,6 +589,22 @@ def cmd_export(args: argparse.Namespace) -> int:
             raise CLIError(f"cannot create directory {target.parent}: {exc}") from None
         _atomic_write_text(target, content)
         written.append(rel.as_posix())
+    return written
+
+
+def cmd_export(args: argparse.Namespace) -> int:
+    out_root = _resolve_export_root(args.out_dir)
+    token = read_token()
+    statuses, items = _collect_export_items(args, token=token)
+    # Fetch and validate all memories before mutating the export directory.
+    staged = _stage_export_files(
+        items,
+        statuses=statuses,
+        status_arg=args.status,
+        token=token,
+        timeout=args.timeout,
+    )
+    written = _write_staged_export(out_root, staged)
 
     if args.json:
         _print_json({"out_dir": str(out_root), "count": len(written), "files": written})

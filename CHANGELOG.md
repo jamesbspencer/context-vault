@@ -4,6 +4,13 @@ Notable changes to `memd` (`context-vault`).
 
 ## Unreleased
 
+- **Complexity refactors (`cli/memd_cli.py`, `memd/store.py`, `integrations/openwebui/memd_filter.py`, `memd_fetch/fetcher.py`)**:
+  - Split `cmd_export` into `_resolve_export_root`, `_collect_export_items`, `_stage_export_files`, and `_write_staged_export`.
+  - Split `PostgresStore.hybrid_search` into `_memory_filter_sql`, `_search_memories`, and `_search_docs`.
+  - Split `Filter.inlet` into pure `_plan_inlet_ops` and `_dispatch_rpc_ops` while keeping `validate_rpc_url`/`_resolve_token` ordering explicit and `prompt_scope_unknown = project_key is None` intact.
+  - Flattened `fetch` by extracting `_fetch_hop` while keeping per-hop `check_url`, `PolicyError` unwrapping, and conditional-header clearing on redirects intact.
+  - Added unit tests for `PostgresStore.hybrid_search`, `memd_fetch.fetcher.fetch` error/redirect-guard branches, and `cli.main(["export", ...])` edge cases.
+
 - **Storage seam slices 4 & 5, HTTP hardening, and unit test expansion (`memd/store.py`, `memd/service.py`, `memd/documents.py`, `memd/server.py`, `memd_ui/app.py`, `memd_fetch/policy.py`, `hooks/memd_hook.py`, `integrations/openwebui/memd_filter.py`)**:
   - Split `HooksInboxStore` and `DocumentStore` protocols alongside `MemoryStore` in `memd/store.py` and routed `hooks_inbox` and `documents` DB access through `PostgresStore` (leaving zero `self.pool.connection()` calls in `memd/service.py`).
   - Unified document-ingestion helpers in `memd/documents.py` (`lookup_by_final_url`, `mark_unchanged` with atomic `FOR UPDATE` pre-update status check, `build_exists_response`, and `handle_unique_violation` without `is_local`), fixing archived-document refresh drift so both web and local unchanged refreshes return `"restored"` and apply provided `tags`/`note`.

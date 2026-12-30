@@ -453,3 +453,73 @@ def test_export_rejects_unsafe_paths_symlinks_and_non_directory_target(tmp_path:
         monkeypatch.setenv("MEMD_RPC_URL", srv.rpc_url)
         assert cli.main(["export", str(out_dir)]) == 1
         assert "symlink" in capsys.readouterr().err
+
+
+def test_export_edge_cases_dedup_fallback_status_filter_and_case_collision(tmp_path: Path, monkeypatch, capsys):
+    cli = _load_cli()
+    tok = _write_token(tmp_path)
+    monkeypatch.setenv("MEMD_TOKEN_FILE", str(tok))
+
+    # 1. Deduplication across status lists + include_expired fallback + post-get status filter
+    calls: list[tuple[str, dict]] = []
+
+    def fake_rpc_ok(op: str, args: dict | None = None, *, token: str | None = None, timeout: float = 10.0):
+        payload = dict(args or {})
+        calls.append((op, payload))
+        if op == "list":
+            if payload.get("include_expired"):
+                raise cli.CLIError("unknown arguments: include_expired")
+            return [
+                {"scope": "global", "name": "keep"},
+                {"scope": "global", "name": "keep"},
+                {"scope": "global", "name": "moved-status"},
+            ]
+        if op == "get":
+            if payload["name"] == "keep":
+                return {
+                    "scope": "global",
+                    "name": "keep",
+                    "type": "reference",
+                    "status": "active",
+                    "description": "d",
+                    "body": "ok",
+                }
+            return {
+                "scope": "global",
+                "name": "moved-status",
+                "type": "reference",
+                "status": "archived",
+                "description": "d",
+                "body": "skip",
+            }
+        raise AssertionError(f"unexpected op: {op}")
+
+    monkeypatch.setattr(cli, "rpc_call", fake_rpc_ok)
+    out_dir = tmp_path / "vault_ok"
+    assert cli.main(["export", str(out_dir), "--status", "active", "--json"]) == 0
+    manifest = json.loads(capsys.readouterr().out)
+    assert manifest["files"] == ["global/keep.md"]
+    assert any(op == "list" and "include_expired" in a for op, a in calls)
+    assert any(op == "list" and "include_expired" not in a for op, a in calls)
+
+    # 2. Case-insensitive path collision aborts before creating out_dir
+    def fake_rpc_collision(op: str, args: dict | None = None, *, token: str | None = None, timeout: float = 10.0):
+        if op == "list":
+            return [
+                {"scope": "global", "name": "MyNote"},
+                {"scope": "global", "name": "mynote"},
+            ]
+        return {
+            "scope": "global",
+            "name": (args or {})["name"],
+            "type": "reference",
+            "status": "active",
+            "description": "d",
+            "body": "b",
+        }
+
+    monkeypatch.setattr(cli, "rpc_call", fake_rpc_collision)
+    coll_dir = tmp_path / "vault_collision"
+    assert cli.main(["export", str(coll_dir)]) == 1
+    assert "case-insensitive export path collision" in capsys.readouterr().err
+    assert not coll_dir.exists()

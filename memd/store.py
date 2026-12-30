@@ -795,6 +795,152 @@ class PostgresStore:
             ).fetchall()
         return [r["id"] for r in vec], [r["id"] for r in fts]
 
+    @staticmethod
+    def _memory_filter_sql(
+        prefix: str,
+        *,
+        include_expired: bool,
+        type: str | None,
+        tags: list[str] | None,
+        tag_mode: str,
+        since_dt: datetime | None,
+        until_dt: datetime | None,
+    ) -> tuple[str, list[Any]]:
+        conds: list[str] = []
+        args: list[Any] = []
+        if not include_expired:
+            conds.append(f"AND {not_expired_sql(prefix)}")
+        if type:
+            conds.append(f"AND {prefix}type = %s::memory_type")
+            args.append(type)
+        tf, targs = tag_filter(tags, tag_mode, f"{prefix}tags")
+        if tf:
+            conds.append(f"AND {tf}")
+            args += targs
+        if since_dt is not None:
+            conds.append(f"AND {prefix}updated_at >= %s")
+            args.append(since_dt)
+        if until_dt is not None:
+            conds.append(f"AND {prefix}updated_at <= %s")
+            args.append(until_dt)
+        return " ".join(conds), args
+
+    async def _search_memories(
+        self,
+        conn: Any,
+        *,
+        tsq: str,
+        qvec: Any,
+        scope: str | None,
+        project_scope: str | None,
+        type: str | None,
+        tags: list[str] | None,
+        tag_mode: str,
+        include_expired: bool,
+        since_dt: datetime | None,
+        until_dt: datetime | None,
+    ) -> list[Hit]:
+        extra, eargs = self._memory_filter_sql(
+            "",
+            include_expired=include_expired,
+            type=type,
+            tags=tags,
+            tag_mode=tag_mode,
+            since_dt=since_dt,
+            until_dt=until_dt,
+        )
+        mc_extra, mc_eargs = self._memory_filter_sql(
+            "m.",
+            include_expired=include_expired,
+            type=type,
+            tags=tags,
+            tag_mode=tag_mode,
+            since_dt=since_dt,
+            until_dt=until_dt,
+        )
+        vec_ids, fts_ids = await self._candidates(conn, "memories", qvec, tsq, scope, extra, eargs)
+        mc_vec_ids, mc_fts_ids = await self._candidates(conn, "memory_chunks", qvec, tsq, scope, mc_extra, mc_eargs)
+        best_by_mem: dict[str, Hit] = {}
+        fused = rrf([vec_ids, fts_ids])
+        if fused:
+            rows = await (
+                await conn.execute(
+                    f"SELECT {MEMORY_COLS}, 1 - (embedding <=> %s) AS sim FROM memories WHERE id = ANY(%s::uuid[])",
+                    (qvec, list(fused)),
+                )
+            ).fetchall()
+            for r in rows:
+                mid = str(r["id"])
+                score = boost("memory", fused[mid], r, project_scope) + SIM_WEIGHT * float(r["sim"])
+                best_by_mem[mid] = Hit("memory", mid, score, float(r["sim"]), r)
+        mc_fused = rrf([mc_vec_ids, mc_fts_ids])
+        if mc_fused:
+            mc_rows = await (
+                await conn.execute(
+                    f"SELECT {MEMORY_COLS_M}, mc.id AS chunk_id, mc.text AS chunk_text, "
+                    f"1 - (mc.embedding <=> %s) AS sim "
+                    f"FROM memory_chunks mc JOIN memories m ON m.id = mc.memory_id "
+                    f"WHERE mc.id = ANY(%s::uuid[])",
+                    (qvec, list(mc_fused)),
+                )
+            ).fetchall()
+            for r in mc_rows:
+                mid = str(r["id"])
+                cid = str(r["chunk_id"])
+                score = boost("memory", mc_fused[cid], r, project_scope) + SIM_WEIGHT * float(r["sim"])
+                prev = best_by_mem.get(mid)
+                if prev is None or score > prev.score:
+                    best_by_mem[mid] = Hit("memory", mid, score, float(r["sim"]), r, excerpt=r["chunk_text"])
+        return list(best_by_mem.values())
+
+    async def _search_docs(
+        self,
+        conn: Any,
+        *,
+        tsq: str,
+        qvec: Any,
+        scope: str | None,
+        project_scope: str | None,
+        tags: list[str] | None,
+        tag_mode: str,
+        since_dt: datetime | None,
+        until_dt: datetime | None,
+    ) -> list[Hit]:
+        dconds: list[str] = []
+        deargs: list[Any] = []
+        doc_tf, doc_targs = tag_filter(tags, tag_mode, "d.tags")
+        if doc_tf:
+            dconds.append(f"AND {doc_tf}")
+            deargs += doc_targs
+        if since_dt is not None:
+            dconds.append("AND d.fetched_at >= %s")
+            deargs.append(since_dt)
+        if until_dt is not None:
+            dconds.append("AND d.fetched_at <= %s")
+            deargs.append(until_dt)
+        vec_ids, fts_ids = await self._candidates(conn, "chunks", qvec, tsq, scope, " ".join(dconds), deargs)
+        fused = rrf([vec_ids, fts_ids])
+        if not fused:
+            return []
+        rows = await (
+            await conn.execute(
+                "SELECT c.id, c.document_id, c.ord, c.heading_path, c.text, d.title, d.final_url, d.scope, "
+                "1 - (c.embedding <=> %s) AS sim FROM chunks c JOIN documents d ON d.id = c.document_id "
+                "WHERE c.id = ANY(%s::uuid[])",
+                (qvec, list(fused)),
+            )
+        ).fetchall()
+        return [
+            Hit(
+                "doc",
+                str(r["id"]),
+                boost("doc", fused[str(r["id"])], r, project_scope) + SIM_WEIGHT * float(r["sim"]),
+                float(r["sim"]),
+                r,
+            )
+            for r in rows
+        ]
+
     async def hybrid_search(
         self,
         *,
@@ -833,110 +979,39 @@ class PostgresStore:
                     until_dt=until_dt,
                     conn=own,
                 )
-        mem_tf, mem_targs = tag_filter(tags, tag_mode, "tags")
-        doc_tf, doc_targs = tag_filter(tags, tag_mode, "d.tags")
         tsq = tsquery_from(query)
-        hits: list[Hit] = []
         project_scope = scope if scope and scope != "global" else None
+        hits: list[Hit] = []
         if "memory" in kinds:
-            mconds: list[str] = []
-            eargs: list[Any] = []
-            mc_conds: list[str] = []
-            mc_eargs: list[Any] = []
-            if not include_expired:
-                mconds.append(f"AND {not_expired_sql()}")
-                mc_conds.append(f"AND {not_expired_sql('m.')}")
-            if type:
-                mconds.append("AND type = %s::memory_type")
-                eargs.append(type)
-                mc_conds.append("AND m.type = %s::memory_type")
-                mc_eargs.append(type)
-            if mem_tf:
-                mconds.append(f"AND {mem_tf}")
-                eargs += mem_targs
-                mc_tf, mc_targs = tag_filter(tags, tag_mode, "m.tags")
-                mc_conds.append(f"AND {mc_tf}")
-                mc_eargs += mc_targs
-            if since_dt is not None:
-                mconds.append("AND updated_at >= %s")
-                eargs.append(since_dt)
-                mc_conds.append("AND m.updated_at >= %s")
-                mc_eargs.append(since_dt)
-            if until_dt is not None:
-                mconds.append("AND updated_at <= %s")
-                eargs.append(until_dt)
-                mc_conds.append("AND m.updated_at <= %s")
-                mc_eargs.append(until_dt)
-            extra = " ".join(mconds)
-            mc_extra = " ".join(mc_conds)
-            vec_ids, fts_ids = await self._candidates(conn, "memories", qvec, tsq, scope, extra, eargs)
-            mc_vec_ids, mc_fts_ids = await self._candidates(conn, "memory_chunks", qvec, tsq, scope, mc_extra, mc_eargs)
-            best_by_mem: dict[str, Hit] = {}
-            fused = rrf([vec_ids, fts_ids])
-            if fused:
-                rows = await (
-                    await conn.execute(
-                        f"SELECT {MEMORY_COLS}, 1 - (embedding <=> %s) AS sim FROM memories WHERE id = ANY(%s::uuid[])",
-                        (qvec, list(fused)),
-                    )
-                ).fetchall()
-                for r in rows:
-                    mid = str(r["id"])
-                    score = boost("memory", fused[mid], r, project_scope) + SIM_WEIGHT * float(r["sim"])
-                    best_by_mem[mid] = Hit("memory", mid, score, float(r["sim"]), r)
-            mc_fused = rrf([mc_vec_ids, mc_fts_ids])
-            if mc_fused:
-                mc_rows = await (
-                    await conn.execute(
-                        f"SELECT {MEMORY_COLS_M}, mc.id AS chunk_id, mc.text AS chunk_text, "
-                        f"1 - (mc.embedding <=> %s) AS sim "
-                        f"FROM memory_chunks mc JOIN memories m ON m.id = mc.memory_id "
-                        f"WHERE mc.id = ANY(%s::uuid[])",
-                        (qvec, list(mc_fused)),
-                    )
-                ).fetchall()
-                for r in mc_rows:
-                    mid = str(r["id"])
-                    cid = str(r["chunk_id"])
-                    score = boost("memory", mc_fused[cid], r, project_scope) + SIM_WEIGHT * float(r["sim"])
-                    prev = best_by_mem.get(mid)
-                    if prev is None or score > prev.score:
-                        best_by_mem[mid] = Hit("memory", mid, score, float(r["sim"]), r, excerpt=r["chunk_text"])
-            hits.extend(best_by_mem.values())
+            hits.extend(
+                await self._search_memories(
+                    conn,
+                    tsq=tsq,
+                    qvec=qvec,
+                    scope=scope,
+                    project_scope=project_scope,
+                    type=type,
+                    tags=tags,
+                    tag_mode=tag_mode,
+                    include_expired=include_expired,
+                    since_dt=since_dt,
+                    until_dt=until_dt,
+                )
+            )
         if "doc" in kinds:
-            dconds: list[str] = []
-            deargs: list[Any] = []
-            if doc_tf:
-                dconds.append(f"AND {doc_tf}")
-                deargs += doc_targs
-            if since_dt is not None:
-                dconds.append("AND d.fetched_at >= %s")
-                deargs.append(since_dt)
-            if until_dt is not None:
-                dconds.append("AND d.fetched_at <= %s")
-                deargs.append(until_dt)
-            dextra = " ".join(dconds)
-            vec_ids, fts_ids = await self._candidates(conn, "chunks", qvec, tsq, scope, dextra, deargs)
-            fused = rrf([vec_ids, fts_ids])
-            if fused:
-                rows = await (
-                    await conn.execute(
-                        "SELECT c.id, c.document_id, c.ord, c.heading_path, c.text, d.title, d.final_url, d.scope, "
-                        "1 - (c.embedding <=> %s) AS sim FROM chunks c JOIN documents d ON d.id = c.document_id "
-                        "WHERE c.id = ANY(%s::uuid[])",
-                        (qvec, list(fused)),
-                    )
-                ).fetchall()
-                for r in rows:
-                    hits.append(
-                        Hit(
-                            "doc",
-                            str(r["id"]),
-                            boost("doc", fused[str(r["id"])], r, project_scope) + SIM_WEIGHT * float(r["sim"]),
-                            float(r["sim"]),
-                            r,
-                        )
-                    )
+            hits.extend(
+                await self._search_docs(
+                    conn,
+                    tsq=tsq,
+                    qvec=qvec,
+                    scope=scope,
+                    project_scope=project_scope,
+                    tags=tags,
+                    tag_mode=tag_mode,
+                    since_dt=since_dt,
+                    until_dt=until_dt,
+                )
+            )
         if min_sim:
             hits = [h for h in hits if h.similarity >= min_sim.get(h.kind, 0.0)]
         if exclude:
