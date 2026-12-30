@@ -61,13 +61,21 @@ class CLIError(RuntimeError):
 
 
 def validate_url(raw: str) -> str:
-    """Require an http(s) loopback URL with no embedded credentials."""
+    """Require an http(s) loopback URL with no embedded credentials or control chars."""
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        raise CLIError("URL must not contain control characters")
     parts = urllib.parse.urlsplit(raw)
     host = (parts.hostname or "").rstrip(".").lower()
     if parts.scheme not in ("http", "https") or not parts.netloc or not host:
         raise CLIError(f"invalid URL (expected http:// or https://): {raw!r}")
     if parts.username or parts.password:
         raise CLIError("URLs with embedded credentials are not allowed")
+    try:
+        port = parts.port
+    except ValueError:
+        raise CLIError("URL has an invalid port") from None
+    if port is not None and not (1 <= port <= 65535):
+        raise CLIError("URL port must be between 1 and 65535")
     if host not in _LOOPBACK_HOSTS:
         raise CLIError(f"refusing non-loopback host {host!r} (memd is loopback-only)")
     return raw

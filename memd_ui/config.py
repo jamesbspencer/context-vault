@@ -27,7 +27,9 @@ def _float(name: str, default: float) -> float:
 
 
 def validate_rpc_url(url: str) -> str:
-    """Require an http(s) URL with no embedded credentials, query, or fragment."""
+    """Require an http(s) URL with no embedded credentials, control chars, query, or fragment."""
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
+        raise ValueError("MEMD_RPC_URL must not contain control characters")
     parts = urlsplit(url)
     if parts.scheme not in ("http", "https"):
         raise ValueError(f"MEMD_RPC_URL must use http:// or https:// (got {parts.scheme!r})")
@@ -35,6 +37,12 @@ def validate_rpc_url(url: str) -> str:
         raise ValueError("MEMD_RPC_URL must include a host")
     if parts.username is not None or parts.password is not None:
         raise ValueError("MEMD_RPC_URL must not contain credentials")
+    try:
+        port = parts.port
+    except ValueError:
+        raise ValueError("MEMD_RPC_URL has an invalid port") from None
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError("MEMD_RPC_URL port must be between 1 and 65535")
     if parts.query or parts.fragment:
         raise ValueError("MEMD_RPC_URL must not contain query or fragment")
     return url

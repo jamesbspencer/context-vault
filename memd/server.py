@@ -541,7 +541,7 @@ async def rpc(request: Request) -> JSONResponse:
     except (psycopg.errors.DataError, psycopg.errors.IntegrityError) as exc:
         # Bad input the service didn't catch, or a conflicting concurrent write.
         # Class and SQLSTATE only: the message and its DETAIL can echo the rejected values.
-        log.info("rpc %s rejected by the database: %s", op, exc)
+        log.info("rpc %s rejected by the database: %s (SQLSTATE %s)", op, type(exc).__name__, exc.sqlstate or "?")
         return _rpc_json(
             {"error": f"database rejected the request ({type(exc).__name__}, SQLSTATE {exc.sqlstate or '?'})"},
             status_code=400,

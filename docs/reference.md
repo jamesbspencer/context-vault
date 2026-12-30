@@ -201,7 +201,7 @@ Memories (`memd_save`, `memd_update` including `tags` and `supersedes`, and `rea
 - `vault-token` (`hv[sbr].*`)
 - `jwt`, `bearer-token`
 - `anthropic-key` (`sk-ant-*`), `openai-key` (`sk-*`, `sk-proj-*`, `sk-svcacct-*`)
-- `password-assignment` (`password|passwd|pwd|secret|api_key|access_token|client_secret` followed by `:` or `=`)
+- `password-assignment` (`password|passwd|pwd|secret|api_key|api_token|access_token|auth_token|client_secret`, with optional `_`/`-` prefixes, followed by `:` or `=`)
 
 ## Database Schema & Migrations
 

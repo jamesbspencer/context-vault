@@ -6,6 +6,8 @@ import json
 from datetime import datetime
 from typing import Any, Protocol
 
+import psycopg
+
 from . import chunker, dream
 from .errors import MemdError
 from .search import scope_filter
@@ -251,19 +253,22 @@ class PostgresStore:
                 if dup and dup["sim"] >= dedup_threshold:
                     return {"duplicate": dup}
             sup_id = await self._resolve_supersedes(conn, supersedes, scope) if supersedes is not None else None
-            row = await (
-                await conn.execute(
-                    f"INSERT INTO memories (name, scope, type, description, body, source, tags, expires_at, supersedes, "
-                    f"content_hash, embedding, created_at, updated_at) "
-                    f"VALUES (%s, %s, %s, %s, %s, %s, %s::text[], %s, %s, %s, %s, "
-                    f"COALESCE(%s::timestamptz, now()), COALESCE(%s::timestamptz, now())) "
-                    f"RETURNING {MEMORY_COLS}",
-                    (
-                        name, scope, type, description, body, source, tags, expires_at, sup_id,
-                        _hash(description, body), embedding, created_at, created_at,
-                    ),
-                )
-            ).fetchone()
+            try:
+                row = await (
+                    await conn.execute(
+                        f"INSERT INTO memories (name, scope, type, description, body, source, tags, expires_at, supersedes, "
+                        f"content_hash, embedding, created_at, updated_at) "
+                        f"VALUES (%s, %s, %s, %s, %s, %s, %s::text[], %s, %s, %s, %s, "
+                        f"COALESCE(%s::timestamptz, now()), COALESCE(%s::timestamptz, now())) "
+                        f"RETURNING {MEMORY_COLS}",
+                        (
+                            name, scope, type, description, body, source, tags, expires_at, sup_id,
+                            _hash(description, body), embedding, created_at, created_at,
+                        ),
+                    )
+                ).fetchone()
+            except psycopg.errors.UniqueViolation:
+                raise MemdError(f"a memory named '{name}' already exists in {scope}; use memd_update") from None
             await self._replace_chunks(conn, row["id"], chunk_pairs, clear=False)
             await self._relink(conn, row["id"], scope, body)
         return {"memory": row}
@@ -361,7 +366,7 @@ class PostgresStore:
 
     async def forget_memory(self, name: str, reason: str, scope: str | None) -> dict[str, Any]:
         async with self.pool.connection() as conn, conn.transaction():
-            row = await self._find(conn, name, scope)
+            row = await self._find(conn, name, scope, lock=True)
             await self._snapshot(conn, row, f"forget: {reason}")
             await conn.execute("UPDATE memories SET status='archived', updated_at=now() WHERE id=%s", (row["id"],))
         return {"name": row["name"], "scope": row["scope"]}
@@ -375,8 +380,6 @@ class PostgresStore:
         to_scope: str | None,
         target_name: str | None,
     ) -> dict[str, Any]:
-        import psycopg
-
         async with self.pool.connection() as conn, conn.transaction():
             row = await self._find(conn, source_name, from_scope, lock=True, scope_param="from_scope")
             final_scope = to_scope if to_scope is not None else row["scope"]

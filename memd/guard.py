@@ -21,7 +21,8 @@ _PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "password-assignment",
         re.compile(
-            r"(?i)\b(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?token|client[_-]?secret)"
+            r"(?i)\b(?:[A-Za-z0-9_.-]*[_-])?"
+            r"(?:password|passwd|pwd|secret|api[_-]?key|api[_-]?token|access[_-]?token|auth[_-]?token|client[_-]?secret)"
             r"\s*[:=]\s*['\"]?(?![<{$])[^\s'\"<>]{8,}"
         ),
     ),
