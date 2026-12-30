@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import json
 import logging
-import re
 from collections import Counter
 from datetime import datetime
 from pathlib import Path
@@ -22,6 +20,8 @@ from .embed import Embedder
 from .errors import MemdError
 from .hooks_inbox import inbox_counts as _inbox_counts
 from .search import CANDIDATES, SIM_WEIGHT, Hit, boost, rrf, scope_filter, tsquery_from
+from .store import MEMORY_COLS as _MEMORY_COLS
+from .store import MemoryStore, PostgresStore
 from .validation import (
     DOC_STATUSES,
     MAX_TAG_LEN,
@@ -38,7 +38,6 @@ from .validation import check_bool as _check_bool
 from .validation import check_uuid as _check_uuid
 from .validation import clamp_int as _clamp_int
 from .validation import combine_warnings as _combine_warnings
-from .validation import hash_parts as _hash
 from .validation import iso as _iso
 from .validation import memory_out as _memory_out
 from .validation import not_expired_sql as _not_expired_sql
@@ -48,7 +47,6 @@ from .validation import tag_filter as _tag_filter
 
 log = logging.getLogger(__name__)
 
-_LINK = dream.LINK_RE
 CRAWL_CONCURRENCY = 4  # sub-pages fetched and embedded at once
 
 
@@ -56,10 +54,6 @@ def _vec(v: list[float]) -> np.ndarray:
     return np.asarray(v, dtype=np.float32)
 
 
-_MEMORY_COLS = (
-    "id, name, scope, type::text AS type, description, body, status::text AS status, source, tags, "
-    "expires_at, supersedes, created_at, updated_at, access_count, last_accessed_at"
-)
 _MEMORY_COLS_M = (
     "m.id, m.name, m.scope, m.type::text AS type, m.description, m.body, m.status::text AS status, "
     "m.source, m.tags, m.expires_at, m.supersedes, m.created_at, m.updated_at, m.access_count, m.last_accessed_at"
@@ -67,10 +61,17 @@ _MEMORY_COLS_M = (
 
 
 class Memd:
-    def __init__(self, settings: Settings, pool: AsyncConnectionPool, embedder: Embedder):
+    def __init__(
+        self,
+        settings: Settings,
+        pool: AsyncConnectionPool,
+        embedder: Embedder,
+        store: MemoryStore | None = None,
+    ):
         self.s = settings
         self.pool = pool
         self.embedder = embedder
+        self.store: MemoryStore = store if store is not None else PostgresStore(pool)
         self._key_memo: dict[tuple[str, tuple[str, ...]], tuple[float, str]] = {}
 
     # ── embeddings (CPU-bound: off the event loop) ─────────────────────────
@@ -116,90 +117,6 @@ class Memd:
                 )
 
     # ── memories ───────────────────────────────────────────────────────────
-    async def _find(
-        self, conn, name: str, scope: str | None, lock: bool = False, scope_param: str = "scope"
-    ) -> dict[str, Any]:
-        name = slugify(name)
-        lock_sql = " FOR NO KEY UPDATE" if lock else ""
-        if scope:
-            check_scope(scope)
-            cur = await conn.execute(
-                f"SELECT {_MEMORY_COLS} FROM memories WHERE name = %s AND scope = %s{lock_sql}", (name, scope)
-            )
-            row = await cur.fetchone()
-            if not row:
-                raise MemdError(f"no memory named '{name}' in scope {scope}")
-            return row
-        rows = await (
-            await conn.execute(f"SELECT {_MEMORY_COLS} FROM memories WHERE name = %s ORDER BY scope{lock_sql}", (name,))
-        ).fetchall()
-        if not rows:
-            raise MemdError(f"no memory named '{name}'")
-        if len(rows) > 1:
-            scopes = ", ".join(r["scope"] for r in rows)
-            raise MemdError(f"'{name}' exists in several scopes ({scopes}); pass {scope_param}")
-        return rows[0]
-
-    async def _relink(self, conn, mem_id, scope: str, body: str) -> None:
-        await conn.execute("DELETE FROM links WHERE src_id = %s", (mem_id,))
-        targets = {
-            slug for raw in _LINK.findall(body) if (slug := re.sub(r"[^a-z0-9]+", "-", raw.lower()).strip("-")[:100])
-        }
-        for target in targets:
-            cur = await conn.execute(
-                "SELECT id FROM memories WHERE name = %s AND scope IN (%s, 'global') "
-                "ORDER BY (scope = %s) DESC LIMIT 1",
-                (target, scope, scope),
-            )
-            row = await cur.fetchone()
-            if row and row["id"] != mem_id:
-                await conn.execute(
-                    "INSERT INTO links (src_id, dst_id) VALUES (%s, %s) ON CONFLICT DO NOTHING", (mem_id, row["id"])
-                )
-
-    async def _resolve_supersedes(
-        self, conn, ref: str, scope: str, self_id: Any | None = None
-    ) -> Any:
-        if not isinstance(ref, str) or not ref.strip():
-            raise MemdError("supersedes must be a memory name or 'scope/name'")
-        raw = ref.strip()
-        if "/" in raw:
-            ref_scope, ref_name = raw.split("/", 1)
-            check_scope(ref_scope)
-            target_slug = slugify(ref_name)
-            row = await (
-                await conn.execute(
-                    "SELECT id FROM memories WHERE scope = %s AND name = %s", (ref_scope, target_slug)
-                )
-            ).fetchone()
-            if not row:
-                raise MemdError(f"supersedes target '{ref_scope}/{target_slug}' not found")
-        else:
-            target_slug = slugify(raw)
-            row = await (
-                await conn.execute(
-                    "SELECT id FROM memories WHERE name = %s AND scope IN (%s, 'global') "
-                    "ORDER BY (scope = %s) DESC LIMIT 1",
-                    (target_slug, scope, scope),
-                )
-            ).fetchone()
-            if not row:
-                raise MemdError(f"supersedes target '{target_slug}' not found in scope {scope} or global")
-        if self_id is not None and str(row["id"]) == str(self_id):
-            raise MemdError("a memory cannot supersede itself")
-        return row["id"]
-
-    async def _snapshot(self, conn, row: dict[str, Any], reason: str) -> None:
-        snap = {k: row[k] for k in ("name", "scope", "type", "description", "body", "status", "source")}
-        snap["tags"] = list(row.get("tags") or [])
-        snap["expires_at"] = _iso(row.get("expires_at"))
-        snap["supersedes"] = str(row["supersedes"]) if row.get("supersedes") else None
-        snap["updated_at"] = _iso(row["updated_at"])
-        await conn.execute(
-            "INSERT INTO memory_history (memory_id, snapshot, reason) VALUES (%s, %s, %s)",
-            (row["id"], json.dumps(snap), reason),
-        )
-
     @staticmethod
     def _guard(*texts: str) -> None:
         found = guard.find("\n".join(texts))
@@ -242,45 +159,31 @@ class Memd:
         self._guard(name, description, body, source or "", supersedes or "", *(tags or ()))
         source = sanitize_source(source, default="manual")
         emb, chunk_pairs = await self._prepare_memory_embeddings(description, body)
-        async with self.pool.connection() as conn, conn.transaction():
-            existing = await (
-                await conn.execute("SELECT status::text AS status FROM memories WHERE name=%s AND scope=%s", (name, scope))
-            ).fetchone()
-            if existing:
-                hint = "use memd_update" if existing["status"] != "archived" else "it is archived; use memd_update to revive it"
-                raise MemdError(f"a memory named '{name}' already exists in {scope}; {hint}")
-            if not force:
-                sf, args = scope_filter(scope)
-                dup = await (
-                    await conn.execute(
-                        f"SELECT name, scope, description, 1 - (embedding <=> %s) AS sim FROM memories "
-                        f"WHERE status = 'active' AND {_not_expired_sql()} AND {sf} ORDER BY embedding <=> %s LIMIT 1",
-                        [emb, *args, emb],
-                    )
-                ).fetchone()
-                if dup and dup["sim"] >= self.s.dedup_threshold:
-                    return {
-                        "status": "duplicate",
-                        "similarity": round(float(dup["sim"]), 3),
-                        "existing": {"name": dup["name"], "scope": dup["scope"], "description": dup["description"]},
-                        "hint": "A very similar memory exists. Update it with memd_update, or pass force=true if this is genuinely different.",
-                    }
-            sup_id = await self._resolve_supersedes(conn, supersedes, scope) if supersedes is not None else None
-            row = await (
-                await conn.execute(
-                    f"INSERT INTO memories (name, scope, type, description, body, source, tags, expires_at, supersedes, "
-                    f"content_hash, embedding, created_at, updated_at) "
-                    f"VALUES (%s, %s, %s, %s, %s, %s, %s::text[], %s, %s, %s, %s, "
-                    f"COALESCE(%s::timestamptz, now()), COALESCE(%s::timestamptz, now())) "
-                    f"RETURNING {_MEMORY_COLS}",
-                    (
-                        name, scope, type, description, body, source, norm_tags or [], exp_dt, sup_id,
-                        _hash(description, body), emb, created_dt, created_dt,
-                    ),
-                )
-            ).fetchone()
-            await self._replace_memory_chunks(conn, row["id"], chunk_pairs, clear=False)
-            await self._relink(conn, row["id"], scope, body)
+        saved = await self.store.save_memory(
+            name=name,
+            type=type,
+            description=description,
+            body=body,
+            scope=scope,
+            source=source,
+            tags=norm_tags or [],
+            expires_at=exp_dt,
+            supersedes=supersedes,
+            embedding=emb,
+            chunk_pairs=chunk_pairs,
+            created_at=created_dt,
+            force=force,
+            dedup_threshold=self.s.dedup_threshold,
+        )
+        if "duplicate" in saved:
+            dup = saved["duplicate"]
+            return {
+                "status": "duplicate",
+                "similarity": round(float(dup["sim"]), 3),
+                "existing": {"name": dup["name"], "scope": dup["scope"], "description": dup["description"]},
+                "hint": "A very similar memory exists. Update it with memd_update, or pass force=true if this is genuinely different.",
+            }
+        row = saved["memory"]
         out: dict[str, Any] = {"status": "saved", "memory": _memory_out(row, body=False)}
         if chunk_pairs:
             out["chunks"] = len(chunk_pairs)
@@ -293,45 +196,14 @@ class Memd:
         return out
 
     async def get(self, name: str, scope: str | None = None, count_access: bool = True) -> dict[str, Any]:
-        async with self.pool.connection() as conn:
-            row = await self._find(conn, name, scope)
-            if count_access:
-                await conn.execute(
-                    "UPDATE memories SET access_count = access_count + 1, last_accessed_at = now() WHERE id = %s",
-                    (row["id"],),
-                )
-            out_links = await (
-                await conn.execute(
-                    "SELECT m.name, m.scope FROM links l JOIN memories m ON m.id = l.dst_id "
-                    "WHERE l.src_id = %s ORDER BY m.scope, m.name",
-                    (row["id"],),
-                )
-            ).fetchall()
-            in_links = await (
-                await conn.execute(
-                    "SELECT m.name, m.scope FROM links l JOIN memories m ON m.id = l.src_id "
-                    "WHERE l.dst_id = %s ORDER BY m.scope, m.name",
-                    (row["id"],),
-                )
-            ).fetchall()
-            sup_row = None
-            if row.get("supersedes"):
-                sup_row = await (
-                    await conn.execute("SELECT name, scope FROM memories WHERE id = %s", (row["supersedes"],))
-                ).fetchone()
-            sup_by = await (
-                await conn.execute(
-                    "SELECT name, scope FROM memories WHERE supersedes = %s ORDER BY scope, name",
-                    (row["id"],),
-                )
-            ).fetchall()
-        out = _memory_out(row)
-        out["links_to"] = [f"{r['scope']}/{r['name']}" for r in out_links]
-        out["linked_from"] = [f"{r['scope']}/{r['name']}" for r in in_links]
-        if sup_row:
-            out["supersedes"] = f"{sup_row['scope']}/{sup_row['name']}"
-        if sup_by:
-            out["superseded_by"] = [f"{r['scope']}/{r['name']}" for r in sup_by]
+        res = await self.store.get_memory(name, scope, count_access=count_access)
+        out = _memory_out(res["memory"])
+        out["links_to"] = res["links_to"]
+        out["linked_from"] = res["linked_from"]
+        if res["supersedes"]:
+            out["supersedes"] = res["supersedes"]
+        if res["superseded_by"]:
+            out["superseded_by"] = res["superseded_by"]
         return out
 
     async def update(
@@ -381,29 +253,33 @@ class Memd:
         # Embed without holding a connection, then apply under a row lock. If the memory changed
         # meanwhile (a concurrent update), start over from the new version so no edit is lost.
         for _attempt in range(3):
-            async with self.pool.connection() as conn:
-                row = await self._find(conn, name, scope)
+            row = await self.store.find_memory(name, scope)
             new_desc = (description if description is not None else row["description"]).strip()
             new_body = (body if body is not None else row["body"]).strip()
             if not new_desc or not new_body:
                 raise MemdError("description and body cannot be empty")
             self._guard(new_desc, new_body)
             emb, chunk_pairs = await self._prepare_memory_embeddings(new_desc, new_body)
-            async with self.pool.connection() as conn, conn.transaction():
-                locked = await self._find(conn, row["name"], row["scope"], lock=True)
-                if locked["updated_at"] != row["updated_at"]:
-                    continue
-                new_exp = None if clear_expiry else (exp_dt if expires_at is not None else locked.get("expires_at"))
-                if clear_supersedes:
-                    new_sup = None
-                elif supersedes is not None:
-                    new_sup = await self._resolve_supersedes(conn, supersedes, locked["scope"], self_id=locked["id"])
-                else:
-                    new_sup = locked.get("supersedes")
-                row = await self._apply_update(
-                    conn, locked, new_desc, new_body, type, status, norm_tags, new_exp, new_sup, emb, reason, chunk_pairs
-                )
-            out: dict[str, Any] = {"status": "updated", "memory": _memory_out(row, body=False)}
+            updated = await self.store.update_memory(
+                name=row["name"],
+                scope=row["scope"],
+                expected_updated_at=row["updated_at"],
+                description=new_desc,
+                body=new_body,
+                type=type,
+                status=status,
+                tags=norm_tags,
+                expires_at=exp_dt,
+                clear_expiry=clear_expiry,
+                supersedes=supersedes,
+                clear_supersedes=clear_supersedes,
+                embedding=emb,
+                chunk_pairs=chunk_pairs,
+                reason=reason,
+            )
+            if updated is None:
+                continue
+            out: dict[str, Any] = {"status": "updated", "memory": _memory_out(updated, body=False)}
             if chunk_pairs:
                 out["chunks"] = len(chunk_pairs)
             warn = _combine_warnings(
@@ -415,33 +291,12 @@ class Memd:
             return out
         raise MemdError(f"'{name}' kept changing during the update; try again")
 
-    async def _apply_update(
-        self, conn, row, new_desc, new_body, type, status, tags, new_exp, new_sup, emb, reason, chunk_pairs=()
-    ) -> dict[str, Any]:
-        await self._snapshot(conn, row, reason)
-        new_tags = list(row.get("tags") or []) if tags is None else tags
-        row = await (
-            await conn.execute(
-                f"UPDATE memories SET description=%s, body=%s, type=COALESCE(%s::memory_type, type), "
-                f"status=COALESCE(%s::memory_status, status), tags=%s::text[], expires_at=%s, supersedes=%s, "
-                f"content_hash=%s, embedding=%s, updated_at=now() "
-                f"WHERE id=%s RETURNING {_MEMORY_COLS}",
-                (new_desc, new_body, type, status, new_tags, new_exp, new_sup, _hash(new_desc, new_body), emb, row["id"]),
-            )
-        ).fetchone()
-        await self._replace_memory_chunks(conn, row["id"], list(chunk_pairs))
-        await self._relink(conn, row["id"], row["scope"], new_body)
-        return row
-
     async def forget(self, name: str, reason: str, scope: str | None = None) -> dict[str, Any]:
         if not isinstance(reason, str):
             raise MemdError("reason must be a string")
         self._guard(reason)
-        async with self.pool.connection() as conn, conn.transaction():
-            row = await self._find(conn, name, scope)
-            await self._snapshot(conn, row, f"forget: {reason}")
-            await conn.execute("UPDATE memories SET status='archived', updated_at=now() WHERE id=%s", (row["id"],))
-        return {"status": "archived", "name": row["name"], "scope": row["scope"]}
+        res = await self.store.forget_memory(name, reason, scope)
+        return {"status": "archived", "name": res["name"], "scope": res["scope"]}
 
     async def move(
         self,
@@ -475,57 +330,20 @@ class Memd:
             target_name = slugify(new_name)
         self._guard(reason, to_scope or "", new_name or "", target_name or "")
 
-        async with self.pool.connection() as conn, conn.transaction():
-            row = await self._find(conn, source_name, from_scope, lock=True, scope_param="from_scope")
-            final_scope = to_scope if to_scope is not None else row["scope"]
-            final_name = target_name if target_name is not None else row["name"]
-            if (final_scope, final_name) == (row["scope"], row["name"]):
-                raise MemdError(f"no change: '{row['name']}' is already at {row['scope']}/{row['name']}")
-            conflict = await (
-                await conn.execute(
-                    "SELECT status::text AS status FROM memories WHERE scope = %s AND name = %s AND id <> %s",
-                    (final_scope, final_name, row["id"]),
-                )
-            ).fetchone()
-            if conflict:
-                extra = f" (status: {conflict['status']})" if conflict["status"] != "active" else ""
-                raise MemdError(f"a memory named '{final_name}' already exists in scope {final_scope}{extra}")
-            await self._snapshot(conn, row, f"move to {final_scope}/{final_name}: {reason}")
-            try:
-                updated = await (
-                    await conn.execute(
-                        f"UPDATE memories SET scope = %s, name = %s, updated_at = now() "
-                        f"WHERE id = %s RETURNING {_MEMORY_COLS}",
-                        (final_scope, final_name, row["id"]),
-                    )
-                ).fetchone()
-            except psycopg.errors.UniqueViolation:
-                raise MemdError(f"a memory named '{final_name}' already exists in scope {final_scope}") from None
-            await self._relink(conn, updated["id"], final_scope, updated["body"])
-            incoming = await (
-                await conn.execute(
-                    "SELECT m.id, m.scope, m.name, m.body "
-                    "FROM links l JOIN memories m ON m.id = l.src_id "
-                    "WHERE l.dst_id = %s ORDER BY m.scope, m.name",
-                    (updated["id"],),
-                )
-            ).fetchall()
-            affected_backlinks: list[str] = []
-            scope_changed = final_scope != row["scope"]
-            name_changed = final_name != row["name"]
-            for src in incoming:
-                lost_visibility = scope_changed and final_scope != "global" and src["scope"] != final_scope
-                if lost_visibility:
-                    await self._relink(conn, src["id"], src["scope"], src["body"])
-                if lost_visibility or name_changed:
-                    affected_backlinks.append(f"{src['scope']}/{src['name']}")
+        moved = await self.store.move_memory(
+            source_name=source_name,
+            reason=reason,
+            from_scope=from_scope,
+            to_scope=to_scope,
+            target_name=target_name,
+        )
         result: dict[str, Any] = {
             "status": "moved",
-            "from": {"scope": row["scope"], "name": row["name"]},
-            "memory": _memory_out(updated, body=False),
+            "from": moved["from"],
+            "memory": _memory_out(moved["memory"], body=False),
         }
-        if affected_backlinks:
-            result["affected_backlinks"] = affected_backlinks
+        if moved["affected_backlinks"]:
+            result["affected_backlinks"] = moved["affected_backlinks"]
         return result
 
     async def list(
@@ -544,50 +362,26 @@ class Memd:
             raise MemdError(f"status must be one of {', '.join(MEMORY_STATUSES)}")
         _check_bool(include_expired, "include_expired")
         since_dt, until_dt = _parse_date_range(since, until)
-        conds, args = ["status = %s::memory_status"], [status]
-        if not include_expired and status == "active":
-            conds.append(_not_expired_sql())
         if scope:
             check_scope(scope)
-            if exact_scope:
-                conds.append("scope = %s")
-                args.append(scope)
-            else:
-                sf, sargs = scope_filter(scope)
-                conds.append(sf)
-                args += sargs
-        if type is not None:
-            if type not in TYPES:
-                raise MemdError(f"type must be one of {', '.join(TYPES)}")
-            conds.append("type = %s::memory_type")
-            args.append(type)
-        tf, targs = _tag_filter(tags, tag_mode)
-        if tf:
-            conds.append(tf)
-            args += targs
-        if since_dt is not None:
-            conds.append("updated_at >= %s")
-            args.append(since_dt)
-        if until_dt is not None:
-            conds.append("updated_at <= %s")
-            args.append(until_dt)
-        async with self.pool.connection() as conn:
-            rows = await (
-                await conn.execute(
-                    f"SELECT {_MEMORY_COLS} FROM memories WHERE {' AND '.join(conds)} ORDER BY scope, type, name", args
-                )
-            ).fetchall()
+        if type is not None and type not in TYPES:
+            raise MemdError(f"type must be one of {', '.join(TYPES)}")
+        _tag_filter(tags, tag_mode)
+        rows = await self.store.list_memories(
+            scope=scope,
+            type=type,
+            status=status,
+            exact_scope=exact_scope,
+            tags=normalize_tags(tags),
+            tag_mode=tag_mode,
+            include_expired=include_expired,
+            since_dt=since_dt,
+            until_dt=until_dt,
+        )
         return [_memory_out(r, body=False) for r in rows]
 
     async def history(self, name: str, scope: str | None = None) -> dict[str, Any]:
-        async with self.pool.connection() as conn:
-            row = await self._find(conn, name, scope)
-            hist = await (
-                await conn.execute(
-                    "SELECT id, changed_at, reason, snapshot FROM memory_history WHERE memory_id=%s ORDER BY id DESC",
-                    (row["id"],),
-                )
-            ).fetchall()
+        row, hist = await self.store.get_history(name, scope)
         return {
             "current": _memory_out(row),
             "versions": [
@@ -597,38 +391,21 @@ class Memd:
         }
 
     async def restore(self, name: str, version: int, scope: str | None = None) -> dict[str, Any]:
-        sup_ref: str | None = None
-        async with self.pool.connection() as conn:
-            row = await self._find(conn, name, scope)
-            h = await (
-                await conn.execute(
-                    "SELECT snapshot FROM memory_history WHERE id=%s AND memory_id=%s", (version, row["id"])
-                )
-            ).fetchone()
-            if not h:
-                raise MemdError(f"version {version} does not belong to '{row['name']}'")
-            snap = h["snapshot"]
-            if "supersedes" in snap:
-                if snap["supersedes"]:
-                    srow = await (
-                        await conn.execute("SELECT scope, name FROM memories WHERE id=%s", (snap["supersedes"],))
-                    ).fetchone()
-                    sup_ref = f"{srow['scope']}/{srow['name']}" if srow else ""
-                else:
-                    sup_ref = ""
+        data = await self.store.get_restore_snapshot(name, version, scope)
+        snap = data["snapshot"]
         exp_arg: str | None = None
         if "expires_at" in snap:
             exp_arg = snap["expires_at"] if snap["expires_at"] is not None else ""
         return await self.update(
-            row["name"],
-            row["scope"],
+            data["name"],
+            data["scope"],
             description=snap["description"],
             body=snap["body"],
             type=snap["type"],
             status=snap["status"],
             tags=snap.get("tags"),
             expires_at=exp_arg,
-            supersedes=sup_ref,
+            supersedes=data["supersedes_ref"],
             reason=f"restore of version {version}",
         )
 
