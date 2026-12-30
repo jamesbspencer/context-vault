@@ -18,7 +18,6 @@ from .client import sanitize_source
 from .config import Settings
 from .embed import Embedder
 from .errors import MemdError
-from .hooks_inbox import inbox_counts as _inbox_counts
 from .search import CANDIDATES, SIM_WEIGHT, Hit, boost, rrf, scope_filter, tsquery_from
 from .store import MEMORY_COLS as _MEMORY_COLS
 from .store import MemoryStore, PostgresStore
@@ -102,19 +101,6 @@ class Memd:
                 return chunk_embs[0], list(zip(chunks, chunk_embs, strict=True))
         [emb] = await self._embed_passages([f"{description}\n\n{body}"])
         return emb, []
-
-    async def _replace_memory_chunks(
-        self, conn, memory_id, chunk_pairs: list[tuple[chunker.Chunk, np.ndarray]], *, clear: bool = True
-    ) -> None:
-        if clear:
-            await conn.execute("DELETE FROM memory_chunks WHERE memory_id = %s", (memory_id,))
-        if chunk_pairs:
-            async with conn.cursor() as cur:
-                await cur.executemany(
-                    "INSERT INTO memory_chunks (memory_id, ord, heading_path, text, embedding) "
-                    "VALUES (%s, %s, %s, %s, %s)",
-                    [(memory_id, i, c.heading_path, c.text, e) for i, (c, e) in enumerate(chunk_pairs)],
-                )
 
     # ── memories ───────────────────────────────────────────────────────────
     @staticmethod
@@ -1256,18 +1242,7 @@ class Memd:
         return {"status": "archived", "document_id": document_id, "subpages_archived": subs}
 
     async def stats(self) -> dict[str, Any]:
-        async with self.pool.connection() as conn:
-            row = await (
-                await conn.execute(
-                    "SELECT (SELECT count(*) FROM memories WHERE status='active') AS memories, "
-                    "(SELECT count(*) FROM memories WHERE status='archived') AS archived, "
-                    "(SELECT count(*) FROM documents WHERE status='active') AS documents, "
-                    "(SELECT count(*) FROM chunks) AS chunks, "
-                    "(SELECT max(version) FROM schema_migrations) AS schema"
-                )
-            ).fetchone()
-            counts = await _inbox_counts(conn)
-        return {**row, "inbox_pending": counts["pending"], "inbox_unreadable": counts["unreadable"]}
+        return await self.store.get_stats()
 
     async def backfill_memory_chunks(self, scope: str | None = None) -> dict[str, Any]:
         """Populate `memory_chunks` for pre-existing oversized active memories that have none yet."""
@@ -1275,16 +1250,7 @@ class Memd:
             if not isinstance(scope, str):
                 raise MemdError("scope must be a string")
             check_scope(scope)
-        sf, sargs = scope_filter(scope, "m.scope")
-        async with self.pool.connection() as conn:
-            rows = await (
-                await conn.execute(
-                    "SELECT m.id, m.name, m.scope, m.description, m.body, m.updated_at, "
-                    "(SELECT count(*) FROM memory_chunks mc WHERE mc.memory_id = m.id) AS nchunks "
-                    f"FROM memories m WHERE m.status = 'active' AND {sf} ORDER BY m.scope, m.name",
-                    sargs,
-                )
-            ).fetchall()
+        rows = await self.store.list_active_for_backfill(scope)
         chunked = 0
         chunks_created = 0
         skipped_already_chunked = 0
@@ -1298,17 +1264,9 @@ class Memd:
             emb, chunk_pairs = await self._prepare_memory_embeddings(row["description"], row["body"])
             if not chunk_pairs:
                 continue
-            async with self.pool.connection() as conn, conn.transaction():
-                locked = await (
-                    await conn.execute(
-                        "SELECT id, updated_at FROM memories WHERE id = %s FOR NO KEY UPDATE", (row["id"],)
-                    )
-                ).fetchone()
-                if not locked or locked["updated_at"] != row["updated_at"]:
-                    skipped_concurrent += 1
-                    continue
-                await conn.execute("UPDATE memories SET embedding = %s WHERE id = %s", (emb, row["id"]))
-                await self._replace_memory_chunks(conn, row["id"], chunk_pairs)
+            if not await self.store.apply_memory_chunks(row["id"], row["updated_at"], emb, chunk_pairs):
+                skipped_concurrent += 1
+                continue
             chunked += 1
             chunks_created += len(chunk_pairs)
         return {
@@ -1341,51 +1299,10 @@ class Memd:
         stale_days = _clamp_int(stale_days, "stale_days", 1, 3650)
         expiring_soon_days = _clamp_int(expiring_soon_days, "expiring_soon_days", 1, 365)
 
-        sf, sargs = scope_filter(scope)
-        sfm, sm_args = scope_filter(scope, "m.scope")
-        sfa, sa_args = scope_filter(scope, "a.scope")
-        sfb, sb_args = scope_filter(scope, "b.scope")
         max_dist = max(0.0, 1.0 - threshold)
-
-        async with self.pool.connection() as conn, conn.transaction():
-            await conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-            await conn.execute("SET LOCAL statement_timeout = '10s'")
-            active_rows = await (
-                await conn.execute(
-                    "SELECT m.name, m.scope, m.type::text AS type, m.description, m.body, m.expires_at, "
-                    "(SELECT count(*) FROM memory_chunks mc WHERE mc.memory_id = m.id) AS nchunks "
-                    f"FROM memories m WHERE m.status = 'active' AND {sfm} ORDER BY m.scope, m.name",
-                    sm_args,
-                )
-            ).fetchall()
-            # Use a LATERAL top-10 HNSW neighbor lookup per active memory (O(N log N)) and
-            # deduplicate unordered pairs with a.id < b.id outside the LATERAL.
-            pair_rows = await (
-                await conn.execute(
-                    "SELECT a.name AS a_name, a.scope AS a_scope, a.type::text AS a_type, a.description AS a_description, "
-                    "b.name AS b_name, b.scope AS b_scope, b.type::text AS b_type, b.description AS b_description, "
-                    "1 - b.dist AS sim "
-                    "FROM memories a "
-                    "CROSS JOIN LATERAL ("
-                    "  SELECT b.id, b.name, b.scope, b.type, b.description, (b.embedding <=> a.embedding) AS dist "
-                    f"  FROM memories b WHERE b.status = 'active' AND {sfb} AND b.id <> a.id "
-                    "  ORDER BY b.embedding <=> a.embedding ASC LIMIT 10"
-                    ") b "
-                    f"WHERE a.status = 'active' AND {sfa} AND a.id < b.id AND b.dist <= %s "
-                    "ORDER BY b.dist ASC, a.scope, a.name, b.scope, b.name LIMIT %s",
-                    [*sb_args, *sa_args, max_dist, max_pairs],
-                )
-            ).fetchall()
-            stale_rows = await (
-                await conn.execute(
-                    "SELECT name, scope, type::text AS type, description, updated_at, last_accessed_at, access_count "
-                    f"FROM memories WHERE status = 'active' AND {sf} "
-                    "AND updated_at < now() - make_interval(days => %s) "
-                    "AND (last_accessed_at IS NULL OR last_accessed_at < now() - make_interval(days => %s)) "
-                    "ORDER BY updated_at ASC, scope, name LIMIT %s",
-                    [*sargs, stale_days, stale_days, max_pairs],
-                )
-            ).fetchall()
+        active_rows, pair_rows, stale_rows = await self.store.fetch_dream_snapshot(
+            scope=scope, max_dist=max_dist, max_pairs=max_pairs, stale_days=stale_days
+        )
 
         active_keys = {(r["scope"], r["name"]) for r in active_rows}
         broken_links, broken_total = dream.find_broken_links(active_rows, active_keys, limit=max_pairs)

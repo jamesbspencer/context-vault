@@ -370,3 +370,63 @@ class FakeMemoryStore:
             else:
                 sup_ref = ""
         return {"name": row["name"], "scope": row["scope"], "snapshot": snap, "supersedes_ref": sup_ref}
+
+    async def get_stats(self) -> dict[str, Any]:
+        active = sum(1 for r in self.rows.values() if r["status"] == "active")
+        archived = sum(1 for r in self.rows.values() if r["status"] == "archived")
+        return {
+            "memories": active,
+            "archived": archived,
+            "documents": 0,
+            "chunks": 0,
+            "schema": 0,
+            "inbox_pending": 0,
+            "inbox_unreadable": 0,
+        }
+
+    async def list_active_for_backfill(self, scope: str | None) -> list[dict[str, Any]]:
+        out = []
+        for r in self.rows.values():
+            if r["status"] != "active":
+                continue
+            if scope and r["scope"] not in (scope, "global"):
+                continue
+            out.append({**_copy_row(r), "nchunks": len(self.chunks.get(r["id"], []))})
+        return sorted(out, key=lambda r: (r["scope"], r["name"]))
+
+    async def apply_memory_chunks(
+        self,
+        memory_id: Any,
+        expected_updated_at: datetime,
+        embedding: Any,
+        chunk_pairs: list[tuple[chunker.Chunk, Any]],
+    ) -> bool:
+        row = self.rows.get(memory_id)
+        if not row or row["updated_at"] != expected_updated_at:
+            return False
+        self.chunks[memory_id] = list(chunk_pairs)
+        return True
+
+    async def fetch_dream_snapshot(
+        self,
+        *,
+        scope: str | None,
+        max_dist: float,
+        max_pairs: int,
+        stale_days: int,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+        cutoff = datetime.now(timezone.utc) - timedelta(days=stale_days)
+        active = []
+        stale = []
+        for r in self.rows.values():
+            if r["status"] != "active":
+                continue
+            if scope and r["scope"] not in (scope, "global"):
+                continue
+            active.append({**_copy_row(r), "nchunks": len(self.chunks.get(r["id"], []))})
+            last_acc = r.get("last_accessed_at")
+            if r["updated_at"] < cutoff and (last_acc is None or last_acc < cutoff):
+                stale.append(_copy_row(r))
+        active.sort(key=lambda r: (r["scope"], r["name"]))
+        stale.sort(key=lambda r: (r["updated_at"], r["scope"], r["name"]))
+        return active, [], stale[:max_pairs]

@@ -4,6 +4,18 @@ Notable changes to `memd` (`context-vault`).
 
 ## Unreleased
 
+- **Memory storage seam — slice 1 (`memd/store.py`, `memd/service.py`, `tests/fake_store.py`, `tests/test_move.py`)** (#40):
+  - Extracted the `MemoryStore` protocol and `PostgresStore` adapter covering memory CRUD, `move`, links, and history (owning transactions, `FOR NO KEY UPDATE`, `UniqueViolation` mapping, snapshots, supersedes resolution, and wikilink resolution via `dream.link_slug`).
+  - Added optional `store` injection on `Memd.__init__` (defaulting to `PostgresStore(pool)`) and an in-memory `FakeMemoryStore` test adapter.
+  - Migrated `tests/test_move.py` to `FakeMemoryStore` (retaining a focused `PostgresStore` lock/race test) and removed unused imports from `memd/service.py`.
+
+- **Audit must-fix hardening (`memd/guard.py`, `memd/server.py`, `memd/store.py`, `cli/memd_cli.py`, `memd_ui/config.py`, `tests/conftest.py`, `tests/test_guard.py`, `docs/reference.md`)** (#41):
+  - Hardened `password-assignment` in `memd/guard.py` to detect underscore/hyphen-prefixed env keys (`DB_PASSWORD=`, `POSTGRES_PASSWORD=`, `MEMD_API_TOKEN=`) and `api_token`/`auth_token` using a non-consuming `\b` boundary that preserves surrounding delimiters during `redact()` and keeps URL/code delimiters matching.
+  - Scrubbed `/api/rpc` database rejection logs in `memd/server.py` to emit only exception class and `SQLSTATE` (no raw `DETAIL`).
+  - Moved `psycopg` to module-top in `memd/store.py`, caught `UniqueViolation` in `PostgresStore.save_memory` as `MemdError`, and locked `PostgresStore.forget_memory` with `FOR NO KEY UPDATE`.
+  - Added ASCII control-char and port-range (`1..65535`) validation to `cli/memd_cli.py` and `memd_ui/config.py`.
+  - Added `memd.store` to `_CACHED_MEMD` in `tests/conftest.py` and synced `docs/reference.md`.
+
 ## 0.1.3 — 2026-12-29
 
 - **Release `0.1.3`**:
