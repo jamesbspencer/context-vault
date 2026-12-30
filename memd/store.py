@@ -1,0 +1,506 @@
+"""Internal storage seam for memd memory operations and its Postgres adapter."""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime
+from typing import Any, Protocol
+
+from . import chunker, dream
+from .errors import MemdError
+from .search import scope_filter
+from .validation import (
+    check_scope,
+    not_expired_sql,
+    slugify,
+    tag_filter,
+)
+from .validation import hash_parts as _hash
+from .validation import iso as _iso
+
+MEMORY_COLS = (
+    "id, name, scope, type::text AS type, description, body, status::text AS status, source, tags, "
+    "expires_at, supersedes, created_at, updated_at, access_count, last_accessed_at"
+)
+
+
+class MemoryStore(Protocol):
+    """Atomic domain-level persistence seam for memories, links, and history."""
+
+    async def find_memory(self, name: str, scope: str | None) -> dict[str, Any]: ...
+
+    async def save_memory(
+        self,
+        *,
+        name: str,
+        type: str,
+        description: str,
+        body: str,
+        scope: str,
+        source: str,
+        tags: list[str],
+        expires_at: datetime | None,
+        supersedes: str | None,
+        embedding: Any,
+        chunk_pairs: list[tuple[chunker.Chunk, Any]],
+        created_at: datetime | None,
+        force: bool,
+        dedup_threshold: float,
+    ) -> dict[str, Any]: ...
+
+    async def get_memory(
+        self, name: str, scope: str | None, *, count_access: bool = True
+    ) -> dict[str, Any]: ...
+
+    async def update_memory(
+        self,
+        *,
+        name: str,
+        scope: str,
+        expected_updated_at: datetime,
+        description: str,
+        body: str,
+        type: str | None,
+        status: str | None,
+        tags: list[str] | None,
+        expires_at: datetime | None,
+        clear_expiry: bool,
+        supersedes: str | None,
+        clear_supersedes: bool,
+        embedding: Any,
+        chunk_pairs: list[tuple[chunker.Chunk, Any]],
+        reason: str,
+    ) -> dict[str, Any] | None: ...
+
+    async def forget_memory(self, name: str, reason: str, scope: str | None) -> dict[str, Any]: ...
+
+    async def move_memory(
+        self,
+        *,
+        source_name: str,
+        reason: str,
+        from_scope: str | None,
+        to_scope: str | None,
+        target_name: str | None,
+    ) -> dict[str, Any]: ...
+
+    async def list_memories(
+        self,
+        *,
+        scope: str | None,
+        type: str | None,
+        status: str,
+        exact_scope: bool,
+        tags: list[str] | None,
+        tag_mode: str,
+        include_expired: bool,
+        since_dt: datetime | None,
+        until_dt: datetime | None,
+    ) -> list[dict[str, Any]]: ...
+
+    async def get_history(self, name: str, scope: str | None) -> tuple[dict[str, Any], list[dict[str, Any]]]: ...
+
+    async def get_restore_snapshot(self, name: str, version: int, scope: str | None) -> dict[str, Any]: ...
+
+
+class PostgresStore:
+    """Postgres/pgvector adapter implementing MemoryStore."""
+
+    def __init__(self, pool: Any):
+        self.pool = pool
+
+    async def _find(
+        self, conn: Any, name: str, scope: str | None, *, lock: bool = False, scope_param: str = "scope"
+    ) -> dict[str, Any]:
+        name = slugify(name)
+        lock_sql = " FOR NO KEY UPDATE" if lock else ""
+        if scope:
+            check_scope(scope)
+            cur = await conn.execute(
+                f"SELECT {MEMORY_COLS} FROM memories WHERE name = %s AND scope = %s{lock_sql}", (name, scope)
+            )
+            row = await cur.fetchone()
+            if not row:
+                raise MemdError(f"no memory named '{name}' in scope {scope}")
+            return row
+        rows = await (
+            await conn.execute(f"SELECT {MEMORY_COLS} FROM memories WHERE name = %s ORDER BY scope{lock_sql}", (name,))
+        ).fetchall()
+        if not rows:
+            raise MemdError(f"no memory named '{name}'")
+        if len(rows) > 1:
+            scopes = ", ".join(r["scope"] for r in rows)
+            raise MemdError(f"'{name}' exists in several scopes ({scopes}); pass {scope_param}")
+        return rows[0]
+
+    async def _replace_chunks(
+        self, conn: Any, memory_id: Any, chunk_pairs: list[tuple[chunker.Chunk, Any]], *, clear: bool = True
+    ) -> None:
+        if clear:
+            await conn.execute("DELETE FROM memory_chunks WHERE memory_id = %s", (memory_id,))
+        if chunk_pairs:
+            async with conn.cursor() as cur:
+                await cur.executemany(
+                    "INSERT INTO memory_chunks (memory_id, ord, heading_path, text, embedding) "
+                    "VALUES (%s, %s, %s, %s, %s)",
+                    [(memory_id, i, c.heading_path, c.text, e) for i, (c, e) in enumerate(chunk_pairs)],
+                )
+
+    async def _relink(self, conn: Any, mem_id: Any, scope: str, body: str) -> None:
+        await conn.execute("DELETE FROM links WHERE src_id = %s", (mem_id,))
+        targets = {slug for raw in dream.LINK_RE.findall(body) if (slug := dream.link_slug(raw))}
+        for target in targets:
+            cur = await conn.execute(
+                "SELECT id FROM memories WHERE name = %s AND scope IN (%s, 'global') "
+                "ORDER BY (scope = %s) DESC LIMIT 1",
+                (target, scope, scope),
+            )
+            row = await cur.fetchone()
+            if row and row["id"] != mem_id:
+                await conn.execute(
+                    "INSERT INTO links (src_id, dst_id) VALUES (%s, %s) ON CONFLICT DO NOTHING", (mem_id, row["id"])
+                )
+
+    async def _resolve_supersedes(
+        self, conn: Any, ref: str, scope: str, self_id: Any | None = None
+    ) -> Any:
+        if not isinstance(ref, str) or not ref.strip():
+            raise MemdError("supersedes must be a memory name or 'scope/name'")
+        raw = ref.strip()
+        if "/" in raw:
+            ref_scope, ref_name = raw.split("/", 1)
+            check_scope(ref_scope)
+            target_slug = slugify(ref_name)
+            row = await (
+                await conn.execute(
+                    "SELECT id FROM memories WHERE scope = %s AND name = %s", (ref_scope, target_slug)
+                )
+            ).fetchone()
+            if not row:
+                raise MemdError(f"supersedes target '{ref_scope}/{target_slug}' not found")
+        else:
+            target_slug = slugify(raw)
+            row = await (
+                await conn.execute(
+                    "SELECT id FROM memories WHERE name = %s AND scope IN (%s, 'global') "
+                    "ORDER BY (scope = %s) DESC LIMIT 1",
+                    (target_slug, scope, scope),
+                )
+            ).fetchone()
+            if not row:
+                raise MemdError(f"supersedes target '{target_slug}' not found in scope {scope} or global")
+        if self_id is not None and str(row["id"]) == str(self_id):
+            raise MemdError("a memory cannot supersede itself")
+        return row["id"]
+
+    async def _snapshot(self, conn: Any, row: dict[str, Any], reason: str) -> None:
+        snap = {k: row[k] for k in ("name", "scope", "type", "description", "body", "status", "source")}
+        snap["tags"] = list(row.get("tags") or [])
+        snap["expires_at"] = _iso(row.get("expires_at"))
+        snap["supersedes"] = str(row["supersedes"]) if row.get("supersedes") else None
+        snap["updated_at"] = _iso(row["updated_at"])
+        await conn.execute(
+            "INSERT INTO memory_history (memory_id, snapshot, reason) VALUES (%s, %s, %s)",
+            (row["id"], json.dumps(snap), reason),
+        )
+
+    async def find_memory(self, name: str, scope: str | None) -> dict[str, Any]:
+        async with self.pool.connection() as conn:
+            return await self._find(conn, name, scope)
+
+    async def save_memory(
+        self,
+        *,
+        name: str,
+        type: str,
+        description: str,
+        body: str,
+        scope: str,
+        source: str,
+        tags: list[str],
+        expires_at: datetime | None,
+        supersedes: str | None,
+        embedding: Any,
+        chunk_pairs: list[tuple[chunker.Chunk, Any]],
+        created_at: datetime | None,
+        force: bool,
+        dedup_threshold: float,
+    ) -> dict[str, Any]:
+        async with self.pool.connection() as conn, conn.transaction():
+            existing = await (
+                await conn.execute(
+                    "SELECT status::text AS status FROM memories WHERE name=%s AND scope=%s", (name, scope)
+                )
+            ).fetchone()
+            if existing:
+                hint = (
+                    "use memd_update"
+                    if existing["status"] != "archived"
+                    else "it is archived; use memd_update to revive it"
+                )
+                raise MemdError(f"a memory named '{name}' already exists in {scope}; {hint}")
+            if not force:
+                sf, args = scope_filter(scope)
+                dup = await (
+                    await conn.execute(
+                        f"SELECT name, scope, description, 1 - (embedding <=> %s) AS sim FROM memories "
+                        f"WHERE status = 'active' AND {not_expired_sql()} AND {sf} ORDER BY embedding <=> %s LIMIT 1",
+                        [embedding, *args, embedding],
+                    )
+                ).fetchone()
+                if dup and dup["sim"] >= dedup_threshold:
+                    return {"duplicate": dup}
+            sup_id = await self._resolve_supersedes(conn, supersedes, scope) if supersedes is not None else None
+            row = await (
+                await conn.execute(
+                    f"INSERT INTO memories (name, scope, type, description, body, source, tags, expires_at, supersedes, "
+                    f"content_hash, embedding, created_at, updated_at) "
+                    f"VALUES (%s, %s, %s, %s, %s, %s, %s::text[], %s, %s, %s, %s, "
+                    f"COALESCE(%s::timestamptz, now()), COALESCE(%s::timestamptz, now())) "
+                    f"RETURNING {MEMORY_COLS}",
+                    (
+                        name, scope, type, description, body, source, tags, expires_at, sup_id,
+                        _hash(description, body), embedding, created_at, created_at,
+                    ),
+                )
+            ).fetchone()
+            await self._replace_chunks(conn, row["id"], chunk_pairs, clear=False)
+            await self._relink(conn, row["id"], scope, body)
+        return {"memory": row}
+
+    async def get_memory(
+        self, name: str, scope: str | None, *, count_access: bool = True
+    ) -> dict[str, Any]:
+        async with self.pool.connection() as conn:
+            row = await self._find(conn, name, scope)
+            if count_access:
+                await conn.execute(
+                    "UPDATE memories SET access_count = access_count + 1, last_accessed_at = now() WHERE id = %s",
+                    (row["id"],),
+                )
+            out_links = await (
+                await conn.execute(
+                    "SELECT m.name, m.scope FROM links l JOIN memories m ON m.id = l.dst_id "
+                    "WHERE l.src_id = %s ORDER BY m.scope, m.name",
+                    (row["id"],),
+                )
+            ).fetchall()
+            in_links = await (
+                await conn.execute(
+                    "SELECT m.name, m.scope FROM links l JOIN memories m ON m.id = l.src_id "
+                    "WHERE l.dst_id = %s ORDER BY m.scope, m.name",
+                    (row["id"],),
+                )
+            ).fetchall()
+            sup_row = None
+            if row.get("supersedes"):
+                sup_row = await (
+                    await conn.execute("SELECT name, scope FROM memories WHERE id = %s", (row["supersedes"],))
+                ).fetchone()
+            sup_by = await (
+                await conn.execute(
+                    "SELECT name, scope FROM memories WHERE supersedes = %s ORDER BY scope, name",
+                    (row["id"],),
+                )
+            ).fetchall()
+        return {
+            "memory": row,
+            "links_to": [f"{r['scope']}/{r['name']}" for r in out_links],
+            "linked_from": [f"{r['scope']}/{r['name']}" for r in in_links],
+            "supersedes": f"{sup_row['scope']}/{sup_row['name']}" if sup_row else None,
+            "superseded_by": [f"{r['scope']}/{r['name']}" for r in sup_by],
+        }
+
+    async def update_memory(
+        self,
+        *,
+        name: str,
+        scope: str,
+        expected_updated_at: datetime,
+        description: str,
+        body: str,
+        type: str | None,
+        status: str | None,
+        tags: list[str] | None,
+        expires_at: datetime | None,
+        clear_expiry: bool,
+        supersedes: str | None,
+        clear_supersedes: bool,
+        embedding: Any,
+        chunk_pairs: list[tuple[chunker.Chunk, Any]],
+        reason: str,
+    ) -> dict[str, Any] | None:
+        async with self.pool.connection() as conn, conn.transaction():
+            locked = await self._find(conn, name, scope, lock=True)
+            if locked["updated_at"] != expected_updated_at:
+                return None
+            new_exp = None if clear_expiry else (expires_at if expires_at is not None else locked.get("expires_at"))
+            if clear_supersedes:
+                new_sup = None
+            elif supersedes is not None:
+                new_sup = await self._resolve_supersedes(conn, supersedes, locked["scope"], self_id=locked["id"])
+            else:
+                new_sup = locked.get("supersedes")
+            await self._snapshot(conn, locked, reason)
+            new_tags = list(locked.get("tags") or []) if tags is None else tags
+            row = await (
+                await conn.execute(
+                    f"UPDATE memories SET description=%s, body=%s, type=COALESCE(%s::memory_type, type), "
+                    f"status=COALESCE(%s::memory_status, status), tags=%s::text[], expires_at=%s, supersedes=%s, "
+                    f"content_hash=%s, embedding=%s, updated_at=now() "
+                    f"WHERE id=%s RETURNING {MEMORY_COLS}",
+                    (
+                        description, body, type, status, new_tags, new_exp, new_sup,
+                        _hash(description, body), embedding, locked["id"],
+                    ),
+                )
+            ).fetchone()
+            await self._replace_chunks(conn, row["id"], list(chunk_pairs))
+            await self._relink(conn, row["id"], row["scope"], body)
+            return row
+
+    async def forget_memory(self, name: str, reason: str, scope: str | None) -> dict[str, Any]:
+        async with self.pool.connection() as conn, conn.transaction():
+            row = await self._find(conn, name, scope)
+            await self._snapshot(conn, row, f"forget: {reason}")
+            await conn.execute("UPDATE memories SET status='archived', updated_at=now() WHERE id=%s", (row["id"],))
+        return {"name": row["name"], "scope": row["scope"]}
+
+    async def move_memory(
+        self,
+        *,
+        source_name: str,
+        reason: str,
+        from_scope: str | None,
+        to_scope: str | None,
+        target_name: str | None,
+    ) -> dict[str, Any]:
+        import psycopg
+
+        async with self.pool.connection() as conn, conn.transaction():
+            row = await self._find(conn, source_name, from_scope, lock=True, scope_param="from_scope")
+            final_scope = to_scope if to_scope is not None else row["scope"]
+            final_name = target_name if target_name is not None else row["name"]
+            if (final_scope, final_name) == (row["scope"], row["name"]):
+                raise MemdError(f"no change: '{row['name']}' is already at {row['scope']}/{row['name']}")
+            conflict = await (
+                await conn.execute(
+                    "SELECT status::text AS status FROM memories WHERE scope = %s AND name = %s AND id <> %s",
+                    (final_scope, final_name, row["id"]),
+                )
+            ).fetchone()
+            if conflict:
+                extra = f" (status: {conflict['status']})" if conflict["status"] != "active" else ""
+                raise MemdError(f"a memory named '{final_name}' already exists in scope {final_scope}{extra}")
+            await self._snapshot(conn, row, f"move to {final_scope}/{final_name}: {reason}")
+            try:
+                updated = await (
+                    await conn.execute(
+                        f"UPDATE memories SET scope = %s, name = %s, updated_at = now() "
+                        f"WHERE id = %s RETURNING {MEMORY_COLS}",
+                        (final_scope, final_name, row["id"]),
+                    )
+                ).fetchone()
+            except psycopg.errors.UniqueViolation:
+                raise MemdError(f"a memory named '{final_name}' already exists in scope {final_scope}") from None
+            await self._relink(conn, updated["id"], final_scope, updated["body"])
+            incoming = await (
+                await conn.execute(
+                    "SELECT m.id, m.scope, m.name, m.body "
+                    "FROM links l JOIN memories m ON m.id = l.src_id "
+                    "WHERE l.dst_id = %s ORDER BY m.scope, m.name",
+                    (updated["id"],),
+                )
+            ).fetchall()
+            affected_backlinks: list[str] = []
+            scope_changed = final_scope != row["scope"]
+            name_changed = final_name != row["name"]
+            for src in incoming:
+                lost_visibility = scope_changed and final_scope != "global" and src["scope"] != final_scope
+                if lost_visibility:
+                    await self._relink(conn, src["id"], src["scope"], src["body"])
+                if lost_visibility or name_changed:
+                    affected_backlinks.append(f"{src['scope']}/{src['name']}")
+        return {
+            "from": {"scope": row["scope"], "name": row["name"]},
+            "memory": updated,
+            "affected_backlinks": affected_backlinks,
+        }
+
+    async def list_memories(
+        self,
+        *,
+        scope: str | None,
+        type: str | None,
+        status: str,
+        exact_scope: bool,
+        tags: list[str] | None,
+        tag_mode: str,
+        include_expired: bool,
+        since_dt: datetime | None,
+        until_dt: datetime | None,
+    ) -> list[dict[str, Any]]:
+        conds, args = ["status = %s::memory_status"], [status]
+        if not include_expired and status == "active":
+            conds.append(not_expired_sql())
+        if scope:
+            check_scope(scope)
+            if exact_scope:
+                conds.append("scope = %s")
+                args.append(scope)
+            else:
+                sf, sargs = scope_filter(scope)
+                conds.append(sf)
+                args += sargs
+        if type is not None:
+            conds.append("type = %s::memory_type")
+            args.append(type)
+        tf, targs = tag_filter(tags, tag_mode)
+        if tf:
+            conds.append(tf)
+            args += targs
+        if since_dt is not None:
+            conds.append("updated_at >= %s")
+            args.append(since_dt)
+        if until_dt is not None:
+            conds.append("updated_at <= %s")
+            args.append(until_dt)
+        async with self.pool.connection() as conn:
+            return await (
+                await conn.execute(
+                    f"SELECT {MEMORY_COLS} FROM memories WHERE {' AND '.join(conds)} ORDER BY scope, type, name", args
+                )
+            ).fetchall()
+
+    async def get_history(self, name: str, scope: str | None) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        async with self.pool.connection() as conn:
+            row = await self._find(conn, name, scope)
+            hist = await (
+                await conn.execute(
+                    "SELECT id, changed_at, reason, snapshot FROM memory_history WHERE memory_id=%s ORDER BY id DESC",
+                    (row["id"],),
+                )
+            ).fetchall()
+        return row, hist
+
+    async def get_restore_snapshot(self, name: str, version: int, scope: str | None) -> dict[str, Any]:
+        sup_ref: str | None = None
+        async with self.pool.connection() as conn:
+            row = await self._find(conn, name, scope)
+            h = await (
+                await conn.execute(
+                    "SELECT snapshot FROM memory_history WHERE id=%s AND memory_id=%s", (version, row["id"])
+                )
+            ).fetchone()
+            if not h:
+                raise MemdError(f"version {version} does not belong to '{row['name']}'")
+            snap = h["snapshot"]
+            if "supersedes" in snap:
+                if snap["supersedes"]:
+                    srow = await (
+                        await conn.execute("SELECT scope, name FROM memories WHERE id=%s", (snap["supersedes"],))
+                    ).fetchone()
+                    sup_ref = f"{srow['scope']}/{srow['name']}" if srow else ""
+                else:
+                    sup_ref = ""
+        return {"name": row["name"], "scope": row["scope"], "snapshot": snap, "supersedes_ref": sup_ref}

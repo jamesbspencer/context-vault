@@ -1,16 +1,17 @@
-"""Unit tests for Memd.move() (atomic re-scope and rename) and server wiring."""
+"""Unit tests for Memd.move() via FakeMemoryStore, PostgresStore lock/race checks, and server wiring."""
 
 from __future__ import annotations
 
 import ast
 import asyncio
+import types
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
 
 from conftest import load_service_module
+from fake_store import FakeMemoryStore
 
 SERVER_PATH = Path(__file__).resolve().parent.parent / "memd" / "server.py"
 
@@ -23,105 +24,20 @@ def _load_service_module(monkeypatch: pytest.MonkeyPatch):
     return load_service_module(monkeypatch, unique_violation=_FakeUniqueViolation)
 
 
-class _FakeCursor:
-    def __init__(self, one=None, many=None):
-        self._one = one
-        self._many = many if many is not None else []
-
-    async def fetchone(self):
-        return self._one
-
-    async def fetchall(self):
-        return self._many
-
-
-class _FakeConn:
-    def __init__(
-        self,
-        *,
-        rows: list[dict],
-        conflict: dict | None = None,
-        incoming: list[dict] | None = None,
-        raise_unique_on_update: bool = False,
-        unique_exc_cls=None,
-    ):
-        self.rows = rows
-        self.conflict = conflict
-        self.incoming = incoming or []
-        self.raise_unique_on_update = raise_unique_on_update
-        self.unique_exc_cls = unique_exc_cls or _FakeUniqueViolation
-        self.queries: list[tuple[str, tuple]] = []
-
-    @asynccontextmanager
-    async def transaction(self):
-        yield
-
-    async def execute(self, sql: str, params=()):
-        self.queries.append((sql, tuple(params)))
-        if sql.startswith("SELECT ") and "FROM memories WHERE name = %s AND scope = %s" in sql:
-            matches = [r for r in self.rows if r["name"] == params[0] and r["scope"] == params[1]]
-            return _FakeCursor(one=matches[0] if matches else None)
-        if sql.startswith("SELECT ") and "FROM memories WHERE name = %s ORDER BY scope" in sql:
-            matches = [r for r in self.rows if r["name"] == params[0]]
-            return _FakeCursor(many=matches)
-        if sql.startswith("SELECT status::text AS status FROM memories WHERE scope = %s AND name = %s"):
-            return _FakeCursor(one=self.conflict)
-        if sql.startswith("INSERT INTO memory_history"):
-            return _FakeCursor()
-        if sql.startswith("UPDATE memories SET scope = %s, name = %s"):
-            if self.raise_unique_on_update:
-                raise self.unique_exc_cls("duplicate key")
-            base = dict(self.rows[0])
-            base["scope"], base["name"] = params[0], params[1]
-            return _FakeCursor(one=base)
-        if "FROM links l JOIN memories m ON m.id = l.src_id" in sql:
-            return _FakeCursor(many=self.incoming)
-        if sql.startswith(("DELETE FROM links", "SELECT id FROM memories WHERE name = %s", "INSERT INTO links")):
-            return _FakeCursor()
-        raise AssertionError(f"Unexpected SQL: {sql}")
-
-
-class _FakePool:
-    def __init__(self, conn: _FakeConn):
-        self._conn = conn
-
-    @asynccontextmanager
-    async def connection(self):
-        yield self._conn
-
-
-def _sample_row(scope="project:alpha", name="old-note", body="See [[other]] and [[---]].", mem_id="id-1"):
-    now = datetime(2026, 12, 13, 0, 0, tzinfo=timezone.utc)
-    return {
-        "id": mem_id,
-        "name": name,
-        "type": "project",
-        "description": "desc",
-        "body": body,
-        "scope": scope,
-        "status": "active",
-        "source": "mcp",
-        "created_at": now,
-        "updated_at": now,
-        "access_count": 1,
-    }
-
-
-def _make_svc(svc_mod, conn: _FakeConn):
-    svc = object.__new__(svc_mod.Memd)
-    svc.pool = _FakePool(conn)
-    return svc
+def _make_svc(svc_mod, store: FakeMemoryStore):
+    return svc_mod.Memd(types.SimpleNamespace(), pool=None, embedder=None, store=store)
 
 
 def test_move_and_rename_relinks_and_reports_affected_backlinks(monkeypatch):
     svc_mod = _load_service_module(monkeypatch)
-    row = _sample_row(scope="global", name="shared-tip", body="Links [[peer]] and [[---]].")
-    incoming = [
-        {"id": "id-a", "scope": "project:a", "name": "caller-a", "body": "Uses [[shared-tip]]"},
-        {"id": "id-b", "scope": "project:b", "name": "caller-b", "body": "Uses [[shared-tip]]"},
-    ]
-    conn = _FakeConn(rows=[row], incoming=incoming)
-    svc = _make_svc(svc_mod, conn)
+    store = FakeMemoryStore(
+        rows=[
+            {"id": "id-1", "scope": "global", "name": "shared-tip", "type": "project", "description": "d", "body": "Links [[peer]] and [[---]]."},
+            {"id": "id-a", "scope": "project:a", "name": "caller-a", "type": "project", "description": "d", "body": "Uses [[shared-tip]]"},
+            {"id": "id-b", "scope": "project:b", "name": "caller-b", "type": "project", "description": "d", "body": "Uses [[shared-tip]]"},
+        ]
+    )
+    svc = _make_svc(svc_mod, store)
 
     out = asyncio.run(
         svc.move("shared-tip", "scope to project b", from_scope="global", to_scope="project:b", new_name="b-tip")
@@ -133,32 +49,37 @@ def test_move_and_rename_relinks_and_reports_affected_backlinks(monkeypatch):
     assert out["memory"]["name"] == "b-tip"
     assert out["affected_backlinks"] == ["project:a/caller-a", "project:b/caller-b"]
 
-    # Verify FOR NO KEY UPDATE (never FOR UPDATE)
-    lock_queries = [sql for sql, _ in conn.queries if "FOR NO KEY UPDATE" in sql]
-    assert len(lock_queries) == 1
-    assert not any("FOR UPDATE" in sql for sql, _ in conn.queries)
+    # Cross-scope caller-a lost visibility and was re-linked; in-scope caller-b kept its backlink.
+    assert ("id-a", "id-1") not in store.links
+    assert ("id-b", "id-1") in store.links
 
-    # Verify cross-scope caller-a was re-linked, while in-scope caller-b was not deleted/re-linked
-    delete_link_srcs = [params[0] for sql, params in conn.queries if sql.startswith("DELETE FROM links")]
-    assert delete_link_srcs == ["id-1", "id-a"]
+    # History recorded the pre-move snapshot.
+    assert len(store.history) == 1
+    assert store.history[0]["reason"] == "move to project:b/b-tip: scope to project b"
 
 
 def test_move_widening_to_global_without_rename_has_no_affected_backlinks(monkeypatch):
     svc_mod = _load_service_module(monkeypatch)
-    row = _sample_row(scope="project:a", name="tip")
-    incoming = [{"id": "id-a", "scope": "project:a", "name": "caller-a", "body": "See [[tip]]"}]
-    conn = _FakeConn(rows=[row], incoming=incoming)
-    svc = _make_svc(svc_mod, conn)
+    store = FakeMemoryStore(
+        rows=[
+            {"id": "id-1", "scope": "project:a", "name": "tip", "type": "project", "description": "d", "body": "body"},
+            {"id": "id-a", "scope": "project:a", "name": "caller-a", "type": "project", "description": "d", "body": "See [[tip]]"},
+        ]
+    )
+    svc = _make_svc(svc_mod, store)
 
     out = asyncio.run(svc.move("tip", "promote to global", from_scope="project:a", to_scope="global"))
     assert out["status"] == "moved"
     assert "affected_backlinks" not in out
+    assert ("id-a", "id-1") in store.links
 
 
 def test_move_validation_and_secret_guard(monkeypatch):
     svc_mod = _load_service_module(monkeypatch)
-    conn = _FakeConn(rows=[_sample_row()])
-    svc = _make_svc(svc_mod, conn)
+    store = FakeMemoryStore(
+        rows=[{"id": "id-1", "scope": "project:alpha", "name": "old-note", "type": "project", "description": "d", "body": "b"}]
+    )
+    svc = _make_svc(svc_mod, store)
 
     with pytest.raises(svc_mod.MemdError, match="name is required"):
         asyncio.run(svc.move("  ", "reason", to_scope="global"))
@@ -174,41 +95,101 @@ def test_move_validation_and_secret_guard(monkeypatch):
         asyncio.run(svc.move("old-note", "move", to_scope="project:ghp_" + "a" * 36))
     with pytest.raises(svc_mod.MemdError, match="looks like it contains a secret"):
         asyncio.run(svc.move("old-note", "rename", new_name="ghp_" + "a" * 36))
-    # None of the failed validations should touch the database
-    assert conn.queries == []
+    assert store.history == []
 
 
 def test_move_noop_ambiguity_and_conflicts(monkeypatch):
     svc_mod = _load_service_module(monkeypatch)
 
     # No-op rename
-    conn = _FakeConn(rows=[_sample_row(scope="global", name="foo")])
-    svc = _make_svc(svc_mod, conn)
+    svc = _make_svc(
+        svc_mod,
+        FakeMemoryStore(rows=[{"id": "id-1", "scope": "global", "name": "foo", "type": "project", "description": "d", "body": "b"}]),
+    )
     with pytest.raises(svc_mod.MemdError, match="no change: 'foo' is already at global/foo"):
         asyncio.run(svc.move("foo", "cleanup", new_name="Foo"))
 
     # Ambiguous from_scope error references from_scope (not scope)
-    conn_ambig = _FakeConn(rows=[_sample_row(scope="global", name="dup"), _sample_row(scope="project:a", name="dup")])
-    svc_ambig = _make_svc(svc_mod, conn_ambig)
+    svc_ambig = _make_svc(
+        svc_mod,
+        FakeMemoryStore(
+            rows=[
+                {"id": "id-1", "scope": "global", "name": "dup", "type": "project", "description": "d", "body": "b"},
+                {"id": "id-2", "scope": "project:a", "name": "dup", "type": "project", "description": "d", "body": "b"},
+            ]
+        ),
+    )
     with pytest.raises(svc_mod.MemdError, match="pass from_scope"):
         asyncio.run(svc_ambig.move("dup", "rename", new_name="dup-2"))
 
     # Conflict with archived memory mentions archived status
-    conn_arch = _FakeConn(rows=[_sample_row(scope="global", name="foo")], conflict={"status": "archived"})
-    svc_arch = _make_svc(svc_mod, conn_arch)
+    svc_arch = _make_svc(
+        svc_mod,
+        FakeMemoryStore(
+            rows=[
+                {"id": "id-1", "scope": "global", "name": "foo", "type": "project", "description": "d", "body": "b"},
+                {"id": "id-2", "scope": "global", "name": "bar", "type": "project", "description": "d", "body": "b", "status": "archived"},
+            ]
+        ),
+    )
     with pytest.raises(svc_mod.MemdError, match=r"\(status: archived\)"):
         asyncio.run(svc_arch.move("foo", "rename", new_name="bar"))
 
-    # Concurrent UniqueViolation race translates to MemdError
-    unique_cls = svc_mod.psycopg.errors.UniqueViolation
-    conn_race = _FakeConn(
-        rows=[_sample_row(scope="global", name="foo")],
-        raise_unique_on_update=True,
-        unique_exc_cls=unique_cls,
-    )
-    svc_race = _make_svc(svc_mod, conn_race)
+
+def test_postgres_store_move_uses_no_key_update_and_maps_unique_violation(monkeypatch):
+    svc_mod = _load_service_module(monkeypatch)
+    queries: list[str] = []
+
+    class _Cur:
+        def __init__(self, one=None):
+            self._one = one
+
+        async def fetchone(self):
+            return self._one
+
+        async def fetchall(self):
+            return []
+
+    class _Conn:
+        @asynccontextmanager
+        async def transaction(self):
+            yield
+
+        async def execute(self, sql: str, params=()):
+            queries.append(sql)
+            if "FROM memories WHERE name = %s AND scope = %s" in sql:
+                return _Cur(
+                    one={
+                        "id": "id-1",
+                        "scope": "global",
+                        "name": "foo",
+                        "type": "project",
+                        "description": "d",
+                        "body": "b",
+                        "status": "active",
+                        "source": "manual",
+                        "tags": [],
+                        "created_at": None,
+                        "updated_at": None,
+                        "access_count": 0,
+                    }
+                )
+            if sql.startswith("UPDATE memories SET scope = %s, name = %s"):
+                raise svc_mod.psycopg.errors.UniqueViolation("duplicate key")
+            return _Cur(one=None)
+
+    class _Pool:
+        @asynccontextmanager
+        async def connection(self):
+            yield _Conn()
+
+    store = svc_mod.PostgresStore(_Pool())
     with pytest.raises(svc_mod.MemdError, match="already exists in scope global"):
-        asyncio.run(svc_race.move("foo", "rename", new_name="bar"))
+        asyncio.run(store.move_memory(source_name="foo", reason="rename", from_scope="global", to_scope=None, target_name="bar"))
+
+    lock_queries = [sql for sql in queries if "FOR NO KEY UPDATE" in sql]
+    assert len(lock_queries) == 1
+    assert not any("FOR UPDATE" in sql for sql in queries)
 
 
 def test_server_wires_memd_move_tool_and_rpc_op():
@@ -228,3 +209,58 @@ def test_server_wires_memd_move_tool_and_rpc_op():
     assert isinstance(rpc_ops_node, ast.Dict)
     keys = {k.value for k in rpc_ops_node.keys if isinstance(k, ast.Constant)}
     assert "move" in keys
+
+
+def test_fake_store_crud_history_and_restore_roundtrip(monkeypatch):
+    svc_mod = _load_service_module(monkeypatch)
+    store = FakeMemoryStore()
+    settings = types.SimpleNamespace(dedup_threshold=0.92)
+    svc = svc_mod.Memd(settings, pool=None, embedder=None, store=store)
+
+    async def _fake_prepare(desc, body):
+        return [0.0], []
+
+    svc._prepare_memory_embeddings = _fake_prepare
+
+    saved = asyncio.run(
+        svc.save("alpha-note", "project", "Initial desc", "Initial body", "project:a", tags=["Ops", "k8s"])
+    )
+    assert saved["status"] == "saved"
+    assert saved["memory"]["tags"] == ["ops", "k8s"]
+    saved["memory"]["tags"].append("mutated")
+
+    fetched_raw = asyncio.run(store.get_memory("alpha-note", scope="project:a"))
+    # Pre-increment value returned (matches PostgresStore); mutated caller list did not leak.
+    assert fetched_raw["memory"]["access_count"] == 0
+    assert fetched_raw["memory"]["tags"] == ["ops", "k8s"]
+    assert asyncio.run(store.get_memory("alpha-note", scope="project:a", count_access=False))["memory"]["access_count"] == 1
+    assert asyncio.run(svc.get("alpha-note", scope="project:a", count_access=False))["tags"] == ["ops", "k8s"]
+
+    asyncio.run(svc.update("alpha-note", scope="project:a", description="New desc", tags=["ops"], reason="edit"))
+    hist = asyncio.run(svc.history("alpha-note", scope="project:a"))
+    assert len(hist["versions"]) == 1
+    ver = hist["versions"][0]["version"]
+
+    restored = asyncio.run(svc.restore("alpha-note", ver, scope="project:a"))
+    assert restored["memory"]["description"] == "Initial desc"
+    assert restored["memory"]["tags"] == ["ops", "k8s"]
+
+    with pytest.raises(svc_mod.MemdError, match="tag_mode"):
+        asyncio.run(
+            store.list_memories(
+                scope=None,
+                type=None,
+                status="active",
+                exact_scope=False,
+                tags=["ops"],
+                tag_mode="xor",
+                include_expired=False,
+                since_dt=None,
+                until_dt=None,
+            )
+        )
+
+    assert len(asyncio.run(svc.list(scope="project:a", tags=["ops"], tag_mode="all"))) == 1
+    archived = asyncio.run(svc.forget("alpha-note", "done", scope="project:a"))
+    assert archived == {"status": "archived", "name": "alpha-note", "scope": "project:a"}
+    assert asyncio.run(svc.list(scope="project:a")) == []
