@@ -264,3 +264,47 @@ def test_fake_store_crud_history_and_restore_roundtrip(monkeypatch):
     archived = asyncio.run(svc.forget("alpha-note", "done", scope="project:a"))
     assert archived == {"status": "archived", "name": "alpha-note", "scope": "project:a"}
     assert asyncio.run(svc.list(scope="project:a")) == []
+
+
+def test_fake_store_stats_backfill_and_dream_report(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    from memd import chunker
+
+    svc_mod = _load_service_module(monkeypatch)
+    old_ts = datetime.now(timezone.utc) - timedelta(days=120)
+    store = FakeMemoryStore(
+        rows=[
+            {
+                "id": "id-old",
+                "scope": "global",
+                "name": "stale-note",
+                "type": "reference",
+                "description": "Old note",
+                "body": "See [[missing-target]] " + ("word " * 600),
+                "updated_at": old_ts,
+            },
+            {"id": "id-arch", "scope": "global", "name": "gone", "type": "project", "description": "d", "body": "b", "status": "archived"},
+        ]
+    )
+    svc = svc_mod.Memd(types.SimpleNamespace(dedup_threshold=0.92), pool=None, embedder=None, store=store)
+
+    async def _fake_prepare(desc, body):
+        return [0.0], [(chunker.Chunk(heading_path="", text=body[:50]), [0.0])]
+
+    svc._prepare_memory_embeddings = _fake_prepare
+
+    stats = asyncio.run(svc.stats())
+    assert stats["memories"] == 1
+    assert stats["archived"] == 1
+
+    bf = asyncio.run(svc.backfill_memory_chunks())
+    assert bf["chunked"] == 1
+    assert bf["chunks_created"] == 1
+    assert asyncio.run(store.apply_memory_chunks("id-old", old_ts + timedelta(seconds=1), [0.0], [])) is False
+
+    report = asyncio.run(svc.dream_report(stale_days=90))
+    assert report["active_memories"] == 1
+    assert report["broken_link_count"] == 1
+    assert len(report["stale_memories"]) == 1
+    assert report["stale_memories"][0]["name"] == "stale-note"

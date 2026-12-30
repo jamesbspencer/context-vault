@@ -10,6 +10,7 @@ import psycopg
 
 from . import chunker, dream
 from .errors import MemdError
+from .hooks_inbox import inbox_counts
 from .search import scope_filter
 from .validation import (
     check_scope,
@@ -103,6 +104,27 @@ class MemoryStore(Protocol):
     async def get_history(self, name: str, scope: str | None) -> tuple[dict[str, Any], list[dict[str, Any]]]: ...
 
     async def get_restore_snapshot(self, name: str, version: int, scope: str | None) -> dict[str, Any]: ...
+
+    async def get_stats(self) -> dict[str, Any]: ...
+
+    async def list_active_for_backfill(self, scope: str | None) -> list[dict[str, Any]]: ...
+
+    async def apply_memory_chunks(
+        self,
+        memory_id: Any,
+        expected_updated_at: datetime,
+        embedding: Any,
+        chunk_pairs: list[tuple[chunker.Chunk, Any]],
+    ) -> bool: ...
+
+    async def fetch_dream_snapshot(
+        self,
+        *,
+        scope: str | None,
+        max_dist: float,
+        max_pairs: int,
+        stale_days: int,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]: ...
 
 
 class PostgresStore:
@@ -507,3 +529,101 @@ class PostgresStore:
                 else:
                     sup_ref = ""
         return {"name": row["name"], "scope": row["scope"], "snapshot": snap, "supersedes_ref": sup_ref}
+
+    async def get_stats(self) -> dict[str, Any]:
+        async with self.pool.connection() as conn:
+            row = await (
+                await conn.execute(
+                    "SELECT (SELECT count(*) FROM memories WHERE status='active') AS memories, "
+                    "(SELECT count(*) FROM memories WHERE status='archived') AS archived, "
+                    "(SELECT count(*) FROM documents WHERE status='active') AS documents, "
+                    "(SELECT count(*) FROM chunks) AS chunks, "
+                    "(SELECT max(version) FROM schema_migrations) AS schema"
+                )
+            ).fetchone()
+            counts = await inbox_counts(conn)
+        return {**row, "inbox_pending": counts["pending"], "inbox_unreadable": counts["unreadable"]}
+
+    async def list_active_for_backfill(self, scope: str | None) -> list[dict[str, Any]]:
+        sf, sargs = scope_filter(scope, "m.scope")
+        async with self.pool.connection() as conn:
+            return await (
+                await conn.execute(
+                    "SELECT m.id, m.name, m.scope, m.description, m.body, m.updated_at, "
+                    "(SELECT count(*) FROM memory_chunks mc WHERE mc.memory_id = m.id) AS nchunks "
+                    f"FROM memories m WHERE m.status = 'active' AND {sf} ORDER BY m.scope, m.name",
+                    sargs,
+                )
+            ).fetchall()
+
+    async def apply_memory_chunks(
+        self,
+        memory_id: Any,
+        expected_updated_at: datetime,
+        embedding: Any,
+        chunk_pairs: list[tuple[chunker.Chunk, Any]],
+    ) -> bool:
+        async with self.pool.connection() as conn, conn.transaction():
+            locked = await (
+                await conn.execute(
+                    "SELECT id, updated_at FROM memories WHERE id = %s FOR NO KEY UPDATE", (memory_id,)
+                )
+            ).fetchone()
+            if not locked or locked["updated_at"] != expected_updated_at:
+                return False
+            await conn.execute("UPDATE memories SET embedding = %s WHERE id = %s", (embedding, memory_id))
+            await self._replace_chunks(conn, memory_id, chunk_pairs)
+        return True
+
+    async def fetch_dream_snapshot(
+        self,
+        *,
+        scope: str | None,
+        max_dist: float,
+        max_pairs: int,
+        stale_days: int,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+        sf, sargs = scope_filter(scope)
+        sfm, sm_args = scope_filter(scope, "m.scope")
+        sfa, sa_args = scope_filter(scope, "a.scope")
+        sfb, sb_args = scope_filter(scope, "b.scope")
+        async with self.pool.connection() as conn, conn.transaction():
+            await conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            await conn.execute("SET LOCAL statement_timeout = '10s'")
+            active_rows = await (
+                await conn.execute(
+                    "SELECT m.name, m.scope, m.type::text AS type, m.description, m.body, m.expires_at, "
+                    "(SELECT count(*) FROM memory_chunks mc WHERE mc.memory_id = m.id) AS nchunks "
+                    f"FROM memories m WHERE m.status = 'active' AND {sfm} ORDER BY m.scope, m.name",
+                    sm_args,
+                )
+            ).fetchall()
+            # Use a LATERAL top-10 HNSW neighbor lookup per active memory (O(N log N)) and
+            # deduplicate unordered pairs with a.id < b.id outside the LATERAL.
+            pair_rows = await (
+                await conn.execute(
+                    "SELECT a.name AS a_name, a.scope AS a_scope, a.type::text AS a_type, a.description AS a_description, "
+                    "b.name AS b_name, b.scope AS b_scope, b.type::text AS b_type, b.description AS b_description, "
+                    "1 - b.dist AS sim "
+                    "FROM memories a "
+                    "CROSS JOIN LATERAL ("
+                    "  SELECT b.id, b.name, b.scope, b.type, b.description, (b.embedding <=> a.embedding) AS dist "
+                    f"  FROM memories b WHERE b.status = 'active' AND {sfb} AND b.id <> a.id "
+                    "  ORDER BY b.embedding <=> a.embedding ASC LIMIT 10"
+                    ") b "
+                    f"WHERE a.status = 'active' AND {sfa} AND a.id < b.id AND b.dist <= %s "
+                    "ORDER BY b.dist ASC, a.scope, a.name, b.scope, b.name LIMIT %s",
+                    [*sb_args, *sa_args, max_dist, max_pairs],
+                )
+            ).fetchall()
+            stale_rows = await (
+                await conn.execute(
+                    "SELECT name, scope, type::text AS type, description, updated_at, last_accessed_at, access_count "
+                    f"FROM memories WHERE status = 'active' AND {sf} "
+                    "AND updated_at < now() - make_interval(days => %s) "
+                    "AND (last_accessed_at IS NULL OR last_accessed_at < now() - make_interval(days => %s)) "
+                    "ORDER BY updated_at ASC, scope, name LIMIT %s",
+                    [*sargs, stale_days, stale_days, max_pairs],
+                )
+            ).fetchall()
+        return active_rows, pair_rows, stale_rows

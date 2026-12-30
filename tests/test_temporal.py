@@ -141,13 +141,8 @@ def _make_svc(svc_mod, conn: _FakeConn):
     async def _fake_prepare(desc, body):
         return [0.0], []
 
-    async def _noop(*args, **kwargs):
-        return None
-
     svc._embed_query = _fake_embed_query
     svc._prepare_memory_embeddings = _fake_prepare
-    svc._replace_memory_chunks = _noop
-    svc._relink = _noop
     return svc
 
 
