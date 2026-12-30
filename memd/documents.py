@@ -113,6 +113,65 @@ async def store_document(
     return doc_id, status
 
 
+async def lookup_by_final_url(conn, final_url: str, scope: str) -> dict[str, Any] | None:
+    """Look up an existing document by its canonical `final_url` in `scope`."""
+    return await (
+        await conn.execute(
+            "SELECT id, content_hash, status::text AS status, "
+            "(SELECT count(*) FROM chunks c WHERE c.document_id = d.id) AS nchunks "
+            "FROM documents d WHERE final_url = %s AND scope = %s",
+            (final_url, scope),
+        )
+    ).fetchone()
+
+
+async def mark_unchanged(
+    conn,
+    existing: dict[str, Any],
+    *,
+    title: str,
+    final_url: str,
+    tags: list[str] | None,
+    note: str | None,
+    etag: str | None = None,
+    last_modified: str | None = None,
+    links: list[str] | None = None,
+    update_http_meta: bool = False,
+) -> dict[str, Any]:
+    """Touch an unchanged document, restoring it if archived and applying any provided tags/note."""
+    set_parts = [
+        "fetched_at = now()",
+        "status='active'",
+        "tags = CASE WHEN %s::text[] IS NULL THEN d.tags ELSE %s::text[] END",
+        "note = COALESCE(%s, d.note)",
+    ]
+    params: list[Any] = [existing["id"], tags, tags, note]
+    if update_http_meta:
+        set_parts.extend(["etag=%s", "last_modified=%s", "links=%s"])
+        params.extend([etag, last_modified, links])
+    row = await (
+        await conn.execute(
+            "WITH prev AS (SELECT id, status::text AS old_status FROM documents WHERE id = %s FOR UPDATE) "
+            f"UPDATE documents d SET {', '.join(set_parts)} FROM prev WHERE d.id = prev.id "
+            "RETURNING prev.old_status",
+            tuple(params),
+        )
+    ).fetchone()
+    if not row:
+        raise MemdError(f"document {existing['id']} no longer exists")
+    was_archived = row["old_status"] == "archived"
+    out: dict[str, Any] = {
+        "status": "restored" if was_archived else "unchanged",
+        "document_id": str(existing["id"]),
+        "title": title,
+        "url": final_url,
+        "chunks": existing["nchunks"],
+    }
+    if was_archived:
+        out["hint"] = "Previously archived; restored to active."
+    return out
+
+
 async def handle_unique_violation(
     pool,
     existing: dict[str, Any] | None,
@@ -120,46 +179,65 @@ async def handle_unique_violation(
     title: str,
     scope: str,
     url: str,
-    *,
-    is_local: bool,
 ) -> dict[str, Any] | None:
     """Resolve a concurrent UniqueViolation on `(final_url, scope)`.
 
     Returns `None` when no conflicting row is found so the caller can bare `raise`
     and preserve the original exception context/SQLSTATE.
     """
+    archived_old = False
     async with pool.connection() as conn:
         other = await (
             await conn.execute(
-                "SELECT id, title, (SELECT count(*) FROM chunks c WHERE c.document_id = d.id) AS nchunks "
+                "SELECT id, title, status::text AS status, "
+                "(SELECT count(*) FROM chunks c WHERE c.document_id = d.id) AS nchunks "
                 "FROM documents d WHERE final_url = %s AND scope = %s",
                 (final_url, scope),
             )
         ).fetchone()
         if not other:
             return None
-        if not is_local and existing and existing["id"] != other["id"]:
+        redirected = bool(existing and existing["id"] != other["id"])
+        if redirected:
             # The old copy is superseded: archive it so search and recall don't serve its
             # stale chunks, and so the next ingest of its URL lands on the other document.
-            await conn.execute("UPDATE documents SET status='archived' WHERE id = %s", (existing["id"],))
-    if is_local:
+            cur = await conn.execute("UPDATE documents SET status='archived' WHERE id = %s", (existing["id"],))
+            archived_old = bool(getattr(cur, "rowcount", 0))
+    if redirected:
+        hint = f"{url} now resolves to {final_url}, which is ingested as this document"
+        if archived_old:
+            hint += "; the old copy was archived."
+        else:
+            hint += "; the old copy was no longer present."
+        if other.get("status") == "archived":
+            hint += " Note: the target document is currently archived."
         return {
-            "status": "exists" if existing is None else "unchanged",
+            "status": "redirected",
             "document_id": str(other["id"]),
-            "title": other["title"],
+            "title": title,
             "url": final_url,
             "chunks": other["nchunks"],
+            "hint": hint,
         }
-    out: dict[str, Any] = {
-        "status": "redirected" if existing else "unchanged",
+    return {
+        "status": "exists" if existing is None else "unchanged",
         "document_id": str(other["id"]),
-        "title": title,
+        "title": other["title"],
         "url": final_url,
         "chunks": other["nchunks"],
     }
-    if existing:
-        out["hint"] = f"{url} now resolves to {final_url}, which is ingested as this document; the old copy was archived."
-    return out
+
+
+def build_exists_response(existing: dict[str, Any], *, refresh_hint: str) -> dict[str, Any]:
+    """Build the standardized response when an active document is already ingested."""
+    return {
+        "status": "exists",
+        "document_id": str(existing["id"]),
+        "title": existing["title"],
+        "url": existing["final_url"],
+        "chunks": existing["nchunks"],
+        "hint": refresh_hint,
+    }
 
 
 def build_ingested_response(

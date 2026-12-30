@@ -175,12 +175,6 @@ def test_resolve_checked_all_validates_every_ip():
         resolver=lambda _h, _p: [v6, "93.184.216.34"],
     )
     assert ips == [v6, "93.184.216.34"]
-    assert policy.resolve_checked(
-        pol,
-        "example.com",
-        443,
-        resolver=lambda _h, _p: [v6, "93.184.216.34"],
-    ) == v6
 
     # Even if the first IP is public, a blocked second IP must fail the whole resolution.
     with pytest.raises(policy.PolicyError) as exc:

@@ -167,6 +167,24 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         raise urllib.error.HTTPError(req.full_url, code, "redirects disabled", headers, fp)
 
 
+def _build_opener() -> urllib.request.OpenerDirector:
+    """HTTP(S)-only opener: no proxy inheritance, no file:// handler, no redirects."""
+    opener = urllib.request.OpenerDirector()
+    for handler in (
+        urllib.request.ProxyHandler({}),
+        urllib.request.HTTPHandler(),
+        urllib.request.HTTPSHandler(),
+        _NoRedirectHandler(),
+        urllib.request.HTTPErrorProcessor(),
+        urllib.request.HTTPDefaultErrorHandler(),
+    ):
+        opener.add_handler(handler)
+    return opener
+
+
+_OPENER = _build_opener()
+
+
 def forward_rpc(settings: config.Settings, op: str, args: dict[str, Any]) -> tuple[int, bytes]:
     """Send a validated read-only RPC request to memd and return (status, json_bytes)."""
     body = json.dumps({"op": op, "args": args}).encode("utf-8")
@@ -181,9 +199,8 @@ def forward_rpc(settings: config.Settings, op: str, args: dict[str, Any]) -> tup
             "X-Memd-Client": "memd-ui",
         },
     )
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
     try:
-        with opener.open(req, timeout=settings.timeout) as resp:
+        with _OPENER.open(req, timeout=settings.timeout) as resp:
             raw = resp.read(MAX_UPSTREAM_BYTES + 1)
             if len(raw) > MAX_UPSTREAM_BYTES:
                 return 502, json.dumps({"error": "upstream response exceeded size limit"}).encode("utf-8")

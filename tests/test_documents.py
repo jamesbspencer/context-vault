@@ -154,8 +154,9 @@ def test_build_ingested_response_wraps_untrusted(monkeypatch: pytest.MonkeyPatch
 
 
 class _FakeResult:
-    def __init__(self, row):
+    def __init__(self, row, rowcount: int = 1):
         self._row = row
+        self.rowcount = rowcount
 
     async def fetchone(self):
         return self._row
@@ -226,13 +227,13 @@ def test_handle_unique_violation_branches(monkeypatch: pytest.MonkeyPatch):
     assert (
         asyncio.run(
             docs.handle_unique_violation(
-                _FakePool(empty_conn), None, "https://a.example/x", "T", "global", "https://a.example/x", is_local=False
+                _FakePool(empty_conn), None, "https://a.example/x", "T", "global", "https://a.example/x"
             )
         )
         is None
     )
 
-    # Web redirect conflict archives the superseded existing row
+    # Redirect conflict (existing points to a different row) archives the superseded existing row
     web_conn = _FakeConn(row={"id": "other-id", "title": "Other", "nchunks": 3})
     out = asyncio.run(
         docs.handle_unique_violation(
@@ -242,7 +243,6 @@ def test_handle_unique_violation_branches(monkeypatch: pytest.MonkeyPatch):
             "New Title",
             "global",
             "https://a.example/old",
-            is_local=False,
         )
     )
     assert out["status"] == "redirected"
@@ -251,15 +251,78 @@ def test_handle_unique_violation_branches(monkeypatch: pytest.MonkeyPatch):
     assert "archived" in out["hint"]
     assert any("SET status='archived'" in sql for sql, _ in web_conn.executed)
 
-    # Local conflict returns exists (when new) or unchanged (when refreshing)
+    # Concurrent insert conflict (existing is None) returns exists without archiving anything
     local_conn = _FakeConn(row={"id": "loc-1", "title": "Local", "nchunks": 2})
     loc_out = asyncio.run(
-        docs.handle_unique_violation(
-            _FakePool(local_conn), None, "local://doc.md", "T", "global", "local://doc.md", is_local=True
-        )
+        docs.handle_unique_violation(_FakePool(local_conn), None, "local://doc.md", "T", "global", "local://doc.md")
     )
     assert loc_out == {"status": "exists", "document_id": "loc-1", "title": "Local", "url": "local://doc.md", "chunks": 2}
     assert not any("status='archived'" in sql for sql, _ in local_conn.executed)
+
+    # Same-row conflict returns unchanged without archiving
+    same_conn = _FakeConn(row={"id": "loc-1", "title": "Local", "nchunks": 2})
+    same_out = asyncio.run(
+        docs.handle_unique_violation(
+            _FakePool(same_conn), {"id": "loc-1"}, "local://doc.md", "T", "global", "local://doc.md"
+        )
+    )
+    assert same_out == {"status": "unchanged", "document_id": "loc-1", "title": "Local", "url": "local://doc.md", "chunks": 2}
+    assert not any("status='archived'" in sql for sql, _ in same_conn.executed)
+
+
+def test_mark_unchanged_restores_archived_and_updates_metadata(monkeypatch: pytest.MonkeyPatch):
+    docs = _load_documents_module(monkeypatch)
+    conn = _FakeConn(row={"old_status": "archived"})
+    out = asyncio.run(
+        docs.mark_unchanged(
+            conn,
+            {"id": "doc-1", "status": "active", "nchunks": 4},  # stale pre-fetch status ignored in favor of DB row
+            title="Page",
+            final_url="https://example.com/page",
+            tags=["ops"],
+            note="kept",
+            etag='"e1"',
+            last_modified="Mon, 01 Jan 2026 00:00:00 GMT",
+            links=["https://example.com/sub"],
+            update_http_meta=True,
+        )
+    )
+    assert out["status"] == "restored"
+    assert out["hint"] == "Previously archived; restored to active."
+    assert out["chunks"] == 4
+    sql, params = conn.executed[0]
+    assert "FOR UPDATE" in sql
+    assert "status='active'" in sql
+    assert "etag=%s" in sql
+    assert params == ("doc-1", ["ops"], ["ops"], "kept", '"e1"', "Mon, 01 Jan 2026 00:00:00 GMT", ["https://example.com/sub"])
+
+    conn2 = _FakeConn(row={"old_status": "active"})
+    out2 = asyncio.run(
+        docs.mark_unchanged(
+            conn2,
+            {"id": "doc-2", "status": "active", "nchunks": 2},
+            title="Note",
+            final_url="local://note.md",
+            tags=None,
+            note=None,
+        )
+    )
+    assert out2 == {"status": "unchanged", "document_id": "doc-2", "title": "Note", "url": "local://note.md", "chunks": 2}
+    assert "etag=%s" not in conn2.executed[0][0]
+
+    # Row deleted concurrently between lookup and UPDATE raises MemdError
+    missing_conn = _FakeConn(row=None)
+    with pytest.raises(MemdError, match="no longer exists"):
+        asyncio.run(
+            docs.mark_unchanged(
+                missing_conn,
+                {"id": "doc-gone", "status": "active", "nchunks": 1},
+                title="Gone",
+                final_url="local://gone.md",
+                tags=None,
+                note=None,
+            )
+        )
 
 
 def test_store_document_insert_and_refresh(monkeypatch: pytest.MonkeyPatch):

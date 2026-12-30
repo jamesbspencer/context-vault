@@ -8,7 +8,7 @@ from typing import Any, Protocol
 
 import psycopg
 
-from . import chunker, dream
+from . import chunker, documents, dream, hooks_inbox
 from .errors import MemdError
 from .hooks_inbox import inbox_counts
 from .search import CANDIDATES, SIM_WEIGHT, Hit, boost, rrf, scope_filter, tsquery_from
@@ -149,6 +149,115 @@ class MemoryStore(Protocol):
         until_dt: datetime | None,
         conn: Any = None,
     ) -> list[Hit]: ...
+
+    # ── hooks & inbox ──────────────────────────────────────────────────────
+
+
+class HooksInboxStore(Protocol):
+    """Persistence seam for lifecycle hooks and transcript inbox workflows."""
+
+    async def hook_session_start(
+        self,
+        memo_cache: dict[tuple[str, tuple[str, ...]], tuple[float, str]],
+        project_key: str | None,
+        *,
+        session_id: str | None = None,
+        repo_ids: list[str] | None = None,
+        source: str | None = None,
+        scope_unknown: bool = False,
+    ) -> str: ...
+
+    async def hook_prompt(
+        self,
+        memo_cache: dict[tuple[str, tuple[str, ...]], tuple[float, str]],
+        embed_query: Any,
+        search_fn: Any,
+        settings: Any,
+        prompt: str,
+        project_key: str | None,
+        session_id: str | None,
+        *,
+        repo_ids: list[str] | None = None,
+        scope_unknown: bool = False,
+    ) -> str: ...
+
+    async def inbox_add(
+        self,
+        memo_cache: dict[tuple[str, tuple[str, ...]], tuple[float, str]],
+        session_id: str,
+        transcript_path: str,
+        *,
+        project_key: str | None = None,
+        repo_ids: list[str] | None = None,
+        scope_unknown: bool = False,
+    ) -> dict[str, Any]: ...
+
+    async def inbox_review(
+        self,
+        settings: Any,
+        *,
+        limit: int = 2,
+        max_chars: int = 30_000,
+        min_chars: int = 1_500,
+        retry_unreadable: bool = False,
+        dismiss_unreadable: bool = False,
+    ) -> dict[str, Any]: ...
+
+    async def inbox_done(self, session_ids: list[str]) -> dict[str, Any]: ...
+
+
+class DocumentStore(Protocol):
+    """Persistence seam for document ingestion and CRUD operations."""
+
+    async def lookup_existing_document(self, uri: str, scope: str) -> dict[str, Any] | None: ...
+
+    async def lookup_document_by_final_url(self, final_url: str, scope: str) -> dict[str, Any] | None: ...
+
+    async def mark_document_unchanged(
+        self,
+        existing: dict[str, Any],
+        *,
+        title: str,
+        final_url: str,
+        tags: list[str] | None,
+        note: str | None,
+        etag: str | None = None,
+        last_modified: str | None = None,
+        links: list[str] | None = None,
+        update_http_meta: bool = False,
+    ) -> dict[str, Any]: ...
+
+    async def store_document(
+        self,
+        existing: dict[str, Any] | None,
+        meta: tuple[Any, ...],
+        url: str,
+        scope: str,
+        tags: list[str] | None,
+        note: str | None,
+        parent_id: str | None,
+        chunks: list[chunker.Chunk],
+        embs: list[Any],
+    ) -> tuple[Any, str]: ...
+
+    async def handle_document_unique_violation(
+        self,
+        existing: dict[str, Any] | None,
+        final_url: str,
+        title: str,
+        scope: str,
+        url: str,
+    ) -> dict[str, Any] | None: ...
+
+    async def get_document(
+        self, document_id: str, chunks: list[int] | None = None
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]: ...
+
+    async def list_documents(
+        self, *, scope: str | None = None, tag: str | None = None, status: str = "active"
+    ) -> list[dict[str, Any]]: ...
+
+    async def forget_document(self, document_id: str, *, include_subpages: bool = True) -> dict[str, Any]: ...
 
 
 class PostgresStore:
@@ -841,3 +950,214 @@ class PostgresStore:
                 (mem_ids,),
             )
         return hits
+
+    # ── hooks & inbox ──────────────────────────────────────────────────────
+    async def hook_session_start(
+        self,
+        memo_cache: dict[tuple[str, tuple[str, ...]], tuple[float, str]],
+        project_key: str | None,
+        *,
+        session_id: str | None = None,
+        repo_ids: list[str] | None = None,
+        source: str | None = None,
+        scope_unknown: bool = False,
+    ) -> str:
+        return await hooks_inbox.hook_session_start(
+            self.pool,
+            memo_cache,
+            project_key,
+            session_id=session_id,
+            repo_ids=repo_ids,
+            source=source,
+            scope_unknown=scope_unknown,
+        )
+
+    async def hook_prompt(
+        self,
+        memo_cache: dict[tuple[str, tuple[str, ...]], tuple[float, str]],
+        embed_query: Any,
+        search_fn: Any,
+        settings: Any,
+        prompt: str,
+        project_key: str | None,
+        session_id: str | None,
+        *,
+        repo_ids: list[str] | None = None,
+        scope_unknown: bool = False,
+    ) -> str:
+        return await hooks_inbox.hook_prompt(
+            self.pool,
+            memo_cache,
+            embed_query,
+            search_fn,
+            settings,
+            prompt,
+            project_key,
+            session_id,
+            repo_ids=repo_ids,
+            scope_unknown=scope_unknown,
+        )
+
+    async def inbox_add(
+        self,
+        memo_cache: dict[tuple[str, tuple[str, ...]], tuple[float, str]],
+        session_id: str,
+        transcript_path: str,
+        *,
+        project_key: str | None = None,
+        repo_ids: list[str] | None = None,
+        scope_unknown: bool = False,
+    ) -> dict[str, Any]:
+        return await hooks_inbox.inbox_add(
+            self.pool,
+            memo_cache,
+            session_id,
+            transcript_path,
+            project_key=project_key,
+            repo_ids=repo_ids,
+            scope_unknown=scope_unknown,
+        )
+
+    async def inbox_review(
+        self,
+        settings: Any,
+        *,
+        limit: int = 2,
+        max_chars: int = 30_000,
+        min_chars: int = 1_500,
+        retry_unreadable: bool = False,
+        dismiss_unreadable: bool = False,
+    ) -> dict[str, Any]:
+        return await hooks_inbox.inbox_review(
+            self.pool,
+            settings,
+            limit=limit,
+            max_chars=max_chars,
+            min_chars=min_chars,
+            retry_unreadable=retry_unreadable,
+            dismiss_unreadable=dismiss_unreadable,
+        )
+
+    async def inbox_done(self, session_ids: list[str]) -> dict[str, Any]:
+        return await hooks_inbox.inbox_done(self.pool, session_ids)
+
+    # ── documents ──────────────────────────────────────────────────────────
+    async def lookup_existing_document(self, uri: str, scope: str) -> dict[str, Any] | None:
+        async with self.pool.connection() as conn:
+            return await documents.lookup_existing(conn, uri, scope)
+
+    async def lookup_document_by_final_url(self, final_url: str, scope: str) -> dict[str, Any] | None:
+        async with self.pool.connection() as conn:
+            return await documents.lookup_by_final_url(conn, final_url, scope)
+
+    async def mark_document_unchanged(
+        self,
+        existing: dict[str, Any],
+        *,
+        title: str,
+        final_url: str,
+        tags: list[str] | None,
+        note: str | None,
+        etag: str | None = None,
+        last_modified: str | None = None,
+        links: list[str] | None = None,
+        update_http_meta: bool = False,
+    ) -> dict[str, Any]:
+        async with self.pool.connection() as conn:
+            return await documents.mark_unchanged(
+                conn,
+                existing,
+                title=title,
+                final_url=final_url,
+                tags=tags,
+                note=note,
+                etag=etag,
+                last_modified=last_modified,
+                links=links,
+                update_http_meta=update_http_meta,
+            )
+
+    async def store_document(
+        self,
+        existing: dict[str, Any] | None,
+        meta: tuple[Any, ...],
+        url: str,
+        scope: str,
+        tags: list[str] | None,
+        note: str | None,
+        parent_id: str | None,
+        chunks: list[chunker.Chunk],
+        embs: list[Any],
+    ) -> tuple[Any, str]:
+        return await documents.store_document(self.pool, existing, meta, url, scope, tags, note, parent_id, chunks, embs)
+
+    async def handle_document_unique_violation(
+        self,
+        existing: dict[str, Any] | None,
+        final_url: str,
+        title: str,
+        scope: str,
+        url: str,
+    ) -> dict[str, Any] | None:
+        return await documents.handle_unique_violation(self.pool, existing, final_url, title, scope, url)
+
+    async def get_document(
+        self, document_id: str, chunks: list[int] | None = None
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        async with self.pool.connection() as conn:
+            doc = await (
+                await conn.execute(
+                    "SELECT id, url, final_url, title, scope, content_type, fetched_at, status::text AS status, tags, note, redactions, "
+                    "parent_id, (SELECT count(*) FROM documents s WHERE s.parent_id = d.id AND s.status = 'active') AS nsub "
+                    "FROM documents d WHERE id = %s::uuid",
+                    (document_id,),
+                )
+            ).fetchone()
+            if not doc:
+                raise MemdError(f"no document {document_id}")
+            if chunks == []:
+                rows: list[dict[str, Any]] = []
+            else:
+                q = "SELECT ord, heading_path, text FROM chunks WHERE document_id = %s"
+                args: list[Any] = [doc["id"]]
+                if chunks is not None:
+                    q += " AND ord = ANY(%s::int[])"
+                    args.append(chunks)
+                rows = await (await conn.execute(q + " ORDER BY ord", args)).fetchall()
+        return doc, rows
+
+    async def list_documents(
+        self, *, scope: str | None = None, tag: str | None = None, status: str = "active"
+    ) -> list[dict[str, Any]]:
+        conds, args = ["d.status = %s::doc_status"], [status]
+        if scope:
+            sf, sargs = scope_filter(scope, "d.scope")
+            conds.append(sf)
+            args += sargs
+        if tag:
+            conds.append("%s = ANY(d.tags)")
+            args.append(tag)
+        async with self.pool.connection() as conn:
+            return await (
+                await conn.execute(
+                    "SELECT d.id, d.title, d.final_url, d.scope, d.fetched_at, d.tags, d.parent_id, "
+                    "(SELECT count(*) FROM chunks c WHERE c.document_id = d.id) AS nchunks "
+                    f"FROM documents d WHERE {' AND '.join(conds)} ORDER BY d.fetched_at DESC",
+                    args,
+                )
+            ).fetchall()
+
+    async def forget_document(self, document_id: str, *, include_subpages: bool = True) -> dict[str, Any]:
+        async with self.pool.connection() as conn, conn.transaction():
+            cur = await conn.execute(
+                "UPDATE documents SET status='archived' WHERE id = %s::uuid AND status='active'", (document_id,)
+            )
+            if not cur.rowcount:
+                raise MemdError(f"no active document {document_id}")
+            subs = 0
+            if include_subpages:
+                cur = await conn.execute(
+                    "UPDATE documents SET status='archived' WHERE parent_id = %s::uuid AND status='active'", (document_id,)
+                )
+                subs = cur.rowcount
+        return {"status": "archived", "document_id": document_id, "subpages_archived": subs}

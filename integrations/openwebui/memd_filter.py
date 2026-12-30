@@ -552,7 +552,7 @@ class Filter:
             model_scopes_raw=self.valves.model_scopes,
         )
         project_key = scope_to_project_key(scope)
-        # In Memd.hook_prompt, project_key=None with scope_unknown=False searches ALL scopes.
+        # In hooks_inbox.hook_prompt (memd/hooks_inbox.py), project_key=None with scope_unknown=False searches ALL scopes.
         # Keep explicit 'global' scope strictly global-only so project:* memories never leak.
         prompt_scope_unknown = project_key is None
 

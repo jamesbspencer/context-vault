@@ -4,6 +4,23 @@ Notable changes to `memd` (`context-vault`).
 
 ## Unreleased
 
+- **Storage seam slices 4 & 5, HTTP hardening, and unit test expansion (`memd/store.py`, `memd/service.py`, `memd/documents.py`, `memd/server.py`, `memd_ui/app.py`, `memd_fetch/policy.py`, `hooks/memd_hook.py`, `integrations/openwebui/memd_filter.py`)**:
+  - Split `HooksInboxStore` and `DocumentStore` protocols alongside `MemoryStore` in `memd/store.py` and routed `hooks_inbox` and `documents` DB access through `PostgresStore` (leaving zero `self.pool.connection()` calls in `memd/service.py`).
+  - Unified document-ingestion helpers in `memd/documents.py` (`lookup_by_final_url`, `mark_unchanged` with atomic `FOR UPDATE` pre-update status check, `build_exists_response`, and `handle_unique_violation` without `is_local`), fixing archived-document refresh drift so both web and local unchanged refreshes return `"restored"` and apply provided `tags`/`note`.
+  - Rejected duplicate `Authorization` headers in `BearerAuth` (`400`) with hardening headers (`nosniff`, `no-store`, `no-referrer`) on auth errors; dropped redundant `limit` clamping in `memd_review_inbox`.
+  - Reused a module-level HTTP(S)-only, no-proxy, no-redirect `_OPENER` in `memd_ui/app.py`.
+  - Deleted unused `resolve_checked` wrapper in `memd_fetch/policy.py` and updated stale `Memd.hook_prompt` comments.
+  - Added unit tests in `tests/test_server.py`, `tests/test_store.py`, `tests/test_hooks_inbox.py`, `tests/test_fetch_app.py`, and `tests/test_loopback_contract.py`.
+
+- **Hybrid search storage seam — slice 3 (`memd/store.py`, `memd/service.py`, `tests/fake_store.py`, `tests/test_move.py`, `tests/test_temporal.py`)** (#43):
+  - Moved `_candidates`, `MEMORY_COLS_M`, and hybrid vector/FTS/RRF/access-count SQL into `PostgresStore.hybrid_search` (preserving optional `conn` reuse for `hooks_inbox.hook_prompt`).
+  - Reduced `Memd._search` to validation, embedding, and delegation to `self.store.hybrid_search`; added lightweight `FakeMemoryStore.hybrid_search` with tag normalization and `count_access` support.
+  - Pointed `test_not_expired_sql_rejects_unexpected_alias` directly at `memd.validation.not_expired_sql`.
+
+- **Stats, chunk backfill, and `dream_report` storage seam — slice 2 (`memd/store.py`, `memd/service.py`, `tests/fake_store.py`, `tests/test_move.py`, `tests/test_temporal.py`)** (#42):
+  - Added `get_stats`, `list_active_for_backfill`, `apply_memory_chunks` (`FOR NO KEY UPDATE` + `updated_at` drift check), and `fetch_dream_snapshot` (`REPEATABLE READ READ ONLY` + `10s` `statement_timeout`) to `MemoryStore`/`PostgresStore`.
+  - Delegated `stats`, `backfill_memory_chunks`, and `dream_report` to `self.store`, deleted duplicate `Memd._replace_memory_chunks`, and added `FakeMemoryStore` coverage.
+
 - **Memory storage seam — slice 1 (`memd/store.py`, `memd/service.py`, `tests/fake_store.py`, `tests/test_move.py`)** (#40):
   - Extracted the `MemoryStore` protocol and `PostgresStore` adapter covering memory CRUD, `move`, links, and history (owning transactions, `FOR NO KEY UPDATE`, `UniqueViolation` mapping, snapshots, supersedes resolution, and wikilink resolution via `dream.link_slug`).
   - Added optional `store` injection on `Memd.__init__` (defaulting to `PostgresStore(pool)`) and an in-memory `FakeMemoryStore` test adapter.

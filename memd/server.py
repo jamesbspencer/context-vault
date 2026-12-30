@@ -285,7 +285,7 @@ async def memd_review_inbox(limit: int = 2, retry_unreadable: bool = False, dism
     """
     return await _call_tool(
         "inbox_review",
-        limit=max(1, min(limit, 5)), retry_unreadable=retry_unreadable, dismiss_unreadable=dismiss_unreadable
+        limit=limit, retry_unreadable=retry_unreadable, dismiss_unreadable=dismiss_unreadable
     )
 
 
@@ -561,6 +561,13 @@ async def healthz(request: Request) -> JSONResponse:
     return JSONResponse({"status": "ok", "version": __version__}, headers=headers)
 
 
+_AUTH_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "Cache-Control": "no-store",
+    "Referrer-Policy": "no-referrer",
+}
+
+
 class BearerAuth:
     """Require `Authorization: Bearer <token>` on everything except /healthz."""
 
@@ -570,10 +577,14 @@ class BearerAuth:
 
     async def __call__(self, scope, receive, send):
         if scope["type"] == "http" and scope["path"] != "/healthz":
-            headers = dict(scope.get("headers") or [])
-            got = headers.get(b"authorization", b"")
+            auth_values = [v for k, v in (scope.get("headers") or []) if k.lower() == b"authorization"]
+            if len(auth_values) > 1:
+                resp = JSONResponse({"error": "duplicate Authorization header"}, status_code=400, headers=_AUTH_HEADERS)
+                await resp(scope, receive, send)
+                return
+            got = auth_values[0] if auth_values else b""
             if not (self.token and hmac.compare_digest(got, b"Bearer " + self.token)):
-                resp = JSONResponse({"error": "unauthorized"}, status_code=401)
+                resp = JSONResponse({"error": "unauthorized"}, status_code=401, headers=_AUTH_HEADERS)
                 await resp(scope, receive, send)
                 return
         await self.app(scope, receive, send)
