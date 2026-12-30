@@ -3,9 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import importlib
-import sys
-import types
 from pathlib import Path
 from typing import Any
 
@@ -14,64 +11,15 @@ import pytest
 from memd import embed, local_docs
 
 
+from conftest import load_memd_modules
+
+
 class _FakeUniqueViolation(Exception):
     pass
 
 
 def _load_service_module(monkeypatch: pytest.MonkeyPatch):
-    """Import memd.service with minimal stubs for DB/MCP packages absent on CI host."""
-    missing = []
-    for mod in ("anyio", "numpy", "httpx", "psycopg", "psycopg_pool", "mcp"):
-        try:
-            importlib.import_module(mod)
-        except ImportError:
-            missing.append(mod)
-
-    if missing:
-        for name in ("numpy", "httpx"):
-            if name in missing:
-                monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
-        if "anyio" in missing:
-            anyio_mod = types.ModuleType("anyio")
-            to_thread_mod = types.ModuleType("anyio.to_thread")
-
-            async def _run_sync(fn, *args):
-                return fn(*args)
-
-            to_thread_mod.run_sync = _run_sync
-            anyio_mod.to_thread = to_thread_mod
-            monkeypatch.setitem(sys.modules, "anyio", anyio_mod)
-            monkeypatch.setitem(sys.modules, "anyio.to_thread", to_thread_mod)
-        if "psycopg" in missing:
-            psycopg_mod = types.ModuleType("psycopg")
-            psycopg_mod.__path__ = []
-            errors_mod = types.ModuleType("psycopg.errors")
-            errors_mod.UniqueViolation = _FakeUniqueViolation
-            conninfo_mod = types.ModuleType("psycopg.conninfo")
-            conninfo_mod.make_conninfo = lambda **kw: ""
-            psycopg_mod.errors = errors_mod
-            psycopg_mod.conninfo = conninfo_mod
-            monkeypatch.setitem(sys.modules, "psycopg", psycopg_mod)
-            monkeypatch.setitem(sys.modules, "psycopg.errors", errors_mod)
-            monkeypatch.setitem(sys.modules, "psycopg.conninfo", conninfo_mod)
-        if "psycopg_pool" in missing:
-            pool_mod = types.ModuleType("psycopg_pool")
-            pool_mod.AsyncConnectionPool = object
-            monkeypatch.setitem(sys.modules, "psycopg_pool", pool_mod)
-        if "mcp" in missing:
-            mcp_mod = types.ModuleType("mcp")
-            srv_mod = types.ModuleType("mcp.server")
-            mcpsrv_mod = types.ModuleType("mcp.server.mcpserver")
-            exc_mod = types.ModuleType("mcp.server.mcpserver.exceptions")
-            exc_mod.ToolError = type("ToolError", (Exception,), {})
-            monkeypatch.setitem(sys.modules, "mcp", mcp_mod)
-            monkeypatch.setitem(sys.modules, "mcp.server", srv_mod)
-            monkeypatch.setitem(sys.modules, "mcp.server.mcpserver", mcpsrv_mod)
-            monkeypatch.setitem(sys.modules, "mcp.server.mcpserver.exceptions", exc_mod)
-
-    sys.modules.pop("memd.config", None)
-    sys.modules.pop("memd.service", None)
-    return importlib.import_module("memd.config"), importlib.import_module("memd.service")
+    return load_memd_modules(monkeypatch, unique_violation=_FakeUniqueViolation)
 
 
 # ── local_docs path & reading helpers ──────────────────────────────────────

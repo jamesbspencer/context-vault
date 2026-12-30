@@ -2,8 +2,6 @@
 
 import ast
 import asyncio
-import importlib
-import sys
 import types
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -13,58 +11,9 @@ import pytest
 
 from memd import dream
 
+from conftest import load_service_module as _load_service_module
+
 SERVER_PATH = Path(__file__).resolve().parent.parent / "memd" / "server.py"
-
-
-def _load_service_module(monkeypatch: pytest.MonkeyPatch):
-    """Import memd.service with minimal stubs for DB/MCP packages absent on CI host."""
-    missing = []
-    for mod in ("anyio", "numpy", "httpx", "psycopg", "psycopg_pool", "mcp"):
-        try:
-            importlib.import_module(mod)
-        except ImportError:
-            missing.append(mod)
-
-    if missing:
-        for name in ("anyio", "numpy", "httpx"):
-            if name in missing:
-                monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
-        if "psycopg" in missing:
-            psycopg_mod = types.ModuleType("psycopg")
-            psycopg_mod.__path__ = []
-            errors_mod = types.ModuleType("psycopg.errors")
-            errors_mod.UniqueViolation = type("UniqueViolation", (Exception,), {})
-            conninfo_mod = types.ModuleType("psycopg.conninfo")
-            conninfo_mod.make_conninfo = lambda **kw: ""
-            psycopg_mod.errors = errors_mod
-            psycopg_mod.conninfo = conninfo_mod
-            monkeypatch.setitem(sys.modules, "psycopg", psycopg_mod)
-            monkeypatch.setitem(sys.modules, "psycopg.errors", errors_mod)
-            monkeypatch.setitem(sys.modules, "psycopg.conninfo", conninfo_mod)
-        if "psycopg_pool" in missing:
-            pool_mod = types.ModuleType("psycopg_pool")
-            pool_mod.AsyncConnectionPool = object
-            monkeypatch.setitem(sys.modules, "psycopg_pool", pool_mod)
-        if "mcp" in missing:
-            mcp_mod = types.ModuleType("mcp")
-            srv_mod = types.ModuleType("mcp.server")
-            mcpsrv_mod = types.ModuleType("mcp.server.mcpserver")
-            exc_mod = types.ModuleType("mcp.server.mcpserver.exceptions")
-            exc_mod.ToolError = type("ToolError", (Exception,), {})
-            monkeypatch.setitem(sys.modules, "mcp", mcp_mod)
-            monkeypatch.setitem(sys.modules, "mcp.server", srv_mod)
-            monkeypatch.setitem(sys.modules, "mcp.server.mcpserver", mcpsrv_mod)
-            monkeypatch.setitem(sys.modules, "mcp.server.mcpserver.exceptions", exc_mod)
-        for cached in ("memd.service", "memd.ingest", "memd.config"):
-            if cached in sys.modules:
-                monkeypatch.delitem(sys.modules, cached)
-        svc_mod = importlib.import_module("memd.service")
-        monkeypatch.delitem(sys.modules, "memd.service", raising=False)
-        monkeypatch.delitem(sys.modules, "memd.ingest", raising=False)
-        monkeypatch.delitem(sys.modules, "memd.config", raising=False)
-        return svc_mod
-
-    return importlib.import_module("memd.service")
 
 
 def test_validate_similarity_threshold():

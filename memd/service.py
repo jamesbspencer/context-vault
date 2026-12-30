@@ -16,13 +16,13 @@ from typing import Any
 import anyio
 import numpy as np
 import psycopg
-from mcp.server.mcpserver.exceptions import ToolError
 from psycopg_pool import AsyncConnectionPool
 
-from . import chunker, dream, guard, inbox, ingest, local_docs
+from . import chunker, documents, dream, guard, inbox, ingest, local_docs
 from .client import sanitize_source
 from .config import Settings
 from .embed import Embedder
+from .errors import MemdError
 from .search import CANDIDATES, SIM_WEIGHT, Hit, boost, rrf, scope_filter, tsquery_from
 
 log = logging.getLogger(__name__)
@@ -41,11 +41,6 @@ _SCOPE = re.compile(r"^(global|project:[A-Za-z0-9._-]{1,200})$")
 _LINK = dream.LINK_RE
 CRAWL_CONCURRENCY = 4  # sub-pages fetched and embedded at once
 CONTEXT_LIMIT = 9_000  # Claude Code caps hook additionalContext at 10,000 chars
-
-
-class MemdError(ToolError):
-    """A request memd refuses. As a ToolError, MCP passes its message to Claude (other
-    exceptions reach the model only as a generic "Error executing tool")."""
 
 
 def slugify(name: str) -> str:
@@ -1541,15 +1536,7 @@ class Memd:
             raise MemdError(str(exc)) from exc
         check_scope(scope)
         async with self.pool.connection() as conn:
-            existing = await (
-                await conn.execute(
-                    "SELECT id, title, final_url, etag, last_modified, content_hash, content_type, links, "
-                    "status::text AS status, (SELECT count(*) FROM chunks c WHERE c.document_id = d.id) AS nchunks "
-                    "FROM documents d WHERE (url = %s OR final_url = %s) AND scope = %s "
-                    "ORDER BY (status = 'active') DESC, fetched_at DESC LIMIT 1",
-                    (url, url, scope),
-                )
-            ).fetchone()
+            existing = await documents.lookup_existing(conn, url, scope)
         # Pages ingested before links were recorded have NULL links: fetch them again
         # (unconditionally, since a 304 carries no links) when their links are needed.
         need_links = bool(
@@ -1585,15 +1572,13 @@ class Memd:
             }, existing["links"] or []
 
         links = [str(x) for x in (fetched.get("links") or [])][:1000]
-        text, redactions = guard.redact(chunker.clean(fetched["text"]))
-        if len(text.encode()) > self.s.max_text_bytes:
-            raise MemdError(f"refused: extracted text is over {self.s.max_text_bytes:,} bytes")
-        if not text.strip():
-            raise MemdError("refused: no readable text was extracted from the page")
-        content_hash = hashlib.sha256(text.encode()).hexdigest()
         final_url = fetched["final_url"]
-        title, title_redactions = guard.redact((fetched.get("title") or final_url).strip()[:500])
-        redactions += title_redactions
+        text, title, redactions, content_hash = await documents.prepare_and_hash(
+            fetched.get("title") or final_url,
+            fetched["text"],
+            max_text_bytes=self.s.max_text_bytes,
+            empty_text_msg="refused: no readable text was extracted from the page",
+        )
 
         async with self.pool.connection() as conn:
             if not existing:
@@ -1614,90 +1599,37 @@ class Memd:
                     "url": final_url, "chunks": existing["nchunks"],
                 }, links
 
-        chunks = chunker.chunk_markdown(text)
-        if not chunks:
-            raise MemdError("refused: the page produced no indexable text")
-        if len(chunks) > self.s.max_chunks:
-            raise MemdError(f"refused: the page splits into {len(chunks)} chunks (limit {self.s.max_chunks})")
+        chunks = await documents.chunk_off_loop(
+            text,
+            max_chunks=self.s.max_chunks,
+            empty_chunks_msg="refused: the page produced no indexable text",
+            chunk_limit_label="page",
+        )
         embs = await self._embed_passages([f"{c.heading_path}\n{c.text}" if c.heading_path else c.text for c in chunks])
 
         meta = (final_url, title, fetched.get("content_type", ""), content_hash, fetched.get("etag"), fetched.get("last_modified"), text, redactions, links)
         try:
             doc_id, status = await self._store_document(existing, meta, url, scope, tags, note, parent_id, chunks, embs)
         except psycopg.errors.UniqueViolation:
-            # Another document already holds final_url: a concurrent ingest stored the page first
-            # (two links redirecting to it), or this document's URL now redirects to a page that
-            # is ingested as another document.
-            async with self.pool.connection() as conn:
-                other = await (await conn.execute(
-                    "SELECT id, (SELECT count(*) FROM chunks c WHERE c.document_id = d.id) AS nchunks "
-                    "FROM documents d WHERE final_url = %s AND scope = %s",
-                    (final_url, scope),
-                )).fetchone()
-                if not other:
-                    raise
-                if existing and existing["id"] != other["id"]:
-                    # The old copy is superseded: archive it so search and recall don't serve its
-                    # stale chunks, and so the next ingest of its URL lands on the other document.
-                    await conn.execute(
-                        "UPDATE documents SET status='archived' WHERE id = %s", (existing["id"],)
-                    )
-            out = {
-                "status": "redirected" if existing else "unchanged",
-                "document_id": str(other["id"]), "title": title, "url": final_url, "chunks": other["nchunks"],
-            }
-            if existing:
-                out["hint"] = f"{url} now resolves to {final_url}, which is ingested as this document; the old copy was archived."
+            out = await documents.handle_unique_violation(
+                self.pool, existing, final_url, title, scope, url, is_local=False
+            )
+            if out is None:
+                raise
             return out, links
-        return {
-            "status": status,
-            "document_id": str(doc_id),
-            "title": title,
-            "url": final_url,
-            "content_type": fetched.get("content_type"),
-            "chunks": len(chunks),
-            "redactions": redactions,
-            "excerpt": ingest.wrap_untrusted(final_url, title, chunks[0].heading_path, chunks[0].text[:400]),
-            "suggestion": "Offer to save a short `reference` memory (what the page covers and why it matters) that names this URL.",
-        }, links
+        return documents.build_ingested_response(
+            status=status,
+            doc_id=doc_id,
+            title=title,
+            final_url=final_url,
+            content_type=fetched.get("content_type"),
+            chunks=chunks,
+            redactions=redactions,
+            suggestion="Offer to save a short `reference` memory (what the page covers and why it matters) that names this URL.",
+        ), links
 
     async def _store_document(self, existing, meta, url, scope, tags, note, parent_id, chunks, embs):
-        async with self.pool.connection() as conn, conn.transaction():
-            if existing:
-                doc_id = existing["id"]
-                # Serialise concurrent refreshes of one document (its chunks are replaced below).
-                await conn.execute("SELECT 1 FROM documents WHERE id = %s FOR UPDATE", (doc_id,))
-                await conn.execute(
-                    "INSERT INTO document_versions (document_id, text, content_hash, fetched_at) "
-                    "SELECT id, text, content_hash, fetched_at FROM documents WHERE id = %s",
-                    (doc_id,),
-                )
-                await conn.execute("DELETE FROM chunks WHERE document_id = %s", (doc_id,))
-                await conn.execute(
-                    "UPDATE documents SET final_url=%s, title=%s, content_type=%s, content_hash=%s, etag=%s, last_modified=%s, "
-                    "text=%s, redactions=%s, links=%s, fetched_at=now(), status='active', "
-                    "tags = CASE WHEN %s::text[] IS NULL THEN tags ELSE %s::text[] END, note = COALESCE(%s, note) WHERE id=%s",
-                    (*meta, tags, tags, note, doc_id),
-                )
-                status = "refreshed"
-            else:
-                doc_id = (
-                    await (
-                        await conn.execute(
-                            "INSERT INTO documents (final_url, title, content_type, content_hash, etag, last_modified, text, "
-                            "redactions, links, url, scope, tags, note, parent_id) "
-                            "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::uuid) RETURNING id",
-                            (*meta, url, scope, tags or [], note, parent_id),
-                        )
-                    ).fetchone()
-                )["id"]
-                status = "ingested"
-            async with conn.cursor() as cur:
-                await cur.executemany(
-                    "INSERT INTO chunks (document_id, ord, heading_path, text, embedding) VALUES (%s, %s, %s, %s, %s)",
-                    [(doc_id, i, c.heading_path, c.text, e) for i, (c, e) in enumerate(zip(chunks, embs, strict=True))],
-                )
-        return doc_id, status
+        return await documents.store_document(self.pool, existing, meta, url, scope, tags, note, parent_id, chunks, embs)
 
     async def ingest_local(
         self,
@@ -1789,15 +1721,7 @@ class Memd:
     ) -> dict[str, Any]:
         local_uri = local_docs.to_local_uri(rel_path)
         async with self.pool.connection() as conn:
-            existing = await (
-                await conn.execute(
-                    "SELECT id, title, final_url, content_hash, content_type, status::text AS status, "
-                    "(SELECT count(*) FROM chunks c WHERE c.document_id = d.id) AS nchunks "
-                    "FROM documents d WHERE (url = %s OR final_url = %s) AND scope = %s "
-                    "ORDER BY (status = 'active') DESC, fetched_at DESC LIMIT 1",
-                    (local_uri, local_uri, scope),
-                )
-            ).fetchone()
+            existing = await documents.lookup_existing(conn, local_uri, scope)
         if existing and not refresh and existing["status"] == "active":
             return {
                 "status": "exists",
@@ -1817,17 +1741,12 @@ class Memd:
         except local_docs.LocalDocError as exc:
             raise MemdError(str(exc)) from None
 
-        def _prepare(r_title: str, r_text: str):
-            cleaned, red = guard.redact(chunker.clean(r_text))
-            cleaned_title, title_red = guard.redact(chunker.clean(r_title).strip())
-            return cleaned, cleaned_title[:500], red + title_red
-
-        text, title, redactions = await anyio.to_thread.run_sync(_prepare, raw_title, raw_text)
-        if len(text.encode()) > self.s.max_text_bytes:
-            raise MemdError(f"refused: extracted text is over {self.s.max_text_bytes:,} bytes")
-        if not text.strip():
-            raise MemdError("refused: no readable text was found in the file")
-        content_hash = hashlib.sha256(text.encode()).hexdigest()
+        text, title, redactions, content_hash = await documents.prepare_and_hash(
+            raw_title,
+            raw_text,
+            max_text_bytes=self.s.max_text_bytes,
+            empty_text_msg="refused: no readable text was found in the file",
+        )
 
         if existing and existing["content_hash"] == content_hash:
             was_archived = existing["status"] == "archived"
@@ -1849,44 +1768,33 @@ class Memd:
                 out["hint"] = "Previously archived; restored to active."
             return out
 
-        chunks = await anyio.to_thread.run_sync(chunker.chunk_markdown, text)
-        if not chunks:
-            raise MemdError("refused: the file produced no indexable text")
-        if len(chunks) > self.s.max_chunks:
-            raise MemdError(f"refused: the file splits into {len(chunks)} chunks (limit {self.s.max_chunks})")
+        chunks = await documents.chunk_off_loop(
+            text,
+            max_chunks=self.s.max_chunks,
+            empty_chunks_msg="refused: the file produced no indexable text",
+            chunk_limit_label="file",
+        )
         embs = await self._embed_passages([f"{c.heading_path}\n{c.text}" if c.heading_path else c.text for c in chunks])
 
         meta = (local_uri, title, content_type, content_hash, None, None, text, redactions, None)
         try:
             doc_id, status = await self._store_document(existing, meta, local_uri, scope, tags, note, None, chunks, embs)
         except psycopg.errors.UniqueViolation:
-            async with self.pool.connection() as conn:
-                other = await (
-                    await conn.execute(
-                        "SELECT id, title, (SELECT count(*) FROM chunks c WHERE c.document_id = d.id) AS nchunks "
-                        "FROM documents d WHERE final_url = %s AND scope = %s",
-                        (local_uri, scope),
-                    )
-                ).fetchone()
-                if not other:
-                    raise
-            return {
-                "status": "exists" if existing is None else "unchanged",
-                "document_id": str(other["id"]),
-                "title": other["title"],
-                "url": local_uri,
-                "chunks": other["nchunks"],
-            }
-        return {
-            "status": status,
-            "document_id": str(doc_id),
-            "title": title,
-            "url": local_uri,
-            "content_type": content_type,
-            "chunks": len(chunks),
-            "redactions": redactions,
-            "excerpt": ingest.wrap_untrusted(local_uri, title, chunks[0].heading_path, chunks[0].text[:400]),
-        }
+            out = await documents.handle_unique_violation(
+                self.pool, existing, local_uri, title, scope, local_uri, is_local=True
+            )
+            if out is None:
+                raise
+            return out
+        return documents.build_ingested_response(
+            status=status,
+            doc_id=doc_id,
+            title=title,
+            final_url=local_uri,
+            content_type=content_type,
+            chunks=chunks,
+            redactions=redactions,
+        )
 
     async def doc_search(self, query: str, scope: str | None = None, k: int = 5) -> list[dict[str, Any]]:
         hits = await self._search(query, scope, ("doc",), _clamp_int(k, "k", 1, 25))
