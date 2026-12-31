@@ -523,3 +523,89 @@ def test_export_edge_cases_dedup_fallback_status_filter_and_case_collision(tmp_p
     assert cli.main(["export", str(coll_dir)]) == 1
     assert "case-insensitive export path collision" in capsys.readouterr().err
     assert not coll_dir.exists()
+
+
+def test_admin_cli_subcommands_dispatch_and_hide_tokens(monkeypatch, capsys):
+    cli = _load_cli()
+    calls: list[tuple[str, dict]] = []
+    monkeypatch.setattr(cli, "read_token", lambda: "bootstrap-tok")
+
+    def fake_rpc(op: str, args: dict | None = None, *, token: str | None = None, timeout: float = 10.0):
+        payload = dict(args or {})
+        calls.append((op, payload))
+        if op == "whoami":
+            return {"slug": "alice", "instance_role": "member", "is_bootstrap": False, "read_only": False, "team_roles": {"core": "owner"}, "owned_projects": ["solo"]}
+        if op == "user_create":
+            return {"id": "u-1", "slug": payload["slug"], "role": payload["role"], "active": True}
+        if op == "user_list":
+            return [{"slug": "alice", "role": "member", "active": True, "display_name": "Alice"}]
+        if op == "user_deactivate":
+            return {"slug": payload["user"], "active": False}
+        if op == "team_create":
+            return {"id": "t-1", "slug": payload["slug"], "display_name": payload["display_name"]}
+        if op == "team_list":
+            return [{"slug": "core", "display_name": "Core"}]
+        if op == "team_add_member":
+            return {"team_slug": payload["team_slug"], "user_slug": payload["user_slug"], "role": payload["role"]}
+        if op == "team_remove_member":
+            return {"removed": True, "team_slug": payload["team_slug"], "user_slug": payload["user_slug"]}
+        if op == "token_issue":
+            return {
+                "token": "memd_one_time_secret_value",
+                "token_info": {
+                    "id": "tok-1",
+                    "user_slug": payload["user_slug"],
+                    "token_prefix": "memd_one_tim",
+                    "read_only": payload["read_only"],
+                    "expires_at": payload.get("expires_at"),
+                },
+            }
+        if op == "token_list":
+            return [{"id": "tok-1", "user_slug": "alice", "token_prefix": "memd_one_tim", "read_only": True, "revoked_at": None, "label": "ci"}]
+        if op == "token_revoke":
+            return {"revoked": True, "token_id": payload["token_id"]}
+        if op == "project_assign":
+            return {"project_key": payload["project_key"], "owner_user_slug": payload.get("owner_user_slug"), "team_slug": payload.get("team_slug")}
+        raise AssertionError(f"unexpected op: {op}")
+
+    monkeypatch.setattr(cli, "rpc_call", fake_rpc)
+
+    assert cli.main(["whoami"]) == 0
+    assert "user:     alice" in capsys.readouterr().out
+    assert cli.main(["user", "create", "alice", "--display-name", "Alice", "--role", "member"]) == 0
+    assert cli.main(["user", "list", "--active-only"]) == 0
+    assert cli.main(["user", "deactivate", "alice"]) == 0
+    assert cli.main(["team", "create", "core", "--display-name", "Core"]) == 0
+    assert cli.main(["team", "list"]) == 0
+    assert cli.main(["team", "add-member", "core", "alice", "--role", "owner"]) == 0
+    assert cli.main(["team", "remove-member", "core", "alice"]) == 0
+    capsys.readouterr()
+
+    assert cli.main(["token", "issue", "alice", "--label", "ci", "--read-only", "--expires-at", "2027-01-01T00:00:00Z"]) == 0
+    assert "memd_one_time_secret_value" in capsys.readouterr().out
+
+    assert cli.main(["token", "list", "--user", "alice", "--include-revoked"]) == 0
+    list_out = capsys.readouterr().out
+    assert "memd_one_tim" in list_out and "memd_one_time_secret_value" not in list_out
+
+    assert cli.main(["token", "revoke", "tok-1", "--user", "alice"]) == 0
+    assert cli.main(["project", "assign", "app", "--team", "core"]) == 0
+    assert cli.main(["project", "assign", "app", "--clear"]) == 0
+    capsys.readouterr()
+
+    assert [op for op, _ in calls] == [
+        "whoami", "user_create", "user_list", "user_deactivate",
+        "team_create", "team_list", "team_add_member", "team_remove_member",
+        "token_issue", "token_list", "token_revoke",
+        "project_assign", "project_assign",
+    ]
+    assert calls[11][1] == {"project_key": "app", "team_slug": "core"}
+    assert calls[12][1] == {"project_key": "app"}
+
+    # --json mode, --user assign, and clean CLIError on malformed/None response
+    assert cli.main(["project", "assign", "app", "--user", "alice", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["owner_user_slug"] == "alice"
+
+    monkeypatch.setattr(cli, "rpc_call", lambda *a, **kw: None)
+    assert cli.main(["user", "create", "alice"]) == 1
+    assert "unexpected user_create response" in capsys.readouterr().err

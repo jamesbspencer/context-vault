@@ -528,6 +528,17 @@ RPC_OPS = {
     "backfill_memory_chunks": "backfill_memory_chunks",
     "stats": "stats",
     "whoami": "whoami",
+    "user_create": "user_create",
+    "user_list": "user_list",
+    "user_deactivate": "user_deactivate",
+    "team_create": "team_create",
+    "team_list": "team_list",
+    "team_add_member": "team_add_member",
+    "team_remove_member": "team_remove_member",
+    "token_issue": "token_issue",
+    "token_list": "token_list",
+    "token_revoke": "token_revoke",
+    "project_assign": "project_assign",
 }
 
 

@@ -592,6 +592,237 @@ def _write_staged_export(out_root: Path, staged: list[tuple[Path, str]]) -> list
     return written
 
 
+def _expect_dict(data: Any, op: str) -> dict[str, Any]:
+    if not isinstance(data, dict):
+        raise CLIError(f"unexpected {op} response from server")
+    return data
+
+
+def _expect_list(data: Any, op: str) -> list[dict[str, Any]]:
+    if data is None:
+        return []
+    if not isinstance(data, list) or not all(isinstance(r, dict) for r in data):
+        raise CLIError(f"unexpected {op} response from server")
+    return data
+
+
+def cmd_whoami(args: argparse.Namespace) -> int:
+    token = read_token()
+    info = _expect_dict(rpc_call("whoami", {}, token=token, timeout=args.timeout), "whoami")
+    if args.json:
+        _print_json(info)
+        return 0
+    identity = info.get("slug") or ("bootstrap" if info.get("is_bootstrap") else "unknown")
+    print(f"user:     {identity}")
+    print(f"role:     {info.get('instance_role', '?')}")
+    print(f"readonly: {info.get('read_only', False)}")
+    if isinstance(info.get("team_roles"), dict) and info["team_roles"]:
+        print("teams:    " + ", ".join(f"{k}={v}" for k, v in sorted(info["team_roles"].items())))
+    if info.get("owned_projects"):
+        print("projects: " + ", ".join(info["owned_projects"]))
+    if isinstance(info.get("team_projects"), dict) and info["team_projects"]:
+        print("team-projects: " + ", ".join(f"{k}={v}" for k, v in sorted(info["team_projects"].items())))
+    return 0
+
+
+def cmd_user_create(args: argparse.Namespace) -> int:
+    token = read_token()
+    res = _expect_dict(
+        rpc_call(
+            "user_create",
+            {"slug": args.slug, "display_name": args.display_name, "role": args.role},
+            token=token,
+            timeout=args.timeout,
+        ),
+        "user_create",
+    )
+    if args.json:
+        _print_json(res)
+        return 0
+    print(f"Created user {res.get('slug')} (role={res.get('role')}, id={res.get('id')})")
+    return 0
+
+
+def cmd_user_list(args: argparse.Namespace) -> int:
+    token = read_token()
+    rows = _expect_list(
+        rpc_call(
+            "user_list",
+            {"include_inactive": not args.active_only},
+            token=token,
+            timeout=args.timeout,
+        ),
+        "user_list",
+    )
+    if args.json:
+        _print_json(rows)
+        return 0
+    for r in rows:
+        status = "active" if r.get("active") else "inactive"
+        name = f"  ({r['display_name']})" if r.get("display_name") else ""
+        print(f"{r.get('slug')}\t{r.get('role')}\t{status}{name}")
+    return 0
+
+
+def cmd_user_deactivate(args: argparse.Namespace) -> int:
+    token = read_token()
+    res = _expect_dict(
+        rpc_call("user_deactivate", {"user": args.user}, token=token, timeout=args.timeout),
+        "user_deactivate",
+    )
+    if args.json:
+        _print_json(res)
+        return 0
+    print(f"Deactivated user {res.get('slug')}")
+    return 0
+
+
+def cmd_team_create(args: argparse.Namespace) -> int:
+    token = read_token()
+    res = _expect_dict(
+        rpc_call(
+            "team_create",
+            {"slug": args.slug, "display_name": args.display_name},
+            token=token,
+            timeout=args.timeout,
+        ),
+        "team_create",
+    )
+    if args.json:
+        _print_json(res)
+        return 0
+    print(f"Created team {res.get('slug')} (id={res.get('id')})")
+    return 0
+
+
+def cmd_team_list(args: argparse.Namespace) -> int:
+    token = read_token()
+    rows = _expect_list(rpc_call("team_list", {}, token=token, timeout=args.timeout), "team_list")
+    if args.json:
+        _print_json(rows)
+        return 0
+    for r in rows:
+        name = f"  ({r['display_name']})" if r.get("display_name") else ""
+        print(f"{r.get('slug')}{name}")
+    return 0
+
+
+def cmd_team_add_member(args: argparse.Namespace) -> int:
+    token = read_token()
+    res = _expect_dict(
+        rpc_call(
+            "team_add_member",
+            {"team_slug": args.team_slug, "user_slug": args.user_slug, "role": args.role},
+            token=token,
+            timeout=args.timeout,
+        ),
+        "team_add_member",
+    )
+    if args.json:
+        _print_json(res)
+        return 0
+    print(f"Added {res.get('user_slug')} to {res.get('team_slug')} as {res.get('role')}")
+    return 0
+
+
+def cmd_team_remove_member(args: argparse.Namespace) -> int:
+    token = read_token()
+    res = _expect_dict(
+        rpc_call(
+            "team_remove_member",
+            {"team_slug": args.team_slug, "user_slug": args.user_slug},
+            token=token,
+            timeout=args.timeout,
+        ),
+        "team_remove_member",
+    )
+    if args.json:
+        _print_json(res)
+        return 0
+    state = "Removed" if res.get("removed") else "Not a member:"
+    print(f"{state} {res.get('user_slug')} in {res.get('team_slug')}")
+    return 0
+
+
+def cmd_token_issue(args: argparse.Namespace) -> int:
+    token = read_token()
+    payload: dict[str, Any] = {
+        "user_slug": args.user_slug,
+        "label": args.label,
+        "read_only": args.read_only,
+    }
+    if args.expires_at is not None:
+        payload["expires_at"] = args.expires_at
+    res = _expect_dict(rpc_call("token_issue", payload, token=token, timeout=args.timeout), "token_issue")
+    if args.json:
+        _print_json(res)
+        return 0
+    info = _expect_dict(res.get("token_info"), "token_issue")
+    print(f"Token (shown once): {res.get('token')}")
+    print(f"id:       {info.get('id')}")
+    print(f"user:     {info.get('user_slug')}")
+    print(f"prefix:   {info.get('token_prefix')}")
+    print(f"readonly: {info.get('read_only')}")
+    if info.get("expires_at"):
+        print(f"expires:  {info['expires_at']}")
+    return 0
+
+
+def cmd_token_list(args: argparse.Namespace) -> int:
+    token = read_token()
+    payload: dict[str, Any] = {"include_revoked": args.include_revoked}
+    if args.user is not None:
+        payload["user_slug"] = args.user
+    rows = _expect_list(rpc_call("token_list", payload, token=token, timeout=args.timeout), "token_list")
+    if args.json:
+        _print_json(rows)
+        return 0
+    for r in rows:
+        status = "revoked" if r.get("revoked_at") else "active"
+        mode = "ro" if r.get("read_only") else "rw"
+        label = f"  [{r['label']}]" if r.get("label") else ""
+        print(f"{r.get('id')}\t{r.get('user_slug')}\t{r.get('token_prefix')}\t{mode}\t{status}{label}")
+    return 0
+
+
+def cmd_token_revoke(args: argparse.Namespace) -> int:
+    token = read_token()
+    payload: dict[str, Any] = {"token_id": args.token_id}
+    if args.user is not None:
+        payload["user_slug"] = args.user
+    res = _expect_dict(rpc_call("token_revoke", payload, token=token, timeout=args.timeout), "token_revoke")
+    if args.json:
+        _print_json(res)
+        return 0
+    state = "Revoked" if res.get("revoked") else "No live token revoked for"
+    print(f"{state} {res.get('token_id')}")
+    return 0
+
+
+def cmd_project_assign(args: argparse.Namespace) -> int:
+    token = read_token()
+    payload: dict[str, Any] = {"project_key": args.project_key}
+    if not args.clear:
+        if args.user is not None:
+            payload["owner_user_slug"] = args.user
+        elif args.team is not None:
+            payload["team_slug"] = args.team
+    res = _expect_dict(
+        rpc_call("project_assign", payload, token=token, timeout=args.timeout),
+        "project_assign",
+    )
+    if args.json:
+        _print_json(res)
+        return 0
+    owner = (
+        f"user:{res['owner_user_slug']}"
+        if res.get("owner_user_slug")
+        else (f"team:{res['team_slug']}" if res.get("team_slug") else "unassigned (admin-only)")
+    )
+    print(f"project:{res.get('project_key')} -> {owner}")
+    return 0
+
+
 def cmd_export(args: argparse.Namespace) -> int:
     out_root = _resolve_export_root(args.out_dir)
     token = read_token()
@@ -699,6 +930,80 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--exact-scope", action="store_true", help="Match only the given scope (do not include global)")
     sp.add_argument("--json", action="store_true", help="Output JSON manifest of exported files")
     sp.set_defaults(func=cmd_export)
+
+    sp = sub.add_parser("whoami", help="Show the authenticated caller's Principal summary")
+    sp.add_argument("--json", action="store_true", help="Output raw JSON")
+    sp.set_defaults(func=cmd_whoami)
+
+    user_p = sub.add_parser("user", help="Manage users (admin only)")
+    user_sub = user_p.add_subparsers(dest="user_command", required=True)
+    sp = user_sub.add_parser("create", help="Create a user")
+    sp.add_argument("slug", help="User slug (lowercase kebab-case)")
+    sp.add_argument("--display-name", default="", help="Optional display name")
+    sp.add_argument("--role", choices=("admin", "member"), default="member", help="Instance role (default: member)")
+    sp.add_argument("--json", action="store_true", help="Output raw JSON")
+    sp.set_defaults(func=cmd_user_create)
+    sp = user_sub.add_parser("list", help="List users")
+    sp.add_argument("--active-only", action="store_true", help="Exclude deactivated users")
+    sp.add_argument("--json", action="store_true", help="Output raw JSON")
+    sp.set_defaults(func=cmd_user_list)
+    sp = user_sub.add_parser("deactivate", help="Deactivate a user and revoke their live tokens")
+    sp.add_argument("user", help="User slug or UUID")
+    sp.add_argument("--json", action="store_true", help="Output raw JSON")
+    sp.set_defaults(func=cmd_user_deactivate)
+
+    team_p = sub.add_parser("team", help="Manage teams and memberships")
+    team_sub = team_p.add_subparsers(dest="team_command", required=True)
+    sp = team_sub.add_parser("create", help="Create a team (admin only)")
+    sp.add_argument("slug", help="Team slug (lowercase kebab-case)")
+    sp.add_argument("--display-name", default="", help="Optional display name")
+    sp.add_argument("--json", action="store_true", help="Output raw JSON")
+    sp.set_defaults(func=cmd_team_create)
+    sp = team_sub.add_parser("list", help="List teams (admin only)")
+    sp.add_argument("--json", action="store_true", help="Output raw JSON")
+    sp.set_defaults(func=cmd_team_list)
+    sp = team_sub.add_parser("add-member", help="Add or update a team member (admin or team owner)")
+    sp.add_argument("team_slug", help="Team slug")
+    sp.add_argument("user_slug", help="User slug")
+    sp.add_argument("--role", choices=("owner", "editor", "viewer"), default="viewer", help="Team role (default: viewer)")
+    sp.add_argument("--json", action="store_true", help="Output raw JSON")
+    sp.set_defaults(func=cmd_team_add_member)
+    sp = team_sub.add_parser("remove-member", help="Remove a member from a team (admin or team owner)")
+    sp.add_argument("team_slug", help="Team slug")
+    sp.add_argument("user_slug", help="User slug")
+    sp.add_argument("--json", action="store_true", help="Output raw JSON")
+    sp.set_defaults(func=cmd_team_remove_member)
+
+    tok_p = sub.add_parser("token", help="Manage API tokens")
+    tok_sub = tok_p.add_subparsers(dest="token_command", required=True)
+    sp = tok_sub.add_parser("issue", help="Issue a new API token (admin only; raw token printed once)")
+    sp.add_argument("user_slug", help="User slug")
+    sp.add_argument("--label", default="", help="Optional label")
+    sp.add_argument("--read-only", action="store_true", help="Issue a read-only token")
+    sp.add_argument("--expires-at", help="Optional ISO-8601 expiration timestamp with timezone")
+    sp.add_argument("--json", action="store_true", help="Output raw JSON")
+    sp.set_defaults(func=cmd_token_issue)
+    sp = tok_sub.add_parser("list", help="List API token metadata (never prints raw tokens)")
+    sp.add_argument("--user", help="Filter by user slug (non-admins can only list their own)")
+    sp.add_argument("--include-revoked", action="store_true", help="Include revoked tokens")
+    sp.add_argument("--json", action="store_true", help="Output raw JSON")
+    sp.set_defaults(func=cmd_token_list)
+    sp = tok_sub.add_parser("revoke", help="Revoke an API token")
+    sp.add_argument("token_id", help="Token UUID")
+    sp.add_argument("--user", help="Optional owner user slug (non-admins can only revoke their own)")
+    sp.add_argument("--json", action="store_true", help="Output raw JSON")
+    sp.set_defaults(func=cmd_token_revoke)
+
+    proj_p = sub.add_parser("project", help="Manage project ownership (admin only)")
+    proj_sub = proj_p.add_subparsers(dest="project_command", required=True)
+    sp = proj_sub.add_parser("assign", help="Assign or clear ownership of a project:<key>")
+    sp.add_argument("project_key", help="Canonical project key")
+    owner_grp = sp.add_mutually_exclusive_group(required=True)
+    owner_grp.add_argument("--user", help="Assign to user slug")
+    owner_grp.add_argument("--team", help="Assign to team slug")
+    owner_grp.add_argument("--clear", action="store_true", help="Clear ownership (revert to admin-only)")
+    sp.add_argument("--json", action="store_true", help="Output raw JSON")
+    sp.set_defaults(func=cmd_project_assign)
 
     return p
 

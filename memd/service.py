@@ -1250,3 +1250,139 @@ class Memd:
                 for r in stale_rows
             ],
         }
+
+    # ── admin, team & token management (RPC / CLI) ─────────────────────────
+    @staticmethod
+    def _user_out(row: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "id": str(row["id"]),
+            "slug": row["slug"],
+            "display_name": row["display_name"],
+            "role": row["role"],
+            "active": bool(row["active"]),
+            "created_at": _iso(row.get("created_at")),
+        }
+
+    @staticmethod
+    def _team_out(row: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "id": str(row["id"]),
+            "slug": row["slug"],
+            "display_name": row["display_name"],
+            "created_at": _iso(row.get("created_at")),
+        }
+
+    @staticmethod
+    def _token_out(row: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "id": str(row["id"]),
+            "user_id": str(row["user_id"]),
+            "user_slug": row["user_slug"],
+            "token_prefix": row["token_prefix"],
+            "label": row["label"],
+            "read_only": bool(row["read_only"]),
+            "expires_at": _iso(row.get("expires_at")),
+            "revoked_at": _iso(row.get("revoked_at")),
+            "last_used_at": _iso(row.get("last_used_at")),
+            "created_at": _iso(row.get("created_at")),
+        }
+
+    def _resolve_token_target(self, user_slug: str | None, action: str) -> str | None:
+        if self.policy.is_admin:
+            return user_slug
+        if self.principal.slug is None:
+            raise MemdError("forbidden: no user identity associated with token")
+        if user_slug is not None and user_slug != self.principal.slug:
+            raise MemdError(f"forbidden: non-admin users can only {action} their own tokens")
+        return self.principal.slug
+
+    async def user_create(
+        self, slug: str, display_name: str = "", role: str = "member"
+    ) -> dict[str, Any]:
+        self.policy.require_writable()
+        self.policy.require_admin("create users")
+        row = await self.store.create_user(slug=slug, display_name=display_name, role=role)
+        return self._user_out(row)
+
+    async def user_list(self, include_inactive: bool = True) -> list[dict[str, Any]]:
+        self.policy.require_admin("list users")
+        _check_bool(include_inactive, "include_inactive")
+        rows = await self.store.list_users(include_inactive=include_inactive)
+        return [self._user_out(r) for r in rows]
+
+    async def user_deactivate(self, user: str) -> dict[str, Any]:
+        self.policy.require_writable()
+        self.policy.require_admin("deactivate users")
+        row = await self.store.deactivate_user(user)
+        return self._user_out(row)
+
+    async def team_create(self, slug: str, display_name: str = "") -> dict[str, Any]:
+        self.policy.require_writable()
+        self.policy.require_admin("create teams")
+        row = await self.store.create_team(slug=slug, display_name=display_name)
+        return self._team_out(row)
+
+    async def team_list(self) -> list[dict[str, Any]]:
+        self.policy.require_admin("list teams")
+        rows = await self.store.list_teams()
+        return [self._team_out(r) for r in rows]
+
+    async def team_add_member(
+        self, team_slug: str, user_slug: str, role: str = "viewer"
+    ) -> dict[str, Any]:
+        self.policy.require_team_owner_or_admin(team_slug)
+        return await self.store.add_team_member(team_slug=team_slug, user_slug=user_slug, role=role)
+
+    async def team_remove_member(self, team_slug: str, user_slug: str) -> dict[str, Any]:
+        self.policy.require_team_owner_or_admin(team_slug)
+        removed = await self.store.remove_team_member(team_slug=team_slug, user_slug=user_slug)
+        return {"removed": removed, "team_slug": team_slug, "user_slug": user_slug}
+
+    async def token_issue(
+        self,
+        user_slug: str,
+        label: str = "",
+        read_only: bool = False,
+        expires_at: str | None = None,
+    ) -> dict[str, Any]:
+        self.policy.require_writable()
+        self.policy.require_admin("issue API tokens")
+        _check_bool(read_only, "read_only")
+        exp_dt = parse_timestamptz(expires_at, "expires_at") if expires_at is not None else None
+        raw_token, meta = await self.store.issue_token(
+            user_slug=user_slug,
+            label=label,
+            read_only=read_only,
+            expires_at=exp_dt,
+        )
+        return {"token": raw_token, "token_info": self._token_out(meta)}
+
+    async def token_list(
+        self, user_slug: str | None = None, include_revoked: bool = False
+    ) -> list[dict[str, Any]]:
+        _check_bool(include_revoked, "include_revoked")
+        target = self._resolve_token_target(user_slug, "list")
+        rows = await self.store.list_tokens(user_slug=target, include_revoked=include_revoked)
+        return [self._token_out(r) for r in rows]
+
+    async def token_revoke(
+        self, token_id: str, user_slug: str | None = None
+    ) -> dict[str, Any]:
+        self.policy.require_writable()
+        target = self._resolve_token_target(user_slug, "revoke")
+        revoked = await self.store.revoke_token(token_id, user_slug=target)
+        return {"revoked": revoked, "token_id": token_id}
+
+    async def project_assign(
+        self,
+        project_key: str,
+        owner_user_slug: str | None = None,
+        team_slug: str | None = None,
+    ) -> dict[str, Any]:
+        self.policy.require_writable()
+        self.policy.require_admin("assign project ownership")
+        return await self.store.assign_project_owner(
+            project_key=project_key,
+            owner_user_slug=owner_user_slug,
+            team_slug=team_slug,
+        )
