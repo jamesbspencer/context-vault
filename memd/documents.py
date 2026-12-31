@@ -140,12 +140,13 @@ async def mark_unchanged(
 ) -> dict[str, Any]:
     """Touch an unchanged document, restoring it if archived and applying any provided tags/note."""
     set_parts = [
+        "title=%s",
         "fetched_at = now()",
         "status='active'",
         "tags = CASE WHEN %s::text[] IS NULL THEN d.tags ELSE %s::text[] END",
         "note = COALESCE(%s, d.note)",
     ]
-    params: list[Any] = [existing["id"], tags, tags, note]
+    params: list[Any] = [existing["id"], title, tags, tags, note]
     if update_http_meta:
         set_parts.extend(["etag=%s", "last_modified=%s", "links=%s"])
         params.extend([etag, last_modified, links])

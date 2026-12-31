@@ -4,6 +4,13 @@ Notable changes to `memd` (`context-vault`).
 
 ## Unreleased
 
+- **Repo audit fixes (`memd/service.py`, `memd/documents.py`, `memd/store.py`, `memd/dream.py`, `memd_fetch/fetcher.py`, `memd_ui/app.py`, `docs/reference.md`)**:
+  - Normalized `tag` filters in `Memd.doc_list` to match stored lowercase kebab-case document tags, and updated `docs/reference.md` to drop the stale "stored verbatim" claim.
+  - Updated `title=%s` in `documents.mark_unchanged` so unchanged-body refreshes keep DB titles in sync with returned titles.
+  - Guarded `Content-Length` integer parsing against Python's 4,300-digit `int()` limit in `memd_ui/app.py` (`400`) and `memd_fetch/fetcher.py` (immediate `too_large` rejection after stripping leading zeros).
+  - Added composite `MemdStore(MemoryStore, HooksInboxStore, DocumentStore, Protocol)` typing on `Memd`, reused `validation.slugify` inside `dream.link_slug`, dropped the discarded `_tag_filter` call in `Memd.list`, and pre-filtered/normalized `ingest_url` `level_links` via `_candidate_url` (only when `level < depth`).
+  - Added unit tests for `doc_list` tag normalization, oversized `Content-Length` headers in `memd_ui`/`memd_fetch`, and updated `mark_unchanged` assertions.
+
 - **Complexity refactors (`cli/memd_cli.py`, `memd/store.py`, `integrations/openwebui/memd_filter.py`, `memd_fetch/fetcher.py`)**:
   - Split `cmd_export` into `_resolve_export_root`, `_collect_export_items`, `_stage_export_files`, and `_write_staged_export`.
   - Split `PostgresStore.hybrid_search` into `_memory_filter_sql`, `_search_memories`, and `_search_docs`.

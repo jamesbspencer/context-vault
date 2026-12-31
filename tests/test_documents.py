@@ -292,9 +292,10 @@ def test_mark_unchanged_restores_archived_and_updates_metadata(monkeypatch: pyte
     assert out["chunks"] == 4
     sql, params = conn.executed[0]
     assert "FOR UPDATE" in sql
+    assert "title=%s" in sql
     assert "status='active'" in sql
     assert "etag=%s" in sql
-    assert params == ("doc-1", ["ops"], ["ops"], "kept", '"e1"', "Mon, 01 Jan 2026 00:00:00 GMT", ["https://example.com/sub"])
+    assert params == ("doc-1", "Page", ["ops"], ["ops"], "kept", '"e1"', "Mon, 01 Jan 2026 00:00:00 GMT", ["https://example.com/sub"])
 
     conn2 = _FakeConn(row={"old_status": "active"})
     out2 = asyncio.run(
@@ -348,3 +349,40 @@ def test_store_document_insert_and_refresh(monkeypatch: pytest.MonkeyPatch):
     assert any("DELETE FROM chunks" in sql for sql, _ in ref_conn.executed)
     assert any("UPDATE documents" in sql for sql, _ in ref_conn.executed)
     assert len(ref_conn.many) == 1
+
+
+def test_doc_list_normalizes_tag(monkeypatch: pytest.MonkeyPatch):
+    from conftest import load_service_module
+
+    svc_mod = load_service_module(monkeypatch)
+    seen: list[tuple[str | None, str | None, str]] = []
+
+    class _DocListStore:
+        async def list_documents(self, *, scope=None, tag=None, status="active"):
+            seen.append((scope, tag, status))
+            return [
+                {
+                    "id": "doc-1",
+                    "title": "Guide",
+                    "final_url": "local://guide.md",
+                    "scope": "project:demo",
+                    "fetched_at": None,
+                    "tags": ["my-docs"],
+                    "nchunks": 2,
+                    "parent_id": None,
+                }
+            ]
+
+    svc = svc_mod.Memd(settings=None, pool=None, embedder=None, store=_DocListStore())
+    out = asyncio.run(svc.doc_list(scope="project:demo", tag="My Docs"))
+    assert seen == [("project:demo", "my-docs", "active")]
+    assert out[0]["tags"] == ["my-docs"]
+
+    with pytest.raises(MemdError, match="tag must be a string"):
+        asyncio.run(svc.doc_list(tag=123))  # type: ignore[arg-type]
+
+    with pytest.raises(MemdError, match="each tag must contain letters or digits"):
+        asyncio.run(svc.doc_list(tag="---"))
+
+    asyncio.run(svc.doc_list(scope="project:demo", tag="   "))
+    assert seen[-1] == ("project:demo", None, "active")

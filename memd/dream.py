@@ -9,6 +9,8 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from . import chunker
+from .errors import MemdError
+from .validation import slugify
 
 LINK_RE = re.compile(r"\[\[([A-Za-z0-9_ -]{1,100})\]\]")
 EMBED_TOKEN_LIMIT = 512  # bge-small-en-v1.5 context window
@@ -17,7 +19,10 @@ OVERSIZED_TOKENS = 480  # headroom for [CLS]/[SEP] and tokenizer variance
 
 def link_slug(raw: str) -> str:
     """Normalize a [[wikilink]] target using the same slug rule as Memd."""
-    return re.sub(r"[^a-z0-9]+", "-", raw.strip().lower()).strip("-")[:100]
+    try:
+        return slugify(raw)
+    except MemdError:
+        return ""
 
 
 def validate_similarity_threshold(value: Any, lo: float = 0.5, hi: float = 1.0) -> float:

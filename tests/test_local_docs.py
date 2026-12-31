@@ -223,12 +223,13 @@ class _FakeConn:
             uri, _, scope = params
             row = self.store.get((uri, scope))
             return _FakeCursor(row)
-        if "UPDATE documents d SET fetched_at = now()" in norm:
+        if "UPDATE documents d SET title=%s, fetched_at = now()" in norm:
             self.updates.append((norm, params))
-            doc_id, tags, _, note = params
+            doc_id, title, tags, _, note = params
             for row in self.store.values():
                 if row["id"] == doc_id:
                     old_status = row["status"]
+                    row["title"] = title
                     row["status"] = "active"
                     if tags is not None:
                         row["tags"] = tags

@@ -255,18 +255,19 @@ def test_fetch_error_and_redirect_guard_branches():
             fetcher.fetch(pol, "https://example.com/bin")
         assert exc_info.value.code == "unsupported_type"
 
-    # Content-Length over max_bytes
-    with patch.object(
-        fetcher.httpcore,
-        "ConnectionPool",
-        return_value=_FakePool(
-            [_FakeStreamResp(200, [(b"Content-Type", b"text/plain"), (b"Content-Length", b"100")], b"hi")],
-            [],
-        ),
-    ):
-        with pytest.raises(fetcher.FetchError) as exc_info:
-            fetcher.fetch(pol, "https://example.com/big-hdr")
-        assert exc_info.value.code == "too_large"
+    # Content-Length over max_bytes (normal, 11-digit, and >4300-digit headers all fail fast)
+    for bad_cl in (b"100", b"99999999999", b"1" * 4301):
+        with patch.object(
+            fetcher.httpcore,
+            "ConnectionPool",
+            return_value=_FakePool(
+                [_FakeStreamResp(200, [(b"Content-Type", b"text/plain"), (b"Content-Length", bad_cl)], b"hi")],
+                [],
+            ),
+        ):
+            with pytest.raises(fetcher.FetchError) as exc_info:
+                fetcher.fetch(pol, "https://example.com/big-hdr")
+            assert exc_info.value.code == "too_large"
 
     # Streamed body over max_bytes
     with patch.object(
