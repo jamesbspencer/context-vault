@@ -23,7 +23,7 @@ from .policy import (
     hash_token,
     is_uuid,
 )
-from .search import CANDIDATES, SIM_WEIGHT, Hit, boost, rrf, scope_filter, tsquery_from
+from .search import CANDIDATES, SIM_WEIGHT, Hit, boost, rrf, scope_allow_sql, scope_filter, tsquery_from
 from .validation import (
     check_scope,
     check_uuid,
@@ -46,18 +46,28 @@ def _user_where(slug_or_id: str) -> tuple[str, str]:
 
 MEMORY_COLS = (
     "id, name, scope, type::text AS type, description, body, status::text AS status, source, tags, "
-    "expires_at, supersedes, created_at, updated_at, access_count, last_accessed_at"
+    "expires_at, supersedes, created_by::text AS created_by, updated_by::text AS updated_by, "
+    "created_at, updated_at, access_count, last_accessed_at"
 )
 MEMORY_COLS_M = (
     "m.id, m.name, m.scope, m.type::text AS type, m.description, m.body, m.status::text AS status, "
-    "m.source, m.tags, m.expires_at, m.supersedes, m.created_at, m.updated_at, m.access_count, m.last_accessed_at"
+    "m.source, m.tags, m.expires_at, m.supersedes, m.created_by::text AS created_by, m.updated_by::text AS updated_by, "
+    "m.created_at, m.updated_at, m.access_count, m.last_accessed_at"
 )
 
 
 class MemoryStore(Protocol):
     """Atomic domain-level persistence seam for memories, links, and history."""
 
-    async def find_memory(self, name: str, scope: str | None) -> dict[str, Any]: ...
+    async def find_memory(
+        self,
+        name: str,
+        scope: str | None,
+        *,
+        scope_param: str = "scope",
+        allowed_scopes: frozenset[str] | None = None,
+        owner_user_slug: str | None = None,
+    ) -> dict[str, Any]: ...
 
     async def save_memory(
         self,
@@ -76,10 +86,18 @@ class MemoryStore(Protocol):
         created_at: datetime | None,
         force: bool,
         dedup_threshold: float,
+        created_by: str | None = None,
+        link_scopes: tuple[str, ...] | None = None,
     ) -> dict[str, Any]: ...
 
     async def get_memory(
-        self, name: str, scope: str | None, *, count_access: bool = True
+        self,
+        name: str,
+        scope: str | None,
+        *,
+        count_access: bool = True,
+        allowed_scopes: frozenset[str] | None = None,
+        owner_user_slug: str | None = None,
     ) -> dict[str, Any]: ...
 
     async def update_memory(
@@ -100,9 +118,18 @@ class MemoryStore(Protocol):
         embedding: Any,
         chunk_pairs: list[tuple[chunker.Chunk, Any]],
         reason: str,
+        updated_by: str | None = None,
+        link_scopes: tuple[str, ...] | None = None,
     ) -> dict[str, Any] | None: ...
 
-    async def forget_memory(self, name: str, reason: str, scope: str | None) -> dict[str, Any]: ...
+    async def forget_memory(
+        self,
+        name: str,
+        reason: str,
+        scope: str | None,
+        *,
+        updated_by: str | None = None,
+    ) -> dict[str, Any]: ...
 
     async def move_memory(
         self,
@@ -112,6 +139,10 @@ class MemoryStore(Protocol):
         from_scope: str | None,
         to_scope: str | None,
         target_name: str | None,
+        updated_by: str | None = None,
+        link_scopes: tuple[str, ...] | None = None,
+        allowed_scopes: frozenset[str] | None = None,
+        owner_user_slug: str | None = None,
     ) -> dict[str, Any]: ...
 
     async def list_memories(
@@ -126,11 +157,28 @@ class MemoryStore(Protocol):
         include_expired: bool,
         since_dt: datetime | None,
         until_dt: datetime | None,
+        allowed_scopes: frozenset[str] | None = None,
+        owner_user_slug: str | None = None,
     ) -> list[dict[str, Any]]: ...
 
-    async def get_history(self, name: str, scope: str | None) -> tuple[dict[str, Any], list[dict[str, Any]]]: ...
+    async def get_history(
+        self,
+        name: str,
+        scope: str | None,
+        *,
+        allowed_scopes: frozenset[str] | None = None,
+        owner_user_slug: str | None = None,
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]: ...
 
-    async def get_restore_snapshot(self, name: str, version: int, scope: str | None) -> dict[str, Any]: ...
+    async def get_restore_snapshot(
+        self,
+        name: str,
+        version: int,
+        scope: str | None,
+        *,
+        allowed_scopes: frozenset[str] | None = None,
+        owner_user_slug: str | None = None,
+    ) -> dict[str, Any]: ...
 
     async def get_stats(self) -> dict[str, Any]: ...
 
@@ -171,6 +219,8 @@ class MemoryStore(Protocol):
         since_dt: datetime | None,
         until_dt: datetime | None,
         conn: Any = None,
+        allowed_scopes: frozenset[str] | None = None,
+        owner_user_slug: str | None = None,
     ) -> list[Hit]: ...
 
     # ── hooks & inbox ──────────────────────────────────────────────────────
@@ -351,7 +401,15 @@ class PostgresStore:
         self.pool = pool
 
     async def _find(
-        self, conn: Any, name: str, scope: str | None, *, lock: bool = False, scope_param: str = "scope"
+        self,
+        conn: Any,
+        name: str,
+        scope: str | None,
+        *,
+        lock: bool = False,
+        scope_param: str = "scope",
+        allowed_scopes: frozenset[str] | None = None,
+        owner_user_slug: str | None = None,
     ) -> dict[str, Any]:
         name = slugify(name)
         lock_sql = " FOR NO KEY UPDATE" if lock else ""
@@ -364,8 +422,12 @@ class PostgresStore:
             if not row:
                 raise MemdError(f"no memory named '{name}' in scope {scope}")
             return row
+        allow_sql, allow_args = scope_allow_sql(allowed_scopes, "scope", owner_user_slug=owner_user_slug)
         rows = await (
-            await conn.execute(f"SELECT {MEMORY_COLS} FROM memories WHERE name = %s ORDER BY scope{lock_sql}", (name,))
+            await conn.execute(
+                f"SELECT {MEMORY_COLS} FROM memories WHERE name = %s AND {allow_sql} ORDER BY scope{lock_sql}",
+                [name, *allow_args],
+            )
         ).fetchall()
         if not rows:
             raise MemdError(f"no memory named '{name}'")
@@ -387,14 +449,23 @@ class PostgresStore:
                     [(memory_id, i, c.heading_path, c.text, e) for i, (c, e) in enumerate(chunk_pairs)],
                 )
 
-    async def _relink(self, conn: Any, mem_id: Any, scope: str, body: str) -> None:
+    async def _relink(
+        self,
+        conn: Any,
+        mem_id: Any,
+        scope: str,
+        body: str,
+        *,
+        link_scopes: tuple[str, ...] | None = None,
+    ) -> None:
         await conn.execute("DELETE FROM links WHERE src_id = %s", (mem_id,))
         targets = {slug for raw in dream.LINK_RE.findall(body) if (slug := dream.link_slug(raw))}
+        allowed = list(link_scopes) if link_scopes is not None else [scope, "global"]
         for target in targets:
             cur = await conn.execute(
-                "SELECT id FROM memories WHERE name = %s AND scope IN (%s, 'global') "
-                "ORDER BY (scope = %s) DESC LIMIT 1",
-                (target, scope, scope),
+                "SELECT id FROM memories WHERE name = %s AND scope = ANY(%s::text[]) "
+                "ORDER BY array_position(%s::text[], scope) LIMIT 1",
+                (target, allowed, allowed),
             )
             row = await cur.fetchone()
             if row and row["id"] != mem_id:
@@ -403,14 +474,23 @@ class PostgresStore:
                 )
 
     async def _resolve_supersedes(
-        self, conn: Any, ref: str, scope: str, self_id: Any | None = None
+        self,
+        conn: Any,
+        ref: str,
+        scope: str,
+        self_id: Any | None = None,
+        *,
+        link_scopes: tuple[str, ...] | None = None,
     ) -> Any:
         if not isinstance(ref, str) or not ref.strip():
             raise MemdError("supersedes must be a memory name or 'scope/name'")
         raw = ref.strip()
+        allowed = list(link_scopes) if link_scopes is not None else [scope, "global"]
         if "/" in raw:
             ref_scope, ref_name = raw.split("/", 1)
             check_scope(ref_scope)
+            if link_scopes is not None and ref_scope not in link_scopes:
+                raise MemdError(f"forbidden: supersedes target scope {ref_scope!r} is outside scope visibility")
             target_slug = slugify(ref_name)
             row = await (
                 await conn.execute(
@@ -423,31 +503,49 @@ class PostgresStore:
             target_slug = slugify(raw)
             row = await (
                 await conn.execute(
-                    "SELECT id FROM memories WHERE name = %s AND scope IN (%s, 'global') "
-                    "ORDER BY (scope = %s) DESC LIMIT 1",
-                    (target_slug, scope, scope),
+                    "SELECT id FROM memories WHERE name = %s AND scope = ANY(%s::text[]) "
+                    "ORDER BY array_position(%s::text[], scope) LIMIT 1",
+                    (target_slug, allowed, allowed),
                 )
             ).fetchone()
             if not row:
-                raise MemdError(f"supersedes target '{target_slug}' not found in scope {scope} or global")
+                raise MemdError(f"supersedes target '{target_slug}' not found in visible scopes ({', '.join(allowed)})")
         if self_id is not None and str(row["id"]) == str(self_id):
             raise MemdError("a memory cannot supersede itself")
         return row["id"]
 
-    async def _snapshot(self, conn: Any, row: dict[str, Any], reason: str) -> None:
+    async def _snapshot(
+        self, conn: Any, row: dict[str, Any], reason: str, *, changed_by: str | None = None
+    ) -> None:
         snap = {k: row[k] for k in ("name", "scope", "type", "description", "body", "status", "source")}
         snap["tags"] = list(row.get("tags") or [])
         snap["expires_at"] = _iso(row.get("expires_at"))
         snap["supersedes"] = str(row["supersedes"]) if row.get("supersedes") else None
         snap["updated_at"] = _iso(row["updated_at"])
+        snap["changed_by"] = changed_by
         await conn.execute(
             "INSERT INTO memory_history (memory_id, snapshot, reason) VALUES (%s, %s, %s)",
             (row["id"], json.dumps(snap), reason),
         )
 
-    async def find_memory(self, name: str, scope: str | None) -> dict[str, Any]:
+    async def find_memory(
+        self,
+        name: str,
+        scope: str | None,
+        *,
+        scope_param: str = "scope",
+        allowed_scopes: frozenset[str] | None = None,
+        owner_user_slug: str | None = None,
+    ) -> dict[str, Any]:
         async with self.pool.connection() as conn:
-            return await self._find(conn, name, scope)
+            return await self._find(
+                conn,
+                name,
+                scope,
+                scope_param=scope_param,
+                allowed_scopes=allowed_scopes,
+                owner_user_slug=owner_user_slug,
+            )
 
     async def save_memory(
         self,
@@ -466,6 +564,8 @@ class PostgresStore:
         created_at: datetime | None,
         force: bool,
         dedup_threshold: float,
+        created_by: str | None = None,
+        link_scopes: tuple[str, ...] | None = None,
     ) -> dict[str, Any]:
         async with self.pool.connection() as conn, conn.transaction():
             existing = await (
@@ -481,7 +581,10 @@ class PostgresStore:
                 )
                 raise MemdError(f"a memory named '{name}' already exists in {scope}; {hint}")
             if not force:
-                sf, args = scope_filter(scope)
+                if link_scopes is not None:
+                    sf, args = scope_allow_sql(frozenset(link_scopes), "scope")
+                else:
+                    sf, args = scope_filter(scope)
                 dup = await (
                     await conn.execute(
                         f"SELECT name, scope, description, 1 - (embedding <=> %s) AS sim FROM memories "
@@ -491,60 +594,88 @@ class PostgresStore:
                 ).fetchone()
                 if dup and dup["sim"] >= dedup_threshold:
                     return {"duplicate": dup}
-            sup_id = await self._resolve_supersedes(conn, supersedes, scope) if supersedes is not None else None
+            sup_id = (
+                await self._resolve_supersedes(conn, supersedes, scope, link_scopes=link_scopes)
+                if supersedes is not None
+                else None
+            )
             try:
                 row = await (
                     await conn.execute(
                         f"INSERT INTO memories (name, scope, type, description, body, source, tags, expires_at, supersedes, "
-                        f"content_hash, embedding, created_at, updated_at) "
-                        f"VALUES (%s, %s, %s, %s, %s, %s, %s::text[], %s, %s, %s, %s, "
+                        f"created_by, updated_by, content_hash, embedding, created_at, updated_at) "
+                        f"VALUES (%s, %s, %s, %s, %s, %s, %s::text[], %s, %s, %s::uuid, %s::uuid, %s, %s, "
                         f"COALESCE(%s::timestamptz, now()), COALESCE(%s::timestamptz, now())) "
                         f"RETURNING {MEMORY_COLS}",
                         (
                             name, scope, type, description, body, source, tags, expires_at, sup_id,
-                            _hash(description, body), embedding, created_at, created_at,
+                            created_by, created_by, _hash(description, body), embedding, created_at, created_at,
                         ),
                     )
                 ).fetchone()
             except psycopg.errors.UniqueViolation:
                 raise MemdError(f"a memory named '{name}' already exists in {scope}; use memd_update") from None
             await self._replace_chunks(conn, row["id"], chunk_pairs, clear=False)
-            await self._relink(conn, row["id"], scope, body)
+            await self._relink(conn, row["id"], scope, body, link_scopes=link_scopes)
         return {"memory": row}
 
     async def get_memory(
-        self, name: str, scope: str | None, *, count_access: bool = True
+        self,
+        name: str,
+        scope: str | None,
+        *,
+        count_access: bool = True,
+        allowed_scopes: frozenset[str] | None = None,
+        owner_user_slug: str | None = None,
     ) -> dict[str, Any]:
         async with self.pool.connection() as conn:
-            row = await self._find(conn, name, scope)
+            row = await self._find(
+                conn,
+                name,
+                scope,
+                allowed_scopes=allowed_scopes,
+                owner_user_slug=owner_user_slug,
+            )
             if count_access:
                 await conn.execute(
                     "UPDATE memories SET access_count = access_count + 1, last_accessed_at = now() WHERE id = %s",
                     (row["id"],),
                 )
+            allow_sql, allow_args = scope_allow_sql(
+                allowed_scopes, "m.scope", owner_user_slug=owner_user_slug
+            )
             out_links = await (
                 await conn.execute(
-                    "SELECT m.name, m.scope FROM links l JOIN memories m ON m.id = l.dst_id "
-                    "WHERE l.src_id = %s ORDER BY m.scope, m.name",
-                    (row["id"],),
+                    f"SELECT m.name, m.scope FROM links l JOIN memories m ON m.id = l.dst_id "
+                    f"WHERE l.src_id = %s AND {allow_sql} ORDER BY m.scope, m.name",
+                    [row["id"], *allow_args],
                 )
             ).fetchall()
             in_links = await (
                 await conn.execute(
-                    "SELECT m.name, m.scope FROM links l JOIN memories m ON m.id = l.src_id "
-                    "WHERE l.dst_id = %s ORDER BY m.scope, m.name",
-                    (row["id"],),
+                    f"SELECT m.name, m.scope FROM links l JOIN memories m ON m.id = l.src_id "
+                    f"WHERE l.dst_id = %s AND {allow_sql} ORDER BY m.scope, m.name",
+                    [row["id"], *allow_args],
                 )
             ).fetchall()
             sup_row = None
             if row.get("supersedes"):
+                sup_allow, sup_args = scope_allow_sql(
+                    allowed_scopes, "scope", owner_user_slug=owner_user_slug
+                )
                 sup_row = await (
-                    await conn.execute("SELECT name, scope FROM memories WHERE id = %s", (row["supersedes"],))
+                    await conn.execute(
+                        f"SELECT name, scope FROM memories WHERE id = %s AND {sup_allow}",
+                        [row["supersedes"], *sup_args],
+                    )
                 ).fetchone()
+            sup_by_allow, sup_by_args = scope_allow_sql(
+                allowed_scopes, "scope", owner_user_slug=owner_user_slug
+            )
             sup_by = await (
                 await conn.execute(
-                    "SELECT name, scope FROM memories WHERE supersedes = %s ORDER BY scope, name",
-                    (row["id"],),
+                    f"SELECT name, scope FROM memories WHERE supersedes = %s AND {sup_by_allow} ORDER BY scope, name",
+                    [row["id"], *sup_by_args],
                 )
             ).fetchall()
         return {
@@ -573,6 +704,8 @@ class PostgresStore:
         embedding: Any,
         chunk_pairs: list[tuple[chunker.Chunk, Any]],
         reason: str,
+        updated_by: str | None = None,
+        link_scopes: tuple[str, ...] | None = None,
     ) -> dict[str, Any] | None:
         async with self.pool.connection() as conn, conn.transaction():
             locked = await self._find(conn, name, scope, lock=True)
@@ -582,32 +715,44 @@ class PostgresStore:
             if clear_supersedes:
                 new_sup = None
             elif supersedes is not None:
-                new_sup = await self._resolve_supersedes(conn, supersedes, locked["scope"], self_id=locked["id"])
+                new_sup = await self._resolve_supersedes(
+                    conn, supersedes, locked["scope"], self_id=locked["id"], link_scopes=link_scopes
+                )
             else:
                 new_sup = locked.get("supersedes")
-            await self._snapshot(conn, locked, reason)
+            await self._snapshot(conn, locked, reason, changed_by=updated_by)
             new_tags = list(locked.get("tags") or []) if tags is None else tags
             row = await (
                 await conn.execute(
                     f"UPDATE memories SET description=%s, body=%s, type=COALESCE(%s::memory_type, type), "
                     f"status=COALESCE(%s::memory_status, status), tags=%s::text[], expires_at=%s, supersedes=%s, "
-                    f"content_hash=%s, embedding=%s, updated_at=now() "
+                    f"updated_by=%s::uuid, content_hash=%s, embedding=%s, updated_at=now() "
                     f"WHERE id=%s RETURNING {MEMORY_COLS}",
                     (
                         description, body, type, status, new_tags, new_exp, new_sup,
-                        _hash(description, body), embedding, locked["id"],
+                        updated_by, _hash(description, body), embedding, locked["id"],
                     ),
                 )
             ).fetchone()
             await self._replace_chunks(conn, row["id"], list(chunk_pairs))
-            await self._relink(conn, row["id"], row["scope"], body)
+            await self._relink(conn, row["id"], row["scope"], body, link_scopes=link_scopes)
             return row
 
-    async def forget_memory(self, name: str, reason: str, scope: str | None) -> dict[str, Any]:
+    async def forget_memory(
+        self,
+        name: str,
+        reason: str,
+        scope: str | None,
+        *,
+        updated_by: str | None = None,
+    ) -> dict[str, Any]:
         async with self.pool.connection() as conn, conn.transaction():
             row = await self._find(conn, name, scope, lock=True)
-            await self._snapshot(conn, row, f"forget: {reason}")
-            await conn.execute("UPDATE memories SET status='archived', updated_at=now() WHERE id=%s", (row["id"],))
+            await self._snapshot(conn, row, f"forget: {reason}", changed_by=updated_by)
+            await conn.execute(
+                "UPDATE memories SET status='archived', updated_by=%s::uuid, updated_at=now() WHERE id=%s",
+                (updated_by, row["id"]),
+            )
         return {"name": row["name"], "scope": row["scope"]}
 
     async def move_memory(
@@ -618,9 +763,21 @@ class PostgresStore:
         from_scope: str | None,
         to_scope: str | None,
         target_name: str | None,
+        updated_by: str | None = None,
+        link_scopes: tuple[str, ...] | None = None,
+        allowed_scopes: frozenset[str] | None = None,
+        owner_user_slug: str | None = None,
     ) -> dict[str, Any]:
         async with self.pool.connection() as conn, conn.transaction():
-            row = await self._find(conn, source_name, from_scope, lock=True, scope_param="from_scope")
+            row = await self._find(
+                conn,
+                source_name,
+                from_scope,
+                lock=True,
+                scope_param="from_scope",
+                allowed_scopes=allowed_scopes,
+                owner_user_slug=owner_user_slug,
+            )
             final_scope = to_scope if to_scope is not None else row["scope"]
             final_name = target_name if target_name is not None else row["name"]
             if (final_scope, final_name) == (row["scope"], row["name"]):
@@ -634,18 +791,18 @@ class PostgresStore:
             if conflict:
                 extra = f" (status: {conflict['status']})" if conflict["status"] != "active" else ""
                 raise MemdError(f"a memory named '{final_name}' already exists in scope {final_scope}{extra}")
-            await self._snapshot(conn, row, f"move to {final_scope}/{final_name}: {reason}")
+            await self._snapshot(conn, row, f"move to {final_scope}/{final_name}: {reason}", changed_by=updated_by)
             try:
                 updated = await (
                     await conn.execute(
-                        f"UPDATE memories SET scope = %s, name = %s, updated_at = now() "
+                        f"UPDATE memories SET scope = %s, name = %s, updated_by = %s::uuid, updated_at = now() "
                         f"WHERE id = %s RETURNING {MEMORY_COLS}",
-                        (final_scope, final_name, row["id"]),
+                        (final_scope, final_name, updated_by, row["id"]),
                     )
                 ).fetchone()
             except psycopg.errors.UniqueViolation:
                 raise MemdError(f"a memory named '{final_name}' already exists in scope {final_scope}") from None
-            await self._relink(conn, updated["id"], final_scope, updated["body"])
+            await self._relink(conn, updated["id"], final_scope, updated["body"], link_scopes=link_scopes)
             incoming = await (
                 await conn.execute(
                     "SELECT m.id, m.scope, m.name, m.body "
@@ -681,6 +838,8 @@ class PostgresStore:
         include_expired: bool,
         since_dt: datetime | None,
         until_dt: datetime | None,
+        allowed_scopes: frozenset[str] | None = None,
+        owner_user_slug: str | None = None,
     ) -> list[dict[str, Any]]:
         conds, args = ["status = %s::memory_status"], [status]
         if not include_expired and status == "active":
@@ -690,10 +849,18 @@ class PostgresStore:
             if exact_scope:
                 conds.append("scope = %s")
                 args.append(scope)
+            elif allowed_scopes is not None:
+                sf, sargs = scope_allow_sql(allowed_scopes, "scope", owner_user_slug=owner_user_slug)
+                conds.append(sf)
+                args += sargs
             else:
                 sf, sargs = scope_filter(scope)
                 conds.append(sf)
                 args += sargs
+        else:
+            sf, sargs = scope_allow_sql(allowed_scopes, "scope", owner_user_slug=owner_user_slug)
+            conds.append(sf)
+            args += sargs
         if type is not None:
             conds.append("type = %s::memory_type")
             args.append(type)
@@ -714,9 +881,22 @@ class PostgresStore:
                 )
             ).fetchall()
 
-    async def get_history(self, name: str, scope: str | None) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    async def get_history(
+        self,
+        name: str,
+        scope: str | None,
+        *,
+        allowed_scopes: frozenset[str] | None = None,
+        owner_user_slug: str | None = None,
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         async with self.pool.connection() as conn:
-            row = await self._find(conn, name, scope)
+            row = await self._find(
+                conn,
+                name,
+                scope,
+                allowed_scopes=allowed_scopes,
+                owner_user_slug=owner_user_slug,
+            )
             hist = await (
                 await conn.execute(
                     "SELECT id, changed_at, reason, snapshot FROM memory_history WHERE memory_id=%s ORDER BY id DESC",
@@ -725,10 +905,24 @@ class PostgresStore:
             ).fetchall()
         return row, hist
 
-    async def get_restore_snapshot(self, name: str, version: int, scope: str | None) -> dict[str, Any]:
+    async def get_restore_snapshot(
+        self,
+        name: str,
+        version: int,
+        scope: str | None,
+        *,
+        allowed_scopes: frozenset[str] | None = None,
+        owner_user_slug: str | None = None,
+    ) -> dict[str, Any]:
         sup_ref: str | None = None
         async with self.pool.connection() as conn:
-            row = await self._find(conn, name, scope)
+            row = await self._find(
+                conn,
+                name,
+                scope,
+                allowed_scopes=allowed_scopes,
+                owner_user_slug=owner_user_slug,
+            )
             h = await (
                 await conn.execute(
                     "SELECT snapshot FROM memory_history WHERE id=%s AND memory_id=%s", (version, row["id"])
@@ -739,8 +933,14 @@ class PostgresStore:
             snap = h["snapshot"]
             if "supersedes" in snap:
                 if snap["supersedes"]:
+                    sup_allow, sup_args = scope_allow_sql(
+                        allowed_scopes, "scope", owner_user_slug=owner_user_slug
+                    )
                     srow = await (
-                        await conn.execute("SELECT scope, name FROM memories WHERE id=%s", (snap["supersedes"],))
+                        await conn.execute(
+                            f"SELECT scope, name FROM memories WHERE id=%s AND {sup_allow}",
+                            [snap["supersedes"], *sup_args],
+                        )
                     ).fetchone()
                     sup_ref = f"{srow['scope']}/{srow['name']}" if srow else ""
                 else:
@@ -846,11 +1046,24 @@ class PostgresStore:
         return active_rows, pair_rows, stale_rows
 
     async def _candidates(
-        self, conn: Any, table: str, qvec: Any, tsq: str, scope: str | None, extra: str, eargs: list[Any]
+        self,
+        conn: Any,
+        table: str,
+        qvec: Any,
+        tsq: str,
+        scope: str | None,
+        extra: str,
+        eargs: list[Any],
+        *,
+        allowed_scopes: frozenset[str] | None = None,
+        owner_user_slug: str | None = None,
     ) -> tuple[list[str], list[str]]:
         """Vector and FTS rankings (ID lists) for one table."""
         scope_col = "d.scope" if table == "chunks" else ("m.scope" if table == "memory_chunks" else "scope")
-        sf, sargs = scope_filter(scope, scope_col)
+        if allowed_scopes is not None or scope is None:
+            sf, sargs = scope_allow_sql(allowed_scopes, scope_col, owner_user_slug=owner_user_slug)
+        else:
+            sf, sargs = scope_filter(scope, scope_col)
         if table == "memories":
             base = f"FROM memories WHERE status = 'active' AND {sf} {extra}"
             id_col = "id"
@@ -923,6 +1136,8 @@ class PostgresStore:
         include_expired: bool,
         since_dt: datetime | None,
         until_dt: datetime | None,
+        allowed_scopes: frozenset[str] | None = None,
+        owner_user_slug: str | None = None,
     ) -> list[Hit]:
         extra, eargs = self._memory_filter_sql(
             "",
@@ -942,8 +1157,14 @@ class PostgresStore:
             since_dt=since_dt,
             until_dt=until_dt,
         )
-        vec_ids, fts_ids = await self._candidates(conn, "memories", qvec, tsq, scope, extra, eargs)
-        mc_vec_ids, mc_fts_ids = await self._candidates(conn, "memory_chunks", qvec, tsq, scope, mc_extra, mc_eargs)
+        vec_ids, fts_ids = await self._candidates(
+            conn, "memories", qvec, tsq, scope, extra, eargs,
+            allowed_scopes=allowed_scopes, owner_user_slug=owner_user_slug,
+        )
+        mc_vec_ids, mc_fts_ids = await self._candidates(
+            conn, "memory_chunks", qvec, tsq, scope, mc_extra, mc_eargs,
+            allowed_scopes=allowed_scopes, owner_user_slug=owner_user_slug,
+        )
         best_by_mem: dict[str, Hit] = {}
         fused = rrf([vec_ids, fts_ids])
         if fused:
@@ -989,6 +1210,8 @@ class PostgresStore:
         tag_mode: str,
         since_dt: datetime | None,
         until_dt: datetime | None,
+        allowed_scopes: frozenset[str] | None = None,
+        owner_user_slug: str | None = None,
     ) -> list[Hit]:
         dconds: list[str] = []
         deargs: list[Any] = []
@@ -1002,7 +1225,10 @@ class PostgresStore:
         if until_dt is not None:
             dconds.append("AND d.fetched_at <= %s")
             deargs.append(until_dt)
-        vec_ids, fts_ids = await self._candidates(conn, "chunks", qvec, tsq, scope, " ".join(dconds), deargs)
+        vec_ids, fts_ids = await self._candidates(
+            conn, "chunks", qvec, tsq, scope, " ".join(dconds), deargs,
+            allowed_scopes=allowed_scopes, owner_user_slug=owner_user_slug,
+        )
         fused = rrf([vec_ids, fts_ids])
         if not fused:
             return []
@@ -1043,6 +1269,8 @@ class PostgresStore:
         since_dt: datetime | None,
         until_dt: datetime | None,
         conn: Any = None,
+        allowed_scopes: frozenset[str] | None = None,
+        owner_user_slug: str | None = None,
     ) -> list[Hit]:
         if conn is None:
             async with self.pool.connection() as own:
@@ -1062,6 +1290,8 @@ class PostgresStore:
                     since_dt=since_dt,
                     until_dt=until_dt,
                     conn=own,
+                    allowed_scopes=allowed_scopes,
+                    owner_user_slug=owner_user_slug,
                 )
         tsq = tsquery_from(query)
         project_scope = scope if scope and scope != "global" else None
@@ -1080,6 +1310,8 @@ class PostgresStore:
                     include_expired=include_expired,
                     since_dt=since_dt,
                     until_dt=until_dt,
+                    allowed_scopes=allowed_scopes,
+                    owner_user_slug=owner_user_slug,
                 )
             )
         if "doc" in kinds:
@@ -1094,6 +1326,8 @@ class PostgresStore:
                     tag_mode=tag_mode,
                     since_dt=since_dt,
                     until_dt=until_dt,
+                    allowed_scopes=allowed_scopes,
+                    owner_user_slug=owner_user_slug,
                 )
             )
         if min_sim:

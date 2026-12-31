@@ -150,6 +150,7 @@ class Memd:
     ) -> dict[str, Any]:
         name = slugify(name)
         check_scope(scope)
+        self.policy.require_write(scope)
         if source is not None and not isinstance(source, str):
             raise MemdError("source must be a string")
         if type not in TYPES:
@@ -182,6 +183,8 @@ class Memd:
             created_at=created_dt,
             force=force,
             dedup_threshold=self.s.dedup_threshold,
+            created_by=self.principal.user_id,
+            link_scopes=self.policy.link_scopes(scope),
         )
         if "duplicate" in saved:
             dup = saved["duplicate"]
@@ -204,7 +207,15 @@ class Memd:
         return out
 
     async def get(self, name: str, scope: str | None = None, count_access: bool = True) -> dict[str, Any]:
-        res = await self.store.get_memory(name, scope, count_access=count_access)
+        if scope is not None:
+            self.policy.require_read(scope)
+        res = await self.store.get_memory(
+            name,
+            scope,
+            count_access=count_access,
+            allowed_scopes=self.policy.visible_scopes(None),
+            owner_user_slug=self.principal.slug,
+        )
         out = _memory_out(res["memory"])
         out["links_to"] = res["links_to"]
         out["linked_from"] = res["linked_from"]
@@ -258,10 +269,19 @@ class Memd:
                 clear_supersedes = True
             else:
                 self._guard(supersedes)
+        if scope is not None:
+            self.policy.require_write(scope)
+        allowed = self.policy.visible_scopes(scope)
         # Embed without holding a connection, then apply under a row lock. If the memory changed
         # meanwhile (a concurrent update), start over from the new version so no edit is lost.
         for _attempt in range(3):
-            row = await self.store.find_memory(name, scope)
+            row = await self.store.find_memory(
+                name,
+                scope,
+                allowed_scopes=allowed,
+                owner_user_slug=self.principal.slug,
+            )
+            self.policy.require_write(row["scope"])
             new_desc = (description if description is not None else row["description"]).strip()
             new_body = (body if body is not None else row["body"]).strip()
             if not new_desc or not new_body:
@@ -284,6 +304,8 @@ class Memd:
                 embedding=emb,
                 chunk_pairs=chunk_pairs,
                 reason=reason,
+                updated_by=self.principal.user_id,
+                link_scopes=self.policy.link_scopes(row["scope"]),
             )
             if updated is None:
                 continue
@@ -303,7 +325,22 @@ class Memd:
         if not isinstance(reason, str):
             raise MemdError("reason must be a string")
         self._guard(reason)
-        res = await self.store.forget_memory(name, reason, scope)
+        if scope is not None:
+            self.policy.require_write(scope)
+        allowed = self.policy.visible_scopes(scope)
+        row = await self.store.find_memory(
+            name,
+            scope,
+            allowed_scopes=allowed,
+            owner_user_slug=self.principal.slug,
+        )
+        self.policy.require_write(row["scope"])
+        res = await self.store.forget_memory(
+            row["name"],
+            reason,
+            row["scope"],
+            updated_by=self.principal.user_id,
+        )
         return {"status": "archived", "name": res["name"], "scope": res["scope"]}
 
     async def move(
@@ -326,11 +363,11 @@ class Memd:
         if from_scope is not None:
             if not isinstance(from_scope, str):
                 raise MemdError("from_scope must be a string")
-            check_scope(from_scope)
+            self.policy.require_write(from_scope)
         if to_scope is not None:
             if not isinstance(to_scope, str):
                 raise MemdError("to_scope must be a string")
-            check_scope(to_scope)
+            self.policy.require_write(to_scope)
         target_name: str | None = None
         if new_name is not None:
             if not isinstance(new_name, str):
@@ -338,12 +375,27 @@ class Memd:
             target_name = slugify(new_name)
         self._guard(reason, to_scope or "", new_name or "", target_name or "")
 
+        allowed = self.policy.visible_scopes(from_scope)
+        src = await self.store.find_memory(
+            source_name,
+            from_scope,
+            scope_param="from_scope",
+            allowed_scopes=allowed,
+            owner_user_slug=self.principal.slug,
+        )
+        dst_scope = to_scope if to_scope is not None else src["scope"]
+        self.policy.require_move(src["scope"], dst_scope)
+
         moved = await self.store.move_memory(
-            source_name=source_name,
+            source_name=src["name"],
             reason=reason,
-            from_scope=from_scope,
+            from_scope=src["scope"],
             to_scope=to_scope,
             target_name=target_name,
+            updated_by=self.principal.user_id,
+            link_scopes=self.policy.link_scopes(dst_scope),
+            allowed_scopes=self.policy.visible_scopes(None),
+            owner_user_slug=self.principal.slug,
         )
         result: dict[str, Any] = {
             "status": "moved",
@@ -372,10 +424,16 @@ class Memd:
         since_dt, until_dt = _parse_date_range(since, until)
         if scope:
             check_scope(scope)
+            self.policy.require_read(scope)
         if type is not None and type not in TYPES:
             raise MemdError(f"type must be one of {', '.join(TYPES)}")
         if tag_mode not in TAG_MODES:
             raise MemdError(f"tag_mode must be one of {', '.join(TAG_MODES)}")
+        allowed = (
+            frozenset({scope})
+            if (scope and exact_scope)
+            else (frozenset(self.policy.link_scopes(scope)) if scope else self.policy.visible_scopes(None))
+        )
         rows = await self.store.list_memories(
             scope=scope,
             type=type,
@@ -386,11 +444,19 @@ class Memd:
             include_expired=include_expired,
             since_dt=since_dt,
             until_dt=until_dt,
+            allowed_scopes=allowed,
+            owner_user_slug=self.principal.slug,
         )
         return [_memory_out(r, body=False) for r in rows]
 
     async def history(self, name: str, scope: str | None = None) -> dict[str, Any]:
-        row, hist = await self.store.get_history(name, scope)
+        allowed = self.policy.visible_scopes(scope)
+        row, hist = await self.store.get_history(
+            name,
+            scope,
+            allowed_scopes=allowed,
+            owner_user_slug=self.principal.slug,
+        )
         return {
             "current": _memory_out(row),
             "versions": [
@@ -400,7 +466,16 @@ class Memd:
         }
 
     async def restore(self, name: str, version: int, scope: str | None = None) -> dict[str, Any]:
-        data = await self.store.get_restore_snapshot(name, version, scope)
+        if scope is not None:
+            self.policy.require_write(scope)
+        data = await self.store.get_restore_snapshot(
+            name,
+            version,
+            scope,
+            allowed_scopes=self.policy.visible_scopes(None),
+            owner_user_slug=self.principal.slug,
+        )
+        self.policy.require_write(data["scope"])
         snap = data["snapshot"]
         exp_arg: str | None = None
         if "expires_at" in snap:
@@ -441,6 +516,7 @@ class Memd:
         if the query is already embedded, and count_access=False for automatic recall."""
         if scope:
             check_scope(scope)
+            self.policy.require_read(scope)
         if type is not None and type not in TYPES:
             raise MemdError(f"type must be one of {', '.join(TYPES)}")
         _check_bool(include_expired, "include_expired")
@@ -448,6 +524,7 @@ class Memd:
         _tag_filter(tags, tag_mode, "tags")
         if qvec is None:
             qvec = await self._embed_query(query)
+        allowed = frozenset(self.policy.link_scopes(scope)) if scope else self.policy.visible_scopes(None)
         return await self.store.hybrid_search(
             query=query,
             scope=scope,
@@ -464,6 +541,8 @@ class Memd:
             since_dt=since_dt,
             until_dt=until_dt,
             conn=conn,
+            allowed_scopes=allowed,
+            owner_user_slug=self.principal.slug,
         )
 
     @staticmethod

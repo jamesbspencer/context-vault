@@ -159,4 +159,8 @@ def memory_out(row: dict[str, Any], body: bool = True) -> dict[str, Any]:
         out["body"] = row["body"]
         out["created_at"] = iso(row["created_at"])
         out["source"] = row["source"]
+        if row.get("created_by") is not None:
+            out["created_by"] = str(row["created_by"])
+        if row.get("updated_by") is not None:
+            out["updated_by"] = str(row["updated_by"])
     return out

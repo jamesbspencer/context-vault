@@ -4,6 +4,13 @@ Notable changes to `memd` (`context-vault`).
 
 ## Unreleased
 
+- **Authorized scope enforcement for memories and attribution (`memd/service.py`, `memd/store.py`, `memd/search.py`, `memd/validation.py`, `tests/fake_store.py`)** (#53, part of #49):
+  - Added `search.scope_allow_sql` enforcing finite `allowed_scopes` for `member` principals and strict `user:<other>` exclusion for `admin` / `BOOTSTRAP_ADMIN`.
+  - Enforced `self.policy` across `save`, `get`, `update`, `forget`, `move`, `list`, `history`, `restore`, and `search` (omitted-`scope` reads intersect with `visible_scopes(None)`; explicit unauthorized scopes fail closed; `move` enforces `require_move`).
+  - Resolved `[[name]]` **Memory Links**, **Supersession**, and `save` dedup strictly within `policy.link_scopes(source_scope)`, and filtered `get` backlinks/supersession (`links_to`, `linked_from`, `supersedes`, `superseded_by`) and `restore` supersession refs against caller visibility.
+  - Added `created_by` / `updated_by` columns to `MEMORY_COLS` / `MEMORY_COLS_M`, recorded `changed_by` inside `memory_history.snapshot`, and surfaced non-null `created_by` / `updated_by` in `memory_out` while preserving `source`.
+  - Preserved `scope_param="from_scope"` on `Memd.move` ambiguity errors; added end-to-end tests in `tests/test_memory_rbac.py`.
+
 - **`Authenticator`, `Memd.with_principal`, and `whoami` RPC (`memd/auth.py`, `memd/service.py`, `memd/server.py`)** (#52, part of #49):
   - Added `Authenticator` (`memd/auth.py`) invoked at `BearerAuth`: constant-time match against `MEMD_API_TOKEN` → `BOOTSTRAP_ADMIN`, otherwise SHA-256 lookup via `MemdStore.lookup_token` rejecting revoked/expired/inactive-user tokens (returning `503` on transient `psycopg.Error` and `401` on invalid token records with `_AUTH_HEADERS`).
   - Stored the resolved `Principal` on a shallow copy of ASGI `scope["memd_principal"]` (no hidden `ContextVar`) and propagated it fail-closed to `/api/rpc`, every `@mcp.tool` (`_ctx=ctx`), and the `daydream` prompt via `Memd.with_principal(principal)`.
