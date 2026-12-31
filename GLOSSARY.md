@@ -56,6 +56,14 @@ _Avoid_: Scope (when referring to read visibility), inheritance
 The authenticated caller identity and preloaded authorization grants (`instance_role`, `team_roles`, `owned_projects`, `team_projects`, and `read_only` flag) evaluated by `AccessPolicy`. The single-user bootstrap token resolves to `BOOTSTRAP_ADMIN`.
 _Avoid_: Session, account (when referring to resolved grants)
 
+**User**:
+A named person registered in `memd` with a unique slug, an instance role (`admin` or `member`), an active flag, and zero or more API tokens. Each **User** owns a strictly private `user:<slug>` **Scope** that no other **Principal**—including admins—can read or write.
+_Avoid_: Account, profile, **Principal** (when referring to the stored identity record)
+
+**Team**:
+A named group of **Users** with a unique slug and per-member roles (`owner`, `editor`, or `viewer`), sharing a `team:<slug>` **Scope** and any `project:<key>` **Scopes** assigned to that **Team**.
+_Avoid_: Group, org, workspace
+
 **Project Key**:
 The canonical identifier for a project in `project:<key>` **Scopes**, disambiguated across repositories that share a directory name and linked to one or more opaque repository identifiers.
 _Avoid_: Repo name, directory name, project name

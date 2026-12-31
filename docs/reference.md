@@ -23,10 +23,13 @@ so all four hint booleans remain `false`).
 
 `MemoryType` is one of `user`, `feedback`, `project`, or `reference`.
 `scope` is `global`, `project:<key>` (matching `^project:[A-Za-z0-9._-]{1,200}$`),
-`user:<slug>`, or `team:<slug>` (matching `^[a-z0-9][a-z0-9-]{0,63}$`). Note:
-multi-user/team RBAC enforcement via `memd/policy.py` (`AccessPolicy`) and
-migration `010_multi_user.sql` is staged separately before service/API wiring
-is enabled.
+`user:<slug>`, or `team:<slug>` (matching `^[a-z0-9][a-z0-9-]{0,63}$`).
+Multi-user/team RBAC is enforced via `memd/auth.py` (`Authenticator`) and
+`memd/policy.py` (`AccessPolicy`) across all MCP tools, RPC ops, hooks,
+**Transcript Inbox**, **Session Injections**, documents, stats, backfill, and
+`memd_dream_report` (see [ADR-0005](adr/0005-single-instance-rbac-and-access-policy.md)).
+`user:<slug>` scopes are strictly private to their owner—even `admin` principals
+(including `BOOTSTRAP_ADMIN`) are denied access to another user's scope.
 
 ### Memories
 
@@ -36,7 +39,7 @@ is enabled.
 | `memd_get` | `name: str`, `scope?: str` | Return full memory body, metadata (including `expires_at` when set), `[[name]]` links, and lineage (`supersedes` / `superseded_by` when present). Pass `scope` if the name exists in multiple scopes. |
 | `memd_save` | `name: str`, `type: MemoryType`, `description: str`, `body: str`, `scope: str`, `tags?: list[str]`, `expires_at?: str`, `supersedes?: str`, `force: bool = False` | Create a memory (`name` is slugified to kebab-case `^[a-z0-9][a-z0-9-]{0,99}$`; `tags` are normalized to unique lowercase kebab-case slugs, max 32). Optional `expires_at` (ISO-8601 with timezone; past timestamps are allowed with a non-blocking `warning`) hides the memory from default search/recall after expiry; optional `supersedes` accepts a memory name (same scope or `global`) or `scope/name`. Records advisory `source` from `X-Memd-Client` header → MCP `clientInfo.name` → `"mcp"` (normalized to a lowercase slug, max 64 chars). Refuses text matching `memd/guard.py` and near-duplicates above `MEMD_DEDUP_THRESHOLD` unless `force=true`. Memories over `480` estimated tokens are split into child chunks in `memory_chunks` for full search recall and return `chunks` plus a non-blocking `warning`. |
 | `memd_update` | `name: str`, `reason: str`, `scope?: str`, `description?: str`, `body?: str`, `type?: MemoryType`, `status?: "active"`, `tags?: list[str]`, `expires_at?: str`, `supersedes?: str` | Update given fields and snapshot the previous version in `memory_history`. `tags` replaces the list when provided (pass `[]` to clear); omit to keep existing tags. `expires_at` and `supersedes` accept `""` to clear (omit to keep existing); past `expires_at` emits a non-blocking `warning`, and self-supersede is refused. `status="active"` revives an archived memory; use `memd_forget` to archive. Memories over `480` estimated tokens are re-chunked in `memory_chunks` and return `chunks` plus a non-blocking `warning`. |
-| `memd_move` | `name: str`, `reason: str`, `from_scope?: str`, `to_scope?: str`, `new_name?: str` | Atomically re-scope (`global` or `project:<key>`) and/or rename a memory's slug in place, preserving its `id`, `memory_history`, and in-scope `links`-table backlink edges while re-resolving outgoing links in the target scope and re-linking cross-scope referrers that lose visibility. Literal `[[old-name]]` text in other memories is not rewritten (`affected_backlinks` lists referrers to update). Snapshots prior `(scope, name)` in `memory_history` (revert a move/rename with `memd_move`; `restore` only restores content fields). Requires `to_scope`, `new_name`, or both. |
+| `memd_move` | `name: str`, `reason: str`, `from_scope?: str`, `to_scope?: str`, `new_name?: str` | Atomically re-scope (`global`, `project:<key>`, `user:<slug>`, or `team:<slug>`) and/or rename a memory's slug in place, preserving its `id`, `memory_history`, and in-scope `links`-table backlink edges while re-resolving outgoing links in the target scope and re-linking cross-scope referrers that lose visibility. Enforces `AccessPolicy.require_move` on both source and target scopes. Literal `[[old-name]]` text in other memories is not rewritten (`affected_backlinks` lists referrers to update). Snapshots prior `(scope, name)` in `memory_history` (revert a move/rename with `memd_move`; `restore` only restores content fields). Requires `to_scope`, `new_name`, or both. |
 | `memd_forget` | `name: str`, `reason: str`, `scope?: str` | Soft-delete (archive) a memory. Snapshot is kept in `memory_history`. |
 | `memd_list` | `scope?: str`, `type?: MemoryType`, `tags?: list[str]`, `tag_mode: "any" \| "all" = "any"`, `since?: str`, `until?: str`, `include_expired: bool = False` | Compact index of active memories (`name`, `type`, `description`, `tags`, optional `expires_at`). Filter by `tags` (`"any"` OR / `"all"` AND), `since`/`until` (`updated_at`), and `include_expired`. |
 | `memd_dream_report` | `scope?: str`, `similarity_threshold: float = 0.82` (`0.5..1.0`, validated), `max_pairs: int = 20` (clamped `1..100`), `stale_days: int = 90` (clamped `1..3650`), `expiring_soon_days: int = 14` (clamped `1..365`) | Read-only consolidation pre-scan: `pgvector` HNSW near-duplicate pairs, broken `[[wikilinks]]`, expired/expiring memories (`expired_memories`, `expired_memory_count`, `expiring_memories`, `expiring_memory_count`), oversized memories (> `480` estimated tokens; returns `oversized_token_limit`, `oversized_memories`, `oversized_memory_count`), and stale memories (`max_pairs` caps each returned list; `scope` matches `memd_search` semantics). Used at the start of `daydream` Phase 2. |
@@ -72,7 +75,7 @@ All returned document text is redacted via `memd/guard.py` and wrapped in
 
 Every endpoint except `GET /healthz` requires `Authorization: Bearer <token>`.
 
-- `GET /healthz` — Returns `200 {"status": "ok", "version": "0.1.0"}` once startup finishes (returns `503 {"status": "starting"}` if `state.memd` is not yet initialized; note that under uvicorn, HTTP connections are accepted once ASGI lifespan startup completes). Includes `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`.
+- `GET /healthz` — Returns `200 {"status": "ok", "version": "0.1.3"}` once startup finishes (returns `503 {"status": "starting"}` if `state.memd` is not yet initialized; note that under uvicorn, HTTP connections are accepted once ASGI lifespan startup completes). Includes `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`.
 - `POST /mcp` — MCP Streamable HTTP endpoint (DNS-rebinding protection restricts `Host` to `127.0.0.1`, `localhost`, and `[::1]` plus any opt-in entries from `MEMD_EXTRA_ALLOWED_HOSTS` such as `memd-internal:*`, and restricts `Origin` to loopback).
 - `POST /api/rpc` — JSON RPC endpoint for hooks, scripts, and integrations (enforces Bearer auth, not MCP's loopback `Host`-header check). Request body: `{"op": "<op>", "args": {...}}` (capped at `2 MiB` / `MAX_RPC_BODY_BYTES`, with duplicate/invalid `Content-Length` rejected). Responses include `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and `Cache-Control: no-store`. Returns `200 {"result": ...}`, `400 {"error": ...}` (malformed body/`op`/`args`, unknown args, `MemdError`, or database validation/integrity error with class + SQLSTATE only), `404` for unknown ops, `413` for bodies exceeding `2 MiB`, `504` when a query hits the `30s` connection `statement_timeout`, or `500` on unexpected DB errors. For `op: "save"`, `args.source` (sanitized to a lowercase slug, max 64 chars) falls back to the `X-Memd-Client` header, then `"manual"`, when omitted or blank.
 
@@ -119,6 +122,7 @@ server and read-only RPC proxy enabled only via `docker compose --profile ui up 
 
 - **Binding**: `127.0.0.1:7812:8080` in `deploy/compose.yaml` (`MEMD_UI_LISTEN_HOST` defaults to `127.0.0.1` in `memd_ui/config.py`, set explicitly to `0.0.0.0` in compose; `MEMD_UI_LISTEN_PORT` defaults to `8080`; `MEMD_UI_TIMEOUT` defaults to `15.0` s).
 - **Network**: isolated `ui-net` (`internal: true`) reaching `http://memd-internal:7811/api/rpc` only (no direct DB or `memd-fetch` access), plus `egress` solely for Docker port publishing.
+- **Read-only scoping**: `memd-ui` validates and forwards only its single configured `MEMD_API_TOKEN` / `MEMD_API_TOKEN_FILE` upstream (`401` for any other token). To limit what the UI can browse, configure `memd-ui` at deploy time with a user-scoped or `read_only` API token (issued via `cli/memd_cli.py token issue <slug> --label ui --read-only`) instead of the bootstrap admin token; `user:<other>` remains hidden even for admins.
 - **Endpoints**: `GET`/`HEAD /healthz` (unauthenticated), `GET`/`HEAD /`, `/index.html`, and explicit static allowlist (`/static/styles.css`, `/static/app.js`), and `POST /api/rpc`.
 - **Security checks**:
   - Loopback `Host` header validation (`421` otherwise); duplicate security headers and `Transfer-Encoding` rejected (`400`).
@@ -130,7 +134,7 @@ server and read-only RPC proxy enabled only via `docker compose --profile ui up 
 
 ## `memd-fetch` API & Policy (`:8080`, internal only)
 
-- `GET /healthz` — Returns `200 {"status": "ok", "version": "0.1.0"}`.
+- `GET /healthz` — Returns `200 {"status": "ok", "version": "0.1.3"}`.
 - `POST /fetch` — Request body: `{"url": "...", "etag"?: "...", "last_modified"?: "..."}` (capped at `16 KiB` / `MAX_REQUEST_BYTES`; URLs capped at `2048` chars; userinfo, query strings, fragments, and control characters are stripped from logged URLs).
   - `200`: `{"status": "ok", "final_url", "title", "content_type", "etag", "last_modified", "text", "links"}` or `{"status": "not_modified"}`.
   - `400`: Invalid JSON, duplicate/invalid `Content-Length`, missing/non-string/oversized `url`, or non-string `etag`/`last_modified` (`code`: `bad_request`).
@@ -231,3 +235,5 @@ advisory lock and are recorded in `schema_migrations`.
 | `007_memory_tags.sql` | Adds `tags text[] NOT NULL DEFAULT '{}'` and GIN index `memories_tags_gin` to `memories` for `AND`/`OR` tag filtering. |
 | `008_memory_chunks.sql` | Adds `memory_chunks` (`vector(384)`, HNSW cosine index, generated `tsvector` + GIN index, `ON DELETE CASCADE`) for parent/child chunking of oversized memories. |
 | `009_memory_expires_at.sql` | Adds nullable `expires_at timestamptz` and partial index `memories_expires_at` (`WHERE expires_at IS NOT NULL`) for expiration sweeps/reports, plus partial index `memories_supersedes` (`WHERE supersedes IS NOT NULL`) for `superseded_by` lookups. |
+| `010_multi_user.sql` | Adds `users`, `teams`, `team_members`, `api_tokens` (SHA-256 `token_hash` hex CHECK + `token_prefix`), and normalized `project_owners` (keyed by canonical project `key`); expands `scope` CHECK constraints on `memories` and `documents` for `user:<slug>` and `team:<slug>`; adds nullable `created_by`/`updated_by` and `inbox`/`session_injections` `user_id` columns. |
+| `011_session_injections_user_pk.sql` | Replaces `session_injections_pkey` with unique expression index `session_injections_user_session_item` on `(session_id, item_id, COALESCE(user_id, '00000000-0000-0000-0000-000000000000'::uuid))` so concurrent users sharing a `session_id` (including bootstrap admin `NULL` rows) stay isolated. |
