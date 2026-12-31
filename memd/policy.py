@@ -1,11 +1,15 @@
-"""Pure principal and RBAC access policy for memd (zero I/O, no adapter)."""
+"""Pure principal, RBAC access policy, and token helpers for memd (zero I/O, no adapter)."""
 
 from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import hashlib
+import secrets
 from types import MappingProxyType
 from typing import Literal
+import uuid
 
 from .errors import MemdError
 from .validation import check_scope
@@ -13,6 +17,64 @@ from .validation import check_scope
 INSTANCE_ROLES = ("admin", "member")
 TEAM_ROLES = ("owner", "editor", "viewer")
 _TEAM_WRITE_ROLES = frozenset(("owner", "editor"))
+TOKEN_PREFIX = "memd_"
+TOKEN_DISPLAY_PREFIX_LEN = 12
+MAX_DISPLAY_TEXT_LEN = 200
+
+
+def hash_token(raw_token: str) -> str:
+    """Return the lowercase SHA-256 hex digest of a raw bearer token."""
+    return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+
+def generate_token() -> tuple[str, str, str]:
+    """Generate ``(raw_token, token_hash, token_prefix)`` for a new API token."""
+    raw = f"{TOKEN_PREFIX}{secrets.token_urlsafe(32)}"
+    return raw, hash_token(raw), raw[:TOKEN_DISPLAY_PREFIX_LEN]
+
+
+def check_entity_slug(kind: Literal["user", "team", "project"], value: str) -> str:
+    """Validate a ``user``/``team`` slug or ``project`` key as a string matching scope rules."""
+    if not isinstance(value, str):
+        raise MemdError(f"{kind} {'key' if kind == 'project' else 'slug'} must be a string")
+    check_scope(f"{kind}:{value}")
+    return value
+
+
+def check_role(value: str, allowed: tuple[str, ...], field: str = "role") -> str:
+    """Validate that ``value`` is one of the allowed role names."""
+    if not isinstance(value, str) or value not in allowed:
+        raise MemdError(f"{field} must be one of {', '.join(allowed)}")
+    return value
+
+
+def check_display_text(value: str, field: str, max_len: int = MAX_DISPLAY_TEXT_LEN) -> str:
+    """Validate a short human-readable label/display_name with no control characters."""
+    if not isinstance(value, str):
+        raise MemdError(f"{field} must be a string")
+    if len(value) > max_len:
+        raise MemdError(f"{field} must be at most {max_len} characters")
+    if any(ord(c) < 32 or ord(c) == 127 for c in value):
+        raise MemdError(f"{field} must not contain control characters")
+    return value
+
+
+def check_expires_at(expires_at: datetime | None) -> datetime | None:
+    """Validate an optional expiration timestamp is timezone-aware and normalize to UTC."""
+    if expires_at is None:
+        return None
+    if not isinstance(expires_at, datetime) or expires_at.tzinfo is None or expires_at.utcoffset() is None:
+        raise MemdError("expires_at must be a timezone-aware datetime or None")
+    return expires_at.astimezone(timezone.utc)
+
+
+def is_uuid(value: str) -> bool:
+    """Return True if ``value`` parses as a UUID."""
+    try:
+        uuid.UUID(value)
+        return True
+    except ValueError:
+        return False
 
 
 @dataclass(frozen=True)
