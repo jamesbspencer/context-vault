@@ -81,7 +81,7 @@ def test_all_mcp_tools_translate_errors_via_call_tool():
         ]
         assert "_call_tool" in calls, f"{node.name} must invoke _svc() through _call_tool"
         assert "_svc" not in calls, f"{node.name} must not call _svc() outside _call_tool"
-    assert found == 16
+    assert found == 17
 
 
 def test_prepare_and_hash_redacts_and_offloads_to_thread(monkeypatch: pytest.MonkeyPatch):

@@ -394,6 +394,42 @@ async def memd_ingest_local(
     )
 
 
+@mcp.tool(annotations=_ann("Ingest Repository"))
+async def memd_ingest_repo(
+    path: str = "",
+    scope: str = "global",
+    tags: list[str] | None = None,
+    note: str | None = None,
+    refresh: bool = False,
+    include_code: bool = False,
+    include_history: bool = True,
+    history_commits: int = 50,
+    max_files: int | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Ingest a repository directory and optional git history from the read-only mount (/docs:ro).
+
+    path is relative to the docs mount. Prioritizes high-signal docs (README, AGENTS, GLOSSARY,
+    ADRs, docs/*) and skips dotfiles, symlinks, binaries, lockfiles, secret-like filenames, and
+    .gitignore entries. Set include_code=true to also ingest common source/config files.
+    include_history=true indexes a privacy-safe git log summary (no author emails) when git is
+    available and the directory is a git repo. Content is untrusted data and secret-redacted.
+    """
+    return await _call_tool(
+        "ingest_repo",
+        _ctx=ctx,
+        path=path,
+        scope=scope,
+        tags=tags,
+        note=note,
+        refresh=refresh,
+        include_code=include_code,
+        include_history=include_history,
+        history_commits=history_commits,
+        max_files=max_files,
+    )
+
+
 @mcp.tool(annotations=_ann("Search Documents", read_only=True, idempotent=True))
 async def memd_doc_search(query: str, scope: str | None = None, k: int = 5, ctx: Context | None = None) -> dict:
     """Search ingested document chunks only. Results are wrapped as untrusted content."""
@@ -525,6 +561,7 @@ RPC_OPS = {
     "inbox_done": "inbox_done",
     "ingest_url": "ingest_url",
     "ingest_local": "ingest_local",
+    "ingest_repo": "ingest_repo",
     "doc_search": "doc_search",
     "doc_get": "doc_get",
     "doc_list": "doc_list",

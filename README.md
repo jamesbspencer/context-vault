@@ -313,7 +313,7 @@ parameters, RPC ops, `memd-fetch` policy options, and database schema.
 | `memd_search`, `memd_get`, `memd_list`, `memd_dream_report` | Find, read, and audit memories (`memd_dream_report` scans for near-duplicates, broken `[[links]]`, expired/expiring items, oversized memories, and stale facts; search also covers document chunks and supports `since`/`until`/`include_expired`/`explain`) |
 | `memd_save`, `memd_update`, `memd_move`, `memd_forget` | Create, edit (with history; `status=active` revives an archived one), move/rename in place (preserving id, history, and in-scope backlink edges), and archive memories (optional `expires_at` and `supersedes` lineage) |
 | `memd_review_inbox`, `memd_inbox_done` | Review queued session transcripts. Transcripts memd can't read are parked with the error, not dropped; `memd_review_inbox(retry_unreadable=true)` requeues them after a fix and `dismiss_unreadable=true` drops them |
-| `memd_ingest_url`, `memd_ingest_local` | Ingest a web page/PDF and its sub-pages, or local UTF-8 text/markup files from the optional read-only `/docs:ro` mount |
+| `memd_ingest_url`, `memd_ingest_local`, `memd_ingest_repo` | Ingest a web page/PDF and its sub-pages, local UTF-8 text/markup files, or a repository directory + optional git history from the optional read-only `/docs:ro` mount |
 | `memd_doc_search`, `memd_doc_get`, `memd_doc_list`, `memd_doc_forget` | Work with ingested documents |
 
 ### Prompts
@@ -371,7 +371,7 @@ configured token's `AccessPolicy` scope, and a read-only op allowlist
 `user:<slug>` scopes are strictly private (even from admins), team roles
 (`owner`, `editor`, `viewer`) govern `team:<slug>` and assigned `project:<key>`
 scopes, and transcript inbox items and session-injection tracking are isolated
-per user. Note that the optional `/docs:ro` mount used by `memd_ingest_local` is
+per user. Note that the optional `/docs:ro` mount used by `memd_ingest_local` and `memd_ingest_repo` is
 shared across users when enabled (any writable member can ingest files mounted
 there), so only mount shared reference docs in multi-user deployments. For setup
 steps, see [Team quick start](#team-quick-start),
@@ -412,7 +412,7 @@ token path with `MEMD_RPC_URL` and `MEMD_TOKEN_FILE`.
 
 `POST /api/rpc` with `{"op": "<op>", "args": {...}}` and the same Bearer token
 exposes the service directly, for hooks and scripts. Ops: `save`, `get`,
-`update`, `move`, `forget`, `list`, `history`, `restore`, `search`, `ingest_url`, `ingest_local`,
+`update`, `move`, `forget`, `list`, `history`, `restore`, `search`, `ingest_url`, `ingest_local`, `ingest_repo`,
 `doc_search`, `doc_get`, `doc_list`, `doc_forget`, `inbox_add`,
 `inbox_review`, `inbox_done`, `hook_session_start`, `hook_prompt`, `dream_report`, `backfill_memory_chunks`, `stats`, `whoami`, `user_create`, `user_list`, `user_deactivate`, `team_create`, `team_list`, `team_add_member`, `team_remove_member`, `token_issue`, `token_list`, `token_revoke`, `project_assign`.
 
@@ -450,7 +450,7 @@ memd reads its settings from the environment (`memd/config.py`):
 | `MEMD_RERANKER_TOP_K` | `30` | Candidate pool size reranked per search (`1..100`; values above pgvector's default `hnsw.ef_search` of `40` only improve vector recall if `ef_search` is tuned) |
 | `MEMD_TRANSCRIPTS_DIR` | `/transcripts` | Container path where Claude Code transcripts are mounted |
 | `MEMD_HOST_TRANSCRIPTS_DIR` | none (`$HOME/.claude/projects` in compose) | Host path prefix rewritten to `MEMD_TRANSCRIPTS_DIR` when reading queued transcripts (multi-user tokens must stay under `<MEMD_HOST_TRANSCRIPTS_DIR>/<user_slug>/`) |
-| `MEMD_DOCS_DIR`, `MEMD_LOCAL_MAX_FILES` | `/docs`, `100` | Read-only local documents mount path for `memd_ingest_local` and default directory scan limit (max `500`) |
+| `MEMD_DOCS_DIR`, `MEMD_LOCAL_MAX_FILES` | `/docs`, `100` | Read-only local documents mount path for `memd_ingest_local` / `memd_ingest_repo` and default directory scan limit (max `500`) |
 | `MEMD_HOOK_MIN_SIM_MEMORY` / `_DOC` | `0.65` / `0.70` (`0.68` / `0.78` in compose) | Similarity thresholds for prompt-hook recall |
 | `MEMD_DEDUP_THRESHOLD` | `0.95` | Similarity above which `memd_save` refuses a near-duplicate |
 | `MEMD_MAX_CHUNKS`, `MEMD_MAX_TEXT_BYTES` | `400`, `1000000` | Per-document limits |

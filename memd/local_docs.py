@@ -7,6 +7,7 @@ import logging
 import os
 import posixpath
 import stat
+from collections.abc import Mapping
 from pathlib import Path
 
 log = logging.getLogger(__name__)
@@ -135,7 +136,14 @@ def _open_nofollow_relative(root: Path, rel_posix_path: str) -> int:
         os.close(dfd)
 
 
-def read_local_file(path: Path, docs_root: Path, max_bytes: int, rel_posix_path: str = "") -> tuple[str, str, str]:
+def read_local_file(
+    path: Path,
+    docs_root: Path,
+    max_bytes: int,
+    rel_posix_path: str = "",
+    *,
+    extensions: Mapping[str, str] | None = None,
+) -> tuple[str, str, str]:
     """Safely read a regular UTF-8 document file inside `docs_root`.
 
     Traverses from `docs_root` using ``dir_fd`` with ``O_DIRECTORY | O_NOFOLLOW`` on every
@@ -151,10 +159,11 @@ def read_local_file(path: Path, docs_root: Path, max_bytes: int, rel_posix_path:
         raise LocalDocError("path escapes the docs mount")
 
     rel = rel_posix_path or resolved.relative_to(root).as_posix()
-    ext = resolved.suffix.lower()
-    content_type = SUPPORTED_EXTENSIONS.get(ext)
+    ext = posixpath.splitext(rel)[1].lower()
+    allowed_exts = SUPPORTED_EXTENSIONS if extensions is None else extensions
+    content_type = allowed_exts.get(ext)
     if content_type is None:
-        supported = ", ".join(sorted(SUPPORTED_EXTENSIONS))
+        supported = ", ".join(sorted(allowed_exts))
         raise LocalDocError(f"unsupported file type '{ext or '(none)'}'; supported: {supported}")
 
     try:

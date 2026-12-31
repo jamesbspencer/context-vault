@@ -231,7 +231,7 @@ propose the test fact again; decline it.
   expired/expiring items, oversized memories and stale facts. It applies additive edits only. Merges,
   splits and archives wait for your approval.
 - **Ingest documentation**: ask Claude to run `memd_ingest_url` on a page or
-  `memd_ingest_local` on files under the optional `/docs:ro` mount. Later
+  `memd_ingest_local` / `memd_ingest_repo` on files and repositories under the optional `/docs:ro` mount. Later
   sessions can search them with `memd_doc_search`, and recall can surface them.
 - **From the shell**: `cli/memd_cli.py` has `search`, `list`, `get`, `history`,
   `restore` and `export`, which writes memories to Markdown files.

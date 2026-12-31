@@ -16,7 +16,7 @@ import numpy as np
 import psycopg
 from psycopg_pool import AsyncConnectionPool
 
-from . import chunker, documents, dream, guard, ingest, local_docs
+from . import chunker, documents, dream, guard, ingest, local_docs, repo_ingest
 from .client import sanitize_source
 from .config import Settings
 from .embed import Embedder
@@ -1207,6 +1207,199 @@ class Memd:
             existing=existing,
             url=local_uri,
             final_url=local_uri,
+            raw_title=raw_title,
+            raw_text=raw_text,
+            content_type=content_type,
+            scope=scope,
+            tags=tags,
+            note=note,
+            empty_text_msg="refused: no readable text was found in the file",
+            empty_chunks_msg="refused: the file produced no indexable text",
+            chunk_limit_label="file",
+        )
+
+    async def ingest_repo(
+        self,
+        path: str = "",
+        scope: str = "global",
+        tags: list[str] | None = None,
+        note: str | None = None,
+        refresh: bool = False,
+        include_code: bool = False,
+        include_history: bool = True,
+        history_commits: int = 50,
+        max_files: int | None = None,
+    ) -> dict[str, Any]:
+        """Ingest a repository directory and optional git history from `MEMD_DOCS_DIR` (`/docs:ro`).
+
+        Files are strictly contained within `MEMD_DOCS_DIR` (traversal, dotfiles/dotdirs,
+        symlinks, binaries, lockfiles, and `.gitignore` entries are skipped). High-signal
+        docs (README, AGENTS, GLOSSARY, ADRs, `docs/*`) are prioritized first. Git history
+        omits author emails and degrades gracefully when `git` is unavailable or the directory
+        is not a git repository. All content is secret-redacted and wrapped as untrusted.
+        """
+        check_scope(scope)
+        self.policy.require_write(scope)
+        _check_bool(refresh, "refresh")
+        _check_bool(include_code, "include_code")
+        _check_bool(include_history, "include_history")
+        tags, note = self._validate_doc_metadata(tags, note)
+        n_commits = _clamp_int(history_commits, "history_commits", 1, 500)
+        limit = _clamp_int(self.s.local_max_files if max_files is None else max_files, "max_files", 1, 500)
+
+        try:
+            target, rel_path = await anyio.to_thread.run_sync(
+                local_docs.resolve_doc_path, path, self.s.docs_dir
+            )
+            is_dir = await anyio.to_thread.run_sync(target.is_dir)
+        except local_docs.LocalDocError as exc:
+            raise MemdError(str(exc)) from None
+        except OSError as exc:
+            raise MemdError(f"cannot access {path or '.'}: {exc.strerror or type(exc).__name__}") from None
+
+        if not is_dir:
+            raise MemdError(f"path must be a directory: {rel_path or '.'}")
+
+        docs_root = Path(self.s.docs_dir)
+        try:
+            entries, skipped_over_limit = await anyio.to_thread.run_sync(
+                lambda: repo_ingest.discover_repo_files(
+                    target, docs_root, include_code=include_code, max_files=limit
+                )
+            )
+        except (repo_ingest.RepoIngestError, local_docs.LocalDocError) as exc:
+            raise MemdError(str(exc)) from None
+
+        counts: Counter[str] = Counter()
+        files: list[dict[str, Any]] = []
+        failed: list[dict[str, str]] = []
+        for fp, rel_to_root, rel_in_repo in entries:
+            try:
+                res = await self._ingest_repo_one(
+                    fp, rel_path, rel_to_root, rel_in_repo, scope, tags, note, refresh, include_code
+                )
+            except MemdError as exc:
+                failed.append({"path": rel_in_repo, "error": str(exc)[:300]})
+                continue
+            except Exception as exc:
+                log.exception("repo file %s failed", rel_in_repo)
+                failed.append({"path": rel_in_repo, "error": f"{str(exc) or type(exc).__name__}"[:300]})
+                continue
+            counts[res["status"]] += 1
+            files.append({
+                "document_id": res["document_id"],
+                "path": rel_in_repo,
+                "url": res["url"],
+                "title": res["title"],
+                "status": res["status"],
+                "chunks": res["chunks"],
+            })
+
+        history_out: dict[str, Any] | None = None
+        history_warning: str | None = None
+        if include_history:
+            hist_uri = repo_ingest.to_repo_uri(rel_path, "git-history")
+            try:
+                existing = await self.store.lookup_existing_document(hist_uri, scope)
+                if existing and not refresh and existing["status"] == "active":
+                    h_res = documents.build_exists_response(
+                        existing, refresh_hint="Already ingested. Pass refresh=true to re-read."
+                    )
+                    history_out = {
+                        "document_id": h_res["document_id"],
+                        "url": hist_uri,
+                        "status": h_res["status"],
+                        "chunks": h_res["chunks"],
+                    }
+                else:
+                    head_sha, h_title, h_text, commit_count = await anyio.to_thread.run_sync(
+                        lambda: repo_ingest.read_git_history(
+                            target,
+                            rel_path,
+                            max_commits=n_commits,
+                            max_bytes=min(self.s.max_text_bytes, 200_000),
+                        )
+                    )
+                    h_res = await self._index_document(
+                        existing=existing,
+                        url=hist_uri,
+                        final_url=hist_uri,
+                        raw_title=h_title,
+                        raw_text=h_text,
+                        content_type="text/markdown",
+                        scope=scope,
+                        tags=tags,
+                        note=note,
+                        empty_text_msg="refused: git history was empty",
+                        empty_chunks_msg="refused: git history produced no indexable text",
+                        chunk_limit_label="git history",
+                    )
+                    history_out = {
+                        "document_id": h_res["document_id"],
+                        "url": hist_uri,
+                        "head": head_sha,
+                        "commits": commit_count,
+                        "status": h_res["status"],
+                        "chunks": h_res["chunks"],
+                    }
+            except (repo_ingest.RepoIngestError, MemdError) as exc:
+                history_warning = str(exc)[:300]
+            except Exception as exc:
+                log.exception("repo git history %s failed", hist_uri)
+                history_warning = f"{str(exc) or type(exc).__name__}"[:300]
+
+        result: dict[str, Any] = {
+            "path": rel_path or ".",
+            "include_code": include_code,
+            "limit": limit,
+            "count": len(files),
+            "by_status": {k: v for k, v in counts.items() if v},
+            "failed": failed,
+            "skipped_over_limit": skipped_over_limit,
+            "files": files,
+        }
+        if history_out is not None:
+            result["history"] = history_out
+        if history_warning is not None:
+            result["history_warning"] = history_warning
+        return result
+
+    async def _ingest_repo_one(
+        self,
+        file_path: Path,
+        repo_rel: str,
+        rel_to_root: str,
+        rel_in_repo: str,
+        scope: str,
+        tags: list[str] | None,
+        note: str | None,
+        refresh: bool,
+        include_code: bool,
+    ) -> dict[str, Any]:
+        repo_uri = repo_ingest.to_repo_uri(repo_rel, rel_in_repo)
+        existing = await self.store.lookup_existing_document(repo_uri, scope)
+        if existing and not refresh and existing["status"] == "active":
+            return documents.build_exists_response(
+                existing, refresh_hint="Already ingested. Pass refresh=true to re-read."
+            )
+
+        try:
+            raw_title, content_type, raw_text = await anyio.to_thread.run_sync(
+                lambda: repo_ingest.read_repo_file(
+                    file_path,
+                    Path(self.s.docs_dir),
+                    self.s.max_text_bytes,
+                    rel_to_root=rel_to_root,
+                    include_code=include_code,
+                )
+            )
+        except repo_ingest.RepoIngestError as exc:
+            raise MemdError(str(exc)) from None
+
+        return await self._index_document(
+            existing=existing,
+            url=repo_uri,
+            final_url=repo_uri,
             raw_title=raw_title,
             raw_text=raw_text,
             content_type=content_type,
