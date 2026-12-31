@@ -55,6 +55,111 @@ through `memd-fetch`. `memd-fetch` refuses loopback, link-local and
 cloud-metadata addresses and the host's Docker networks. Private addresses are
 refused too, unless allowlisted in `fetch.yaml`.
 
+## Quick Start
+
+### Single-user quick start
+
+Run `memd` on your own workstation with the bootstrap token as the sole
+identity (`BOOTSTRAP_ADMIN`).
+
+1. **Set up `/opt/memd` and start the stack** using the prebuilt GHCR images
+   (see [Installation](#installation) for full details, pinned tags, and
+   building from source):
+
+   ```bash
+   sudo install -d -o "$(id -u)" -g "$(id -g)" -m 750 /opt/memd
+   cd /opt/memd
+   install -d -m 700 secrets pgdata
+   ( umask 077
+     python3 -c 'import secrets; print(secrets.token_urlsafe(32), end="")' > secrets/api_token
+     python3 -c 'import secrets; print(secrets.token_urlsafe(32), end="")' > secrets/db_password )
+   chmod 400 secrets/*
+   install -m 644 /path/to/checkout/fetch.yaml.example fetch.yaml
+   install -m 640 /path/to/checkout/deploy/compose.yaml compose.yaml
+   printf 'MEMD_UID=%s\nMEMD_GID=%s\nMEMD_IMAGE_PREFIX=ghcr.io/jamesbspencer/\n' "$(id -u)" "$(id -g)" > /opt/memd/.env
+
+   docker compose pull && docker compose up -d
+   ```
+
+2. **Verify health and auth** from your checkout:
+
+   ```bash
+   python3 cli/memd_cli.py doctor
+   ```
+
+3. **Connect Claude Code** (keep `~/.claude.json` at mode `0600`):
+
+   ```bash
+   claude mcp add --scope user --transport http memd http://127.0.0.1:7811/mcp \
+     --header "Authorization: Bearer $(cat /opt/memd/secrets/api_token)"
+   ```
+
+   Next, add optional lifecycle hooks and `CLAUDE.md` instructions via
+   [docs/claude-code.md](docs/claude-code.md), or connect Gemini CLI, Codex
+   CLI, Open WebUI, or Ollama frontends via [docs/clients.md](docs/clients.md).
+
+### Team quick start
+
+Once the stack is running (steps 1–2 above), keep `/opt/memd/secrets/api_token`
+as the admin-only bootstrap token and provision named users, a team, shared
+project ownership, and per-user API tokens.
+
+1. **Create a team and users** (run on the host as admin):
+
+   ```bash
+   python3 cli/memd_cli.py team create core --display-name "Core Team"
+   python3 cli/memd_cli.py user create alice --display-name "Alice"
+   python3 cli/memd_cli.py user create bob --display-name "Bob"
+   ```
+
+2. **Add members with team roles** (`owner`, `editor`, or `viewer`):
+
+   ```bash
+   python3 cli/memd_cli.py team add-member core alice --role owner
+   python3 cli/memd_cli.py team add-member core bob --role editor
+   ```
+
+3. **Assign a shared project scope** to the team (unassigned `project:<key>`
+   scopes remain admin-only):
+
+   ```bash
+   python3 cli/memd_cli.py project assign my-app --team core
+   ```
+
+4. **Issue per-user API tokens** (each raw `memd_...` token is printed once;
+   deliver it through your secret manager, never commit it):
+
+   ```bash
+   python3 cli/memd_cli.py token issue alice --label laptop
+   python3 cli/memd_cli.py token issue bob --label laptop
+   python3 cli/memd_cli.py token issue bob --label ci-ro --read-only
+   ```
+
+   Use `--expires-at <ISO-8601-with-tz>` to set an expiration,
+   `python3 cli/memd_cli.py token list` to inspect active tokens, and
+   `python3 cli/memd_cli.py token revoke <token-id>` to revoke one.
+
+5. **Expose over TLS for remote teammates** by placing a reverse proxy in front
+   of `127.0.0.1:7811` and setting `MEMD_EXTRA_ALLOWED_HOSTS` in compose (see
+   [Reverse-Proxy TLS Setup](docs/clients.md#reverse-proxy-tls-setup-multi-user--remote-access)).
+   Each teammate then registers `memd` with their own token:
+
+   ```bash
+   claude mcp add --scope user --transport http memd https://memd.example.com/mcp \
+     --header "Authorization: Bearer <your-memd-token>"
+   ```
+
+6. **Verify caller identity and scope isolation** (run on the host or over an
+   SSH tunnel, since `cli/memd_cli.py` is loopback-only by design):
+
+   ```bash
+   MEMD_TOKEN_FILE=/path/to/alice-token python3 cli/memd_cli.py whoami
+   ```
+
+   Teammates can now share `team:core`, `project:my-app`, and `global` memories
+   according to their role while keeping their own `user:<slug>` scopes
+   strictly private (even from admins).
+
 ## Repository layout
 
 ```
@@ -65,7 +170,8 @@ memd/                 MCP server package (server.py: tools and HTTP app; service
 memd_fetch/           URL fetcher service (policy.py: address policy)
 memd_ui/              Optional read/audit web UI (stdlib only, Compose profile: ui)
 cli/
-  memd_cli.py         host CLI (doctor, stats, search, get, list, history, restore, export, rpc; stdlib only)
+  memd_cli.py         host CLI (doctor, stats, search, get, list, history, restore, export, rpc,
+                      whoami, user, team, token, project; stdlib only)
 hooks/
   memd_hook.py        lifecycle hook script for Claude Code, Gemini CLI, and Codex CLI (stdlib only)
 integrations/
@@ -75,6 +181,8 @@ docs/
   clients.md          client reference: Claude Code, Gemini, Codex/ChatGPT, Open WebUI, Ollama, and RPC scripts
   claude-code.md      step-by-step Claude Code setup guide
   reference.md        MCP tool signatures, RPC API, fetch policy, and DB schema
+  adr/                architecture decision records (0001–0005)
+  agents/             issue tracker, triage label, and domain-model workflow guides
 Dockerfile            memd image
 Dockerfile.fetch      memd-fetch image
 Dockerfile.ui         memd-ui image (optional profile: ui)
@@ -85,6 +193,8 @@ deploy/compose.yaml   source of /opt/memd/compose.yaml
 fetch.yaml.example    memd-fetch address policy template
 AGENTS.md             instructions for coding agents working in this repo
 CHANGELOG.md          notable changes and schema migrations
+GLOSSARY.md           domain terminology (Memory, Scope, Principal, User, Team, etc.)
+LICENSE               MIT license
 ```
 
 ## Installation
@@ -94,7 +204,20 @@ RAM for the three core containers' memory limits (+128 MB if enabling the
 optional `memd-ui` profile). Runtime state lives in `/opt/memd`
 and the stack runs as your own uid/gid, so it can read your transcripts.
 
-### 1. Build the images
+### 1. Get the images
+
+Prebuilt `linux/amd64` images are published to GitHub Container Registry:
+
+- `ghcr.io/jamesbspencer/memd`
+- `ghcr.io/jamesbspencer/memd-fetch`
+- `ghcr.io/jamesbspencer/memd-ui` (optional read/audit web UI)
+
+Set `MEMD_IMAGE_PREFIX=ghcr.io/jamesbspencer/` (and optionally `MEMD_TAG=<tag>`,
+default `latest`) in `/opt/memd/.env` (step 2), then pull them in step 3 with
+`docker compose pull` (add `--profile ui` to pull `memd-ui`).
+
+<details>
+<summary>Optional: build from source instead</summary>
 
 From the repository root:
 
@@ -105,16 +228,14 @@ docker build -f Dockerfile.fetch -t memd-fetch:$TAG -t memd-fetch:latest .
 ```
 
 The memd build downloads the embedding model (`BAAI/bge-small-en-v1.5`, about
-65 MB) into the image. Nothing is downloaded at runtime.
+65 MB) into the image. Nothing is downloaded at runtime. Leave
+`MEMD_IMAGE_PREFIX` unset in `/opt/memd/.env` to use local builds.
 
-Alternatively, you can trigger the manual **Publish Containers to GHCR** workflow
-(`.github/workflows/publish.yml`) to build `linux/amd64` images at
-`ghcr.io/<owner>/memd`, `ghcr.io/<owner>/memd-fetch`, and
-`ghcr.io/<owner>/memd-ui` (and optionally create a matching GitHub Release via
-`create_release=true` on `main` with a `tag`), then set
-`MEMD_IMAGE_PREFIX=ghcr.io/<owner>/` (and optionally `MEMD_TAG=<tag>`) in
-`/opt/memd/.env` and pull them with `docker compose pull` (add `--profile ui`
-to pull `memd-ui`).
+Maintainers can publish updated images with the manual **Publish Containers to
+GHCR** workflow (`.github/workflows/publish.yml`), optionally passing
+`create_release=true` on `main` with a `tag`.
+
+</details>
 
 ### 2. Prepare `/opt/memd`
 
@@ -130,21 +251,22 @@ install -m 644 /path/to/checkout/fetch.yaml.example fetch.yaml
 install -m 640 /path/to/checkout/deploy/compose.yaml compose.yaml
 ```
 
-If your uid/gid isn't 1002, record it for compose:
+Record your uid/gid and the GHCR image prefix in `/opt/memd/.env`:
 
 ```bash
-printf 'MEMD_UID=%s\nMEMD_GID=%s\n' "$(id -u)" "$(id -g)" > /opt/memd/.env
+printf 'MEMD_UID=%s\nMEMD_GID=%s\nMEMD_IMAGE_PREFIX=ghcr.io/jamesbspencer/\n' "$(id -u)" "$(id -g)" > /opt/memd/.env
 ```
 
-Optional `.env` settings: `MEMD_IMAGE_PREFIX` (registry prefix ending in `/`,
-e.g. `ghcr.io/<owner>/`, default empty for local builds), `MEMD_TAG` (image tag,
-default `latest`), `MEMD_HOST_TRANSCRIPTS_DIR` (default `$HOME/.claude/projects`),
-and `MEMD_HOST_DOCS_DIR` (optional, default `./docs` when enabling the `/docs:ro` mount).
+Optional `.env` settings: `MEMD_TAG` (image tag, default `latest`),
+`MEMD_HOST_TRANSCRIPTS_DIR` (default `$HOME/.claude/projects`), and
+`MEMD_HOST_DOCS_DIR` (optional, default `./docs` when enabling the `/docs:ro`
+mount). Leave `MEMD_IMAGE_PREFIX` empty only if using local builds.
 
 ### 3. Start the stack
 
 ```bash
 cd /opt/memd
+docker compose pull
 docker compose up -d
 docker compose ps                        # all three should become (healthy)
 curl -s http://127.0.0.1:7811/healthz    # {"status":"ok","version":"0.1.3"}
@@ -224,12 +346,13 @@ documents. It is disabled by default; when enabled it binds only to
 `127.0.0.1:7812` and reaches `memd` over an isolated internal network (`ui-net`).
 
 ```bash
-docker build -f Dockerfile.ui -t memd-ui:latest .
-cd /opt/memd && docker compose --profile ui up -d memd-ui
+cd /opt/memd
+docker compose --profile ui pull memd-ui
+docker compose --profile ui up -d memd-ui
 ```
 
-If you use GHCR images (`MEMD_IMAGE_PREFIX` set in `/opt/memd/.env`), you can
-skip the local build and run `docker compose --profile ui pull memd-ui` instead.
+If building from source (no `MEMD_IMAGE_PREFIX`), run
+`docker build -f Dockerfile.ui -t memd-ui:latest .` from the repo root first.
 
 Open `http://127.0.0.1:7812` and paste the Bearer token configured for
 `memd-ui` (`MEMD_API_TOKEN` / `MEMD_API_TOKEN_FILE`, defaulting to
@@ -241,6 +364,16 @@ is kept in `sessionStorage` only (never in cookies, URLs, or server logs). All
 `/api/rpc` calls enforce loopback `Host` and `Origin` checks, Bearer auth, the
 configured token's `AccessPolicy` scope, and a read-only op allowlist
 (`count_access=false` is forced on `get`).
+
+### Multi-user & RBAC
+
+`memd` enforces per-principal RBAC via `AccessPolicy` (`memd/policy.py`):
+`user:<slug>` scopes are strictly private (even from admins), team roles
+(`owner`, `editor`, `viewer`) govern `team:<slug>` and assigned `project:<key>`
+scopes, and transcript inbox items and session-injection tracking are isolated
+per user. For setup steps, see [Team quick start](#team-quick-start),
+[GLOSSARY.md](GLOSSARY.md), and
+[ADR-0005](docs/adr/0005-single-instance-rbac-and-access-policy.md).
 
 ### Host CLI
 
@@ -324,8 +457,10 @@ memd-ui (`profiles: ["ui"]`) reads `MEMD_UI_LISTEN_HOST` (default `127.0.0.1`; `
 
 ## Operations
 
-**Upgrade:** build new images (step 1), then run `docker compose up -d` in
-`/opt/memd`. Migrations run automatically, under an advisory lock.
+**Upgrade:** copy `deploy/compose.yaml` if changed
+(`install -m 640 deploy/compose.yaml /opt/memd/compose.yaml`), then run
+`docker compose pull && docker compose up -d` in `/opt/memd` (or rebuild first
+if using local images). Migrations run automatically, under an advisory lock.
 
 **Back up:** `/opt/memd` isn't backed up by anything else; that's how the
 database was lost on 2026-11-05. Dump it regularly to a location outside
@@ -349,7 +484,10 @@ JSON logs.
 
 **Troubleshooting**
 
-- `401 unauthorized`: the token in the client doesn't match `secrets/api_token`.
+- `401 unauthorized`: the token doesn't match `secrets/api_token`, or the user
+  API token is revoked, expired, or belongs to a deactivated user.
+- `503 service unavailable` on authenticated requests: `memd` couldn't reach
+  Postgres to validate a user API token; check `docker compose logs memd-db`.
 - `421` / `Invalid Host header`: the MCP endpoint accepts only `127.0.0.1`,
   `localhost` and `[::1]` by default (DNS-rebinding protection). For trusted
   internal Docker clients (e.g. Open WebUI), set opt-in

@@ -17,8 +17,8 @@ version.
 
 ## Prerequisites
 
-- The stack is running: the images are built
-  ([README](../README.md#1-build-the-images)) and the stack is started
+- The stack is running: the images are pulled or built
+  ([README](../README.md#1-get-the-images)) and the stack is started
   ([README](../README.md#3-start-the-stack)).
 - `python3` is on the host. The hook script and `cli/memd_cli.py` use only the
   standard library.
@@ -245,7 +245,7 @@ propose the test fact again; decline it.
 | `memd` tools missing or failing with 401 | The token in `~/.claude.json` is stale. Remove and re-add the server (step 1); after a token rotation, restart the server first. |
 | Wrong or hashed project key (`<name>-<8 hex>`) | Set `git config memd.key <name>` in the repository. See [clients.md](clients.md#claude-code-hooks). |
 | Claude still writes memory files | Make sure the `CLAUDE.md` section from step 3 is in the global file that Claude Code loads, and start a new session. |
-| Tools listed in [README.md](../README.md#usage) are missing | The running image is older than your checkout. Rebuild the images and restart the stack ([build](../README.md#1-build-the-images), [start](../README.md#3-start-the-stack)). |
+| Tools listed in [README.md](../README.md#usage) are missing | The running image is older than your checkout. Pull (or rebuild) the images and restart the stack ([images](../README.md#1-get-the-images), [start](../README.md#3-start-the-stack)). |
 
 ## Removing
 
