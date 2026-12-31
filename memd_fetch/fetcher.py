@@ -162,8 +162,11 @@ def _fetch_hop(
             if ctype not in ALLOWED_TYPES:
                 raise FetchError(f"content type {ctype} is not supported", "unsupported_type")
             declared = _header(rheaders, "content-length")
-            if declared and declared.isascii() and declared.isdigit() and int(declared) > policy.max_bytes:
-                raise FetchError(f"body is {int(declared):,} bytes (limit {policy.max_bytes:,})", "too_large")
+            if declared and declared.isascii() and declared.isdigit():
+                digits = declared.lstrip("0") or "0"
+                if len(digits) > 10 or int(digits) > policy.max_bytes:
+                    detail = f"over {10**10 - 1:,}" if len(digits) > 10 else f"{int(digits):,}"
+                    raise FetchError(f"body is {detail} bytes (limit {policy.max_bytes:,})", "too_large")
             buf = bytearray()
             for part in resp.iter_stream():
                 buf += part

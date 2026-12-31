@@ -216,6 +216,16 @@ def test_http_security_and_proxy_behavior(ui_env) -> None:
         )[0]
         == 400
     )
+    assert (
+        _req(
+            port,
+            "POST",
+            "/api/rpc",
+            headers={**auth, "Origin": origin, "Content-Length": "1" * 4301},
+            body=b"",
+        )[0]
+        == 400
+    )
 
     # Bearer auth check
     assert _req(port, "POST", "/api/rpc", headers={"Host": host, "Origin": origin}, body=payload)[0] == 401

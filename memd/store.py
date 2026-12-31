@@ -260,8 +260,12 @@ class DocumentStore(Protocol):
     async def forget_document(self, document_id: str, *, include_subpages: bool = True) -> dict[str, Any]: ...
 
 
+class MemdStore(MemoryStore, HooksInboxStore, DocumentStore, Protocol):
+    """Combined persistence seam covering memories, hooks/inbox, and documents."""
+
+
 class PostgresStore:
-    """Postgres/pgvector adapter implementing MemoryStore."""
+    """Postgres/pgvector adapter implementing MemdStore."""
 
     def __init__(self, pool: Any):
         self.pool = pool

@@ -19,7 +19,7 @@ from .config import Settings
 from .embed import Embedder
 from .errors import MemdError
 from .search import Hit
-from .store import MemoryStore, PostgresStore
+from .store import MemdStore, PostgresStore
 from .validation import (
     DOC_STATUSES,
     MAX_TAG_LEN,
@@ -57,12 +57,12 @@ class Memd:
         settings: Settings,
         pool: AsyncConnectionPool,
         embedder: Embedder,
-        store: MemoryStore | None = None,
+        store: MemdStore | None = None,
     ):
         self.s = settings
         self.pool = pool
         self.embedder = embedder
-        self.store: MemoryStore = store if store is not None else PostgresStore(pool)
+        self.store: MemdStore = store if store is not None else PostgresStore(pool)
         self._key_memo: dict[tuple[str, tuple[str, ...]], tuple[float, str]] = {}
 
     # ── embeddings (CPU-bound: off the event loop) ─────────────────────────
@@ -344,7 +344,8 @@ class Memd:
             check_scope(scope)
         if type is not None and type not in TYPES:
             raise MemdError(f"type must be one of {', '.join(TYPES)}")
-        _tag_filter(tags, tag_mode)
+        if tag_mode not in TAG_MODES:
+            raise MemdError(f"tag_mode must be one of {', '.join(TAG_MODES)}")
         rows = await self.store.list_memories(
             scope=scope,
             type=type,
@@ -698,7 +699,11 @@ class Memd:
                 reported[page["url"]] = len(pages)
                 counts[page["status"]] += 1
                 pages.append(entry)
-                level_links.extend(sub)
+                if level < depth:
+                    for s in sub:
+                        norm = self._candidate_url(s, base, seen)
+                        if norm is not None and norm not in reported:
+                            level_links.append(norm)
         root["subpages"] = {
             "under": base,
             "depth": depth,
@@ -712,12 +717,18 @@ class Memd:
         return root
 
     @staticmethod
-    def _is_candidate(link: str, base: str, seen: set[str]) -> bool:
+    def _candidate_url(link: str, base: str, seen: set[str]) -> str | None:
         try:
-            link = ingest.normalize_url(link)
+            norm = ingest.normalize_url(link)
         except ingest.IngestError:
-            return False
-        return link not in seen and ingest.is_subpage(link, base)
+            return None
+        if norm in seen or not ingest.is_subpage(norm, base):
+            return None
+        return norm
+
+    @classmethod
+    def _is_candidate(cls, link: str, base: str, seen: set[str]) -> bool:
+        return cls._candidate_url(link, base, seen) is not None
 
     async def _ingest_one(
         self,
@@ -997,7 +1008,13 @@ class Memd:
             raise MemdError(f"status must be one of {', '.join(DOC_STATUSES)}")
         if scope:
             check_scope(scope)
-        rows = await self.store.list_documents(scope=scope, tag=tag, status=status)
+        norm_tag: str | None = None
+        if tag is not None:
+            if not isinstance(tag, str):
+                raise MemdError("tag must be a string")
+            if tag.strip():
+                norm_tag = normalize_tags([tag])[0]
+        rows = await self.store.list_documents(scope=scope, tag=norm_tag, status=status)
         return [
             {"document_id": str(r["id"]), "title": r["title"], "url": r["final_url"], "scope": r["scope"],
              "fetched_at": _iso(r["fetched_at"]), "tags": r["tags"], "chunks": r["nchunks"],

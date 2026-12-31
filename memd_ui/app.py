@@ -348,7 +348,7 @@ class MemdUIHandler(BaseHTTPRequestHandler):
             self._send_json(411, {"error": "Content-Length required"})
             return
         stripped_len = raw_len.strip()
-        if not (stripped_len.isascii() and stripped_len.isdigit()):
+        if not (stripped_len.isascii() and stripped_len.isdigit() and len(stripped_len) <= 10):
             self._send_json(400, {"error": "invalid Content-Length"})
             return
         length = int(stripped_len)
