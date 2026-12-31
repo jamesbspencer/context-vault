@@ -4,6 +4,12 @@ Notable changes to `memd` (`context-vault`).
 
 ## Unreleased
 
+- **Multi-user schema, scope validation, and pure `AccessPolicy` (`memd/migrations/010_multi_user.sql`, `memd/validation.py`, `memd/policy.py`)** (#50, part of #49):
+  - Added additive migration `010_multi_user.sql` creating `users`, `teams`, `team_members`, `api_tokens` (with `token_hash` hex CHECK and `token_prefix` length cap), and normalized `project_owners` (keyed by canonical project `key` to prevent split-brain ownership across `project_keys` aliases), expanding `scope` CHECK constraints on `memories` and `documents` for `user:<slug>` and `team:<slug>`, and adding nullable `created_by`/`updated_by` and `inbox`/`session_injections` `user_id` columns (`ON DELETE RESTRICT` on `inbox`/`session_injections`).
+  - Updated `memd/validation.py` `_SCOPE` to accept `user:<slug>` and `team:<slug>` with `\A...\Z` + `fullmatch` and `isinstance(scope, str)` guards (rejecting trailing newlines and non-strings).
+  - Added pure (zero I/O) `Principal`, `BOOTSTRAP_ADMIN`, `parse_scope`, and `AccessPolicy` in `memd/policy.py` enforcing strict `user:<other>` privacy even for admins, fail-closed unassigned `project:<key>`, `read_only` tokens, `viewer` team role, and membership-checked `link_scopes`.
+  - Updated `GLOSSARY.md`, `docs/reference.md`, and `README.md`; added unit tests in `tests/test_access_policy.py` and expanded `tests/test_validation.py`. (API/service/store wiring follows in subsequent #49 slices.)
+
 - **Repo audit fixes (`memd/service.py`, `memd/documents.py`, `memd/store.py`, `memd/dream.py`, `memd_fetch/fetcher.py`, `memd_ui/app.py`, `docs/reference.md`)**:
   - Normalized `tag` filters in `Memd.doc_list` to match stored lowercase kebab-case document tags, and updated `docs/reference.md` to drop the stale "stored verbatim" claim.
   - Updated `title=%s` in `documents.mark_unchanged` so unchanged-body refreshes keep DB titles in sync with returned titles.

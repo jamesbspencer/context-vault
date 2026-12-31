@@ -22,7 +22,11 @@ prior versions are preserved in `memory_history` (content changes are reversible
 so all four hint booleans remain `false`).
 
 `MemoryType` is one of `user`, `feedback`, `project`, or `reference`.
-`scope` is either `global` or `project:<key>` (matching `^project:[A-Za-z0-9._-]{1,200}$`).
+`scope` is `global`, `project:<key>` (matching `^project:[A-Za-z0-9._-]{1,200}$`),
+`user:<slug>`, or `team:<slug>` (matching `^[a-z0-9][a-z0-9-]{0,63}$`). Note:
+multi-user/team RBAC enforcement via `memd/policy.py` (`AccessPolicy`) and
+migration `010_multi_user.sql` is staged separately before service/API wiring
+is enabled.
 
 ### Memories
 

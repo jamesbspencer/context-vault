@@ -16,7 +16,9 @@ DOC_STATUSES = ("active", "archived")  # enum doc_status
 TAG_MODES = ("any", "all")
 MAX_TAGS = 32
 MAX_TAG_LEN = 64
-_SCOPE = re.compile(r"^(global|project:[A-Za-z0-9._-]{1,200})$")
+_SCOPE = re.compile(
+    r"\A(global|project:[A-Za-z0-9._-]{1,200}|user:[a-z0-9][a-z0-9-]{0,63}|team:[a-z0-9][a-z0-9-]{0,63})\Z"
+)
 
 
 def slugify(name: str) -> str:
@@ -57,8 +59,11 @@ def tag_filter(tags: list[str] | None, tag_mode: str, col: str = "tags") -> tupl
 
 
 def check_scope(scope: str) -> str:
-    if not _SCOPE.match(scope or ""):
-        raise MemdError("scope must be 'global' or 'project:<key>' (the key is in the memd session context)")
+    if not isinstance(scope, str) or not _SCOPE.fullmatch(scope):
+        raise MemdError(
+            "scope must be 'global', 'project:<key>', 'user:<slug>', or 'team:<slug>' "
+            "(for project keys, check the memd session context)"
+        )
     return scope
 
 
