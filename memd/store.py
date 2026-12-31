@@ -8,7 +8,7 @@ from typing import Any, Protocol
 
 import psycopg
 
-from . import chunker, documents, dream, hooks_inbox
+from . import chunker, documents, dream, hooks_inbox, temporal
 from .errors import MemdError
 from .hooks_inbox import inbox_counts
 from .policy import (
@@ -23,6 +23,7 @@ from .policy import (
     hash_token,
     is_uuid,
     resolve_link_scopes,
+    scope_visible,
 )
 from .search import (
     CANDIDATES,
@@ -110,6 +111,44 @@ class MemoryStore(Protocol):
         allowed_scopes: frozenset[str] | None = None,
         owner_user_slug: str | None = None,
     ) -> dict[str, Any]: ...
+
+    async def get_memory_as_of(
+        self,
+        name: str,
+        scope: str | None,
+        as_of: datetime,
+        *,
+        allowed_scopes: frozenset[str] | None = None,
+        owner_user_slug: str | None = None,
+    ) -> dict[str, Any]: ...
+
+    async def get_neighbors(
+        self,
+        name: str,
+        scope: str | None,
+        *,
+        depth: int = 1,
+        relations: list[str] | None = None,
+        direction: str = "both",
+        limit: int = 50,
+        allowed_scopes: frozenset[str] | None = None,
+        owner_user_slug: str | None = None,
+    ) -> dict[str, Any]: ...
+
+    async def list_memories_as_of(
+        self,
+        *,
+        as_of: datetime,
+        scope: str | None,
+        type: str | None,
+        tags: list[str] | None,
+        tag_mode: str,
+        include_expired: bool,
+        since_dt: datetime | None,
+        until_dt: datetime | None,
+        allowed_scopes: frozenset[str] | None = None,
+        owner_user_slug: str | None = None,
+    ) -> list[dict[str, Any]]: ...
 
     async def update_memory(
         self,
@@ -546,23 +585,25 @@ class PostgresStore:
         link_scopes: tuple[str, ...] | None = None,
     ) -> None:
         await conn.execute("DELETE FROM links WHERE src_id = %s", (mem_id,))
-        targets = sorted({slug for raw in dream.LINK_RE.findall(body) if (slug := dream.link_slug(raw))})
-        if not targets:
+        target_map = dream.parse_links(body)
+        if not target_map:
             return
+        targets = sorted(target_map)
         allowed = list(link_scopes) if link_scopes is not None else [scope, "global"]
         rows = await (
             await conn.execute(
-                "SELECT DISTINCT ON (name) id FROM memories "
+                "SELECT DISTINCT ON (name) id, name FROM memories "
                 "WHERE name = ANY(%s::text[]) AND scope = ANY(%s::text[]) "
                 "ORDER BY name, array_position(%s::text[], scope)",
                 (targets, allowed, allowed),
             )
         ).fetchall()
-        edges = [(mem_id, r["id"]) for r in rows if r["id"] != mem_id]
+        edges = [(mem_id, r["id"], target_map[r["name"]]) for r in rows if r["id"] != mem_id]
         if edges:
             async with conn.cursor() as cur:
                 await cur.executemany(
-                    "INSERT INTO links (src_id, dst_id) VALUES (%s, %s) ON CONFLICT DO NOTHING",
+                    "INSERT INTO links (src_id, dst_id, relation) VALUES (%s, %s, %s) "
+                    "ON CONFLICT (src_id, dst_id) DO UPDATE SET relation = EXCLUDED.relation",
                     edges,
                 )
 
@@ -615,6 +656,7 @@ class PostgresStore:
         snap["expires_at"] = _iso(row.get("expires_at"))
         snap["supersedes"] = str(row["supersedes"]) if row.get("supersedes") else None
         snap["updated_at"] = _iso(row["updated_at"])
+        snap["updated_by"] = str(row["updated_by"]) if row.get("updated_by") else None
         snap["changed_by"] = changed_by
         await conn.execute(
             "INSERT INTO memory_history (memory_id, snapshot, reason) VALUES (%s, %s, %s)",
@@ -739,14 +781,14 @@ class PostgresStore:
             )
             out_links = await (
                 await conn.execute(
-                    f"SELECT m.name, m.scope FROM links l JOIN memories m ON m.id = l.dst_id "
+                    f"SELECT m.name, m.scope, l.relation FROM links l JOIN memories m ON m.id = l.dst_id "
                     f"WHERE l.src_id = %s AND {allow_sql} ORDER BY m.scope, m.name",
                     [row["id"], *allow_args],
                 )
             ).fetchall()
             in_links = await (
                 await conn.execute(
-                    f"SELECT m.name, m.scope FROM links l JOIN memories m ON m.id = l.src_id "
+                    f"SELECT m.name, m.scope, l.relation FROM links l JOIN memories m ON m.id = l.src_id "
                     f"WHERE l.dst_id = %s AND {allow_sql} ORDER BY m.scope, m.name",
                     [row["id"], *allow_args],
                 )
@@ -771,13 +813,233 @@ class PostgresStore:
                     [row["id"], *sup_by_args],
                 )
             ).fetchall()
+        root_ref = f"{row['scope']}/{row['name']}"
+        out_items = [(f"{r['scope']}/{r['name']}", r.get("relation") or "related") for r in out_links]
+        in_items = [(f"{r['scope']}/{r['name']}", r.get("relation") or "related") for r in in_links]
         return {
             "memory": row,
-            "links_to": [f"{r['scope']}/{r['name']}" for r in out_links],
-            "linked_from": [f"{r['scope']}/{r['name']}" for r in in_links],
+            "links_to": [ref for ref, _ in out_items],
+            "linked_from": [ref for ref, _ in in_items],
+            "link_edges": dream.build_link_edges(root_ref, out_items, in_items),
             "supersedes": f"{sup_row['scope']}/{sup_row['name']}" if sup_row else None,
             "superseded_by": [f"{r['scope']}/{r['name']}" for r in sup_by],
         }
+
+    async def _fetch_hop_edges(
+        self,
+        conn: Any,
+        frontier_ids: list[Any],
+        *,
+        allow_out: bool,
+        allow_in: bool,
+        relations: list[str] | None,
+        allow_sql: str,
+        allow_args: list[Any],
+        exclude_ids: list[Any],
+        row_cap: int,
+    ) -> list[dict[str, Any]]:
+        rel_sql = " AND l.relation = ANY(%s::text[])" if relations else ""
+        rel_args = [relations] if relations else []
+        branches: list[str] = []
+        args: list[Any] = []
+        if allow_out:
+            branches.append(
+                "SELECT m.id, m.name, m.scope, m.type::text AS type, m.description, m.status::text AS status, "
+                "       src.scope AS src_scope, src.name AS src_name, "
+                "       m.scope AS dst_scope, m.name AS dst_name, l.relation "
+                "FROM links l "
+                "JOIN memories src ON src.id = l.src_id "
+                "JOIN memories m ON m.id = l.dst_id "
+                f"WHERE l.src_id = ANY(%s::uuid[]) AND NOT (m.id = ANY(%s::uuid[])) AND {allow_sql}{rel_sql}"
+            )
+            args.extend([frontier_ids, exclude_ids, *allow_args, *rel_args])
+        if allow_in:
+            branches.append(
+                "SELECT m.id, m.name, m.scope, m.type::text AS type, m.description, m.status::text AS status, "
+                "       m.scope AS src_scope, m.name AS src_name, "
+                "       dst.scope AS dst_scope, dst.name AS dst_name, l.relation "
+                "FROM links l "
+                "JOIN memories dst ON dst.id = l.dst_id "
+                "JOIN memories m ON m.id = l.src_id "
+                f"WHERE l.dst_id = ANY(%s::uuid[]) AND NOT (m.id = ANY(%s::uuid[])) AND {allow_sql}{rel_sql}"
+            )
+            args.extend([frontier_ids, exclude_ids, *allow_args, *rel_args])
+        if not branches:
+            return []
+        sql = f"SELECT * FROM ({' UNION ALL '.join(branches)}) e ORDER BY e.scope ASC, e.name ASC, e.relation ASC LIMIT %s"
+        args.append(row_cap)
+        return await (await conn.execute(sql, args)).fetchall()
+
+    async def get_neighbors(
+        self,
+        name: str,
+        scope: str | None,
+        *,
+        depth: int = 1,
+        relations: list[str] | None = None,
+        direction: str = "both",
+        limit: int = 50,
+        allowed_scopes: frozenset[str] | None = None,
+        owner_user_slug: str | None = None,
+    ) -> dict[str, Any]:
+        # Bounded set-based hop queries (no OR join across src_id/dst_id, no unbounded path explosion).
+        row_cap = max(limit * 4, 200)
+        allow_out = direction in ("out", "both")
+        allow_in = direction in ("in", "both")
+        allow_sql, allow_args = scope_allow_sql(
+            allowed_scopes, "m.scope", owner_user_slug=owner_user_slug
+        )
+        node_edges: list[tuple[int, dict[str, Any], str, str, str]] = []
+        async with self.pool.connection() as conn:
+            root = await self._find(
+                conn,
+                name,
+                scope,
+                allowed_scopes=allowed_scopes,
+                owner_user_slug=owner_user_slug,
+            )
+            hop1 = await self._fetch_hop_edges(
+                conn,
+                [root["id"]],
+                allow_out=allow_out,
+                allow_in=allow_in,
+                relations=relations,
+                allow_sql=allow_sql,
+                allow_args=allow_args,
+                exclude_ids=[root["id"]],
+                row_cap=row_cap,
+            )
+            hop1_ids: list[Any] = []
+            seen_hop1: set[str] = set()
+            for r in hop1:
+                node_edges.append(
+                    (1, r, f"{r['src_scope']}/{r['src_name']}", f"{r['dst_scope']}/{r['dst_name']}", r["relation"])
+                )
+                rid = str(r["id"])
+                if rid not in seen_hop1:
+                    seen_hop1.add(rid)
+                    hop1_ids.append(r["id"])
+            if depth >= 2 and hop1_ids:
+                hop2 = await self._fetch_hop_edges(
+                    conn,
+                    hop1_ids[:limit],
+                    allow_out=allow_out,
+                    allow_in=allow_in,
+                    relations=relations,
+                    allow_sql=allow_sql,
+                    allow_args=allow_args,
+                    exclude_ids=[root["id"]],
+                    row_cap=row_cap,
+                )
+                for r in hop2:
+                    node_edges.append(
+                        (2, r, f"{r['src_scope']}/{r['src_name']}", f"{r['dst_scope']}/{r['dst_name']}", r["relation"])
+                    )
+        return dream.assemble_neighbors(
+            root, node_edges, depth=depth, direction=direction, relations=relations, limit=limit
+        )
+
+    async def _fetch_as_of_rows(
+        self,
+        conn: Any,
+        as_of: datetime,
+        *,
+        allowed_scopes: frozenset[str] | None = None,
+        owner_user_slug: str | None = None,
+    ) -> list[dict[str, Any]]:
+        allow_sql, allow_args = scope_allow_sql(
+            allowed_scopes, "m.scope", owner_user_slug=owner_user_slug
+        )
+        sql = (
+            f"SELECT {MEMORY_COLS_M}, "
+            "h.id AS h_id, h.changed_at AS h_changed_at, h.reason AS h_reason, h.snapshot AS h_snapshot "
+            "FROM memories m "
+            "LEFT JOIN LATERAL ("
+            "  SELECT id, changed_at, reason, snapshot FROM memory_history "
+            "  WHERE memory_id = m.id AND changed_at > %s "
+            "  ORDER BY changed_at ASC, id ASC LIMIT 1"
+            ") h ON true "
+            f"WHERE m.created_at <= %s AND {allow_sql}"
+        )
+        rows = await (await conn.execute(sql, [as_of, as_of, *allow_args])).fetchall()
+        resolved: list[dict[str, Any]] = []
+        for r in rows:
+            hist = (
+                [{"id": r["h_id"], "changed_at": r["h_changed_at"], "reason": r["h_reason"], "snapshot": r["h_snapshot"]}]
+                if r.get("h_id") is not None
+                else []
+            )
+            state = temporal.resolve_memory_as_of(r, hist, as_of)
+            # Always re-check historical scope (including user:<other> isolation for admins).
+            if state is not None and scope_visible(state["scope"], allowed_scopes, owner_user_slug):
+                resolved.append(state)
+        return resolved
+
+    async def get_memory_as_of(
+        self,
+        name: str,
+        scope: str | None,
+        as_of: datetime,
+        *,
+        allowed_scopes: frozenset[str] | None = None,
+        owner_user_slug: str | None = None,
+    ) -> dict[str, Any]:
+        async with self.pool.connection() as conn:
+            resolved = await self._fetch_as_of_rows(
+                conn,
+                as_of,
+                allowed_scopes=allowed_scopes,
+                owner_user_slug=owner_user_slug,
+            )
+        return temporal.select_memory_as_of(resolved, name, scope, as_of)
+
+    async def list_memories_as_of(
+        self,
+        *,
+        as_of: datetime,
+        scope: str | None,
+        type: str | None,
+        tags: list[str] | None,
+        tag_mode: str,
+        include_expired: bool,
+        since_dt: datetime | None,
+        until_dt: datetime | None,
+        allowed_scopes: frozenset[str] | None = None,
+        owner_user_slug: str | None = None,
+    ) -> list[dict[str, Any]]:
+        async with self.pool.connection() as conn:
+            resolved = await self._fetch_as_of_rows(
+                conn,
+                as_of,
+                allowed_scopes=allowed_scopes,
+                owner_user_slug=owner_user_slug,
+            )
+            filtered = temporal.filter_memories_as_of(
+                resolved,
+                as_of=as_of,
+                scope=scope,
+                allowed_scopes=allowed_scopes,
+                type=type,
+                tags=tags,
+                tag_mode=tag_mode,
+                include_expired=include_expired,
+                since_dt=since_dt,
+                until_dt=until_dt,
+            )
+            # Only load stored embeddings for surviving rows whose description/body are unchanged.
+            reuse_ids = [r["id"] for r in filtered if not r.get("needs_embedding")]
+            if reuse_ids:
+                emb_rows = await (
+                    await conn.execute(
+                        "SELECT id, embedding FROM memories WHERE id = ANY(%s::uuid[])",
+                        (reuse_ids,),
+                    )
+                ).fetchall()
+                emb_by_id = {str(e["id"]): e["embedding"] for e in emb_rows}
+                for r in filtered:
+                    if not r.get("needs_embedding"):
+                        r["embedding"] = emb_by_id.get(str(r["id"]))
+        return filtered
 
     async def update_memory(
         self,

@@ -14,6 +14,8 @@ TYPES = ("user", "feedback", "project", "reference")
 MEMORY_STATUSES = ("active", "archived", "pending_review")  # enum memory_status
 DOC_STATUSES = ("active", "archived")  # enum doc_status
 TAG_MODES = ("any", "all")
+LINK_RELATIONS = ("related", "causes", "fixes", "contradicts", "depends_on", "supersedes")
+LINK_DIRECTIONS = ("out", "in", "both")
 MAX_TAGS = 32
 MAX_TAG_LEN = 64
 _SCOPE = re.compile(
@@ -56,6 +58,30 @@ def tag_filter(tags: list[str] | None, tag_mode: str, col: str = "tags") -> tupl
         return "", []
     op = "@>" if tag_mode == "all" else "&&"
     return f"{col} {op} %s::text[]", [norm]
+
+
+def normalize_relations(relations: list[str] | tuple[str, ...] | None) -> list[str] | None:
+    """Validate optional link relation filter."""
+    if relations is None:
+        return None
+    if not isinstance(relations, (list, tuple)) or not all(isinstance(r, str) for r in relations):
+        raise MemdError("relations must be a list of strings")
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in relations:
+        rel = raw.strip().lower()
+        if rel not in LINK_RELATIONS:
+            raise MemdError(f"relation must be one of {', '.join(LINK_RELATIONS)}")
+        if rel not in seen:
+            seen.add(rel)
+            out.append(rel)
+    return out or None
+
+
+def check_direction(direction: Any) -> str:
+    if not isinstance(direction, str) or direction not in LINK_DIRECTIONS:
+        raise MemdError(f"direction must be one of {', '.join(LINK_DIRECTIONS)}")
+    return direction
 
 
 def check_scope(scope: str) -> str:

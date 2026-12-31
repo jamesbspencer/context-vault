@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 import uuid
 
-from memd import chunker, dream
+from memd import chunker, dream, temporal
 from memd.errors import MemdError
 from memd.policy import (
     INSTANCE_ROLES,
@@ -19,21 +19,10 @@ from memd.policy import (
     generate_token,
     hash_token,
     is_uuid,
+    scope_visible as _scope_visible,
 )
 from memd.search import SIM_WEIGHT, Hit
 from memd.validation import TAG_MODES, check_scope, check_uuid, iso, normalize_tags, slugify
-
-
-def _scope_visible(
-    row_scope: str,
-    allowed_scopes: frozenset[str] | None,
-    owner_user_slug: str | None,
-) -> bool:
-    if allowed_scopes is not None:
-        return row_scope in allowed_scopes
-    if row_scope.startswith("user:"):
-        return owner_user_slug is not None and row_scope == f"user:{owner_user_slug}"
-    return True
 
 
 def _copy_row(row: dict[str, Any]) -> dict[str, Any]:
@@ -48,7 +37,7 @@ class FakeMemoryStore:
     def __init__(self, rows: list[dict[str, Any]] | None = None):
         self.rows: dict[str, dict[str, Any]] = {}
         self.history: list[dict[str, Any]] = []
-        self.links: set[tuple[str, str]] = set()
+        self.links: dict[tuple[str, str], str] = {}
         self.chunks: dict[str, list[tuple[chunker.Chunk, Any]]] = {}
         self.users: dict[str, dict[str, Any]] = {}
         self.teams: dict[str, dict[str, Any]] = {}
@@ -121,10 +110,10 @@ class FakeMemoryStore:
         *,
         link_scopes: tuple[str, ...] | None = None,
     ) -> None:
-        self.links = {(s, d) for s, d in self.links if s != mem_id}
-        targets = {slug for raw in dream.LINK_RE.findall(body) if (slug := dream.link_slug(raw))}
+        self.links = {(s, d): rel for (s, d), rel in self.links.items() if s != mem_id}
+        target_map = dream.parse_links(body)
         allowed = link_scopes if link_scopes is not None else (scope, "global")
-        for target in targets:
+        for target, relation in target_map.items():
             candidates = [
                 r for r in self.rows.values() if r["name"] == target and r["scope"] in allowed
             ]
@@ -133,7 +122,7 @@ class FakeMemoryStore:
             candidates.sort(key=lambda r: allowed.index(r["scope"]))
             dst = candidates[0]
             if dst["id"] != mem_id:
-                self.links.add((mem_id, dst["id"]))
+                self.links[(mem_id, dst["id"])] = relation
 
     def _resolve_supersedes(
         self,
@@ -180,6 +169,7 @@ class FakeMemoryStore:
         snap["expires_at"] = iso(row.get("expires_at"))
         snap["supersedes"] = str(row["supersedes"]) if row.get("supersedes") else None
         snap["updated_at"] = iso(row["updated_at"])
+        snap["updated_by"] = str(row["updated_by"]) if row.get("updated_by") else None
         snap["changed_by"] = changed_by
         self.history.append(
             {
@@ -284,20 +274,27 @@ class FakeMemoryStore:
         if count_access:
             row["access_count"] += 1
             row["last_accessed_at"] = self._tick()
-        out_links = sorted(
-            f"{self.rows[d]['scope']}/{self.rows[d]['name']}"
-            for s, d in self.links
-            if s == row["id"]
-            and d in self.rows
-            and _scope_visible(self.rows[d]["scope"], allowed_scopes, owner_user_slug)
+        out_items = sorted(
+            (
+                (f"{self.rows[d]['scope']}/{self.rows[d]['name']}", rel)
+                for (s, d), rel in self.links.items()
+                if s == row["id"]
+                and d in self.rows
+                and _scope_visible(self.rows[d]["scope"], allowed_scopes, owner_user_slug)
+            ),
+            key=lambda x: x[0],
         )
-        in_links = sorted(
-            f"{self.rows[s]['scope']}/{self.rows[s]['name']}"
-            for s, d in self.links
-            if d == row["id"]
-            and s in self.rows
-            and _scope_visible(self.rows[s]["scope"], allowed_scopes, owner_user_slug)
+        in_items = sorted(
+            (
+                (f"{self.rows[s]['scope']}/{self.rows[s]['name']}", rel)
+                for (s, d), rel in self.links.items()
+                if d == row["id"]
+                and s in self.rows
+                and _scope_visible(self.rows[s]["scope"], allowed_scopes, owner_user_slug)
+            ),
+            key=lambda x: x[0],
         )
+        root_ref = f"{row['scope']}/{row['name']}"
         sup_row = self.rows.get(row["supersedes"]) if row.get("supersedes") else None
         if sup_row and not _scope_visible(sup_row["scope"], allowed_scopes, owner_user_slug):
             sup_row = None
@@ -309,11 +306,126 @@ class FakeMemoryStore:
         )
         return {
             "memory": snapshot,
-            "links_to": out_links,
-            "linked_from": in_links,
+            "links_to": [ref for ref, _ in out_items],
+            "linked_from": [ref for ref, _ in in_items],
+            "link_edges": dream.build_link_edges(root_ref, out_items, in_items),
             "supersedes": f"{sup_row['scope']}/{sup_row['name']}" if sup_row else None,
             "superseded_by": sup_by,
         }
+
+    async def get_neighbors(
+        self,
+        name: str,
+        scope: str | None,
+        *,
+        depth: int = 1,
+        relations: list[str] | None = None,
+        direction: str = "both",
+        limit: int = 50,
+        allowed_scopes: frozenset[str] | None = None,
+        owner_user_slug: str | None = None,
+    ) -> dict[str, Any]:
+        root = self._find_row(name, scope, allowed_scopes=allowed_scopes, owner_user_slug=owner_user_slug)
+        rel_set = set(relations) if relations else None
+        allow_out = direction in ("out", "both")
+        allow_in = direction in ("in", "both")
+
+        node_edges: list[tuple[int, dict[str, Any], str, str, str]] = []
+        queue: list[tuple[str, int, tuple[str, ...]]] = [(root["id"], 0, (root["id"],))]
+        while queue:
+            cur_id, cur_depth, path = queue.pop(0)
+            if cur_depth >= depth:
+                continue
+            for (s, d), rel in self.links.items():
+                if rel_set is not None and rel not in rel_set:
+                    continue
+                next_id: str | None = None
+                if allow_out and s == cur_id:
+                    next_id = d
+                elif allow_in and d == cur_id:
+                    next_id = s
+                if next_id is None or next_id in path or next_id not in self.rows:
+                    continue
+                nxt = self.rows[next_id]
+                if not _scope_visible(nxt["scope"], allowed_scopes, owner_user_slug):
+                    continue
+                src_r = self.rows[s]
+                dst_r = self.rows[d]
+                node_edges.append(
+                    (
+                        cur_depth + 1,
+                        nxt,
+                        f"{src_r['scope']}/{src_r['name']}",
+                        f"{dst_r['scope']}/{dst_r['name']}",
+                        rel,
+                    )
+                )
+                queue.append((next_id, cur_depth + 1, (*path, next_id)))
+
+        return dream.assemble_neighbors(
+            root, node_edges, depth=depth, direction=direction, relations=relations, limit=limit
+        )
+
+    def _resolve_all_as_of(
+        self,
+        as_of: datetime,
+        *,
+        allowed_scopes: frozenset[str] | None = None,
+        owner_user_slug: str | None = None,
+    ) -> list[dict[str, Any]]:
+        resolved: list[dict[str, Any]] = []
+        for r in self.rows.values():
+            if not _scope_visible(r["scope"], allowed_scopes, owner_user_slug):
+                continue
+            hist = [h for h in self.history if h["memory_id"] == r["id"]]
+            state = temporal.resolve_memory_as_of(r, hist, as_of)
+            if state is not None and _scope_visible(state["scope"], allowed_scopes, owner_user_slug):
+                resolved.append(state)
+        return resolved
+
+    async def get_memory_as_of(
+        self,
+        name: str,
+        scope: str | None,
+        as_of: datetime,
+        *,
+        allowed_scopes: frozenset[str] | None = None,
+        owner_user_slug: str | None = None,
+    ) -> dict[str, Any]:
+        resolved = self._resolve_all_as_of(
+            as_of, allowed_scopes=allowed_scopes, owner_user_slug=owner_user_slug
+        )
+        return temporal.select_memory_as_of(resolved, name, scope, as_of)
+
+    async def list_memories_as_of(
+        self,
+        *,
+        as_of: datetime,
+        scope: str | None,
+        type: str | None,
+        tags: list[str] | None,
+        tag_mode: str,
+        include_expired: bool,
+        since_dt: datetime | None,
+        until_dt: datetime | None,
+        allowed_scopes: frozenset[str] | None = None,
+        owner_user_slug: str | None = None,
+    ) -> list[dict[str, Any]]:
+        resolved = self._resolve_all_as_of(
+            as_of, allowed_scopes=allowed_scopes, owner_user_slug=owner_user_slug
+        )
+        return temporal.filter_memories_as_of(
+            resolved,
+            as_of=as_of,
+            scope=scope,
+            allowed_scopes=allowed_scopes,
+            type=type,
+            tags=tags,
+            tag_mode=tag_mode,
+            include_expired=include_expired,
+            since_dt=since_dt,
+            until_dt=until_dt,
+        )
 
     async def update_memory(
         self,
@@ -416,7 +528,7 @@ class FakeMemoryStore:
         row["updated_at"] = self._tick()
         self._relink(row["id"], final_scope, row["body"], link_scopes=link_scopes)
         incoming = sorted(
-            (self.rows[s] for s, d in self.links if d == row["id"] and s in self.rows),
+            (self.rows[s] for (s, d) in self.links if d == row["id"] and s in self.rows),
             key=lambda r: (r["scope"], r["name"]),
         )
         affected_backlinks: list[str] = []

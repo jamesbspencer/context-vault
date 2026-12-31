@@ -310,7 +310,7 @@ parameters, RPC ops, `memd-fetch` policy options, and database schema.
 
 | Tool | Purpose |
 |------|---------|
-| `memd_search`, `memd_get`, `memd_list`, `memd_dream_report` | Find, read, and audit memories (`memd_dream_report` scans for near-duplicates, broken `[[links]]`, expired/expiring items, oversized memories, and stale facts; search also covers document chunks and supports `since`/`until`/`include_expired`/`explain`) |
+| `memd_search`, `memd_get`, `memd_neighbors`, `memd_list`, `memd_dream_report` | Find, read, traverse typed `[[relation:name]]` links (1–2 hops), and audit memories (`memd_dream_report` scans for near-duplicates, broken `[[links]]`, expired/expiring items, oversized memories, and stale facts; search also covers document chunks and supports `since`/`until`/`include_expired`/`explain`/`as_of`) |
 | `memd_save`, `memd_update`, `memd_move`, `memd_forget` | Create, edit (with history; `status=active` revives an archived one), move/rename in place (preserving id, history, and in-scope backlink edges), and archive memories (optional `expires_at` and `supersedes` lineage) |
 | `memd_review_inbox`, `memd_inbox_done` | Review queued session transcripts. Transcripts memd can't read are parked with the error, not dropped; `memd_review_inbox(retry_unreadable=true)` requeues them after a fix and `dismiss_unreadable=true` drops them |
 | `memd_ingest_url`, `memd_ingest_local`, `memd_ingest_repo` | Ingest a web page/PDF and its sub-pages, local UTF-8 text/markup files, or a repository directory + optional git history from the optional read-only `/docs:ro` mount |

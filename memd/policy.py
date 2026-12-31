@@ -77,6 +77,23 @@ def is_uuid(value: str) -> bool:
         return False
 
 
+def scope_visible(
+    row_scope: str,
+    allowed_scopes: frozenset[str] | None,
+    owner_user_slug: str | None = None,
+) -> bool:
+    """Return True if a row in ``row_scope`` is visible to the caller.
+
+    Strictly isolates ``user:<other>`` even for admin principals
+    (``allowed_scopes is None``).
+    """
+    if allowed_scopes is not None:
+        return row_scope in allowed_scopes
+    if row_scope.startswith("user:"):
+        return owner_user_slug is not None and row_scope == f"user:{owner_user_slug}"
+    return True
+
+
 def resolve_link_scopes(scope: str, team_projects: Mapping[str, str]) -> tuple[str, ...]:
     """Scope Visibility order for Memory Links and Supersession from ``scope``."""
     kind, value = parse_scope(scope)
