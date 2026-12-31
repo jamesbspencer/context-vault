@@ -24,6 +24,18 @@ from memd.search import Hit
 from memd.validation import TAG_MODES, check_scope, check_uuid, iso, normalize_tags, slugify
 
 
+def _scope_visible(
+    row_scope: str,
+    allowed_scopes: frozenset[str] | None,
+    owner_user_slug: str | None,
+) -> bool:
+    if allowed_scopes is not None:
+        return row_scope in allowed_scopes
+    if row_scope.startswith("user:"):
+        return owner_user_slug is not None and row_scope == f"user:{owner_user_slug}"
+    return True
+
+
 def _copy_row(row: dict[str, Any]) -> dict[str, Any]:
     out = dict(row)
     out["tags"] = list(row.get("tags") or [])
@@ -71,7 +83,15 @@ class FakeMemoryStore:
         self._now += timedelta(seconds=1)
         return self._now
 
-    def _find_row(self, name: str, scope: str | None, *, scope_param: str = "scope") -> dict[str, Any]:
+    def _find_row(
+        self,
+        name: str,
+        scope: str | None,
+        *,
+        scope_param: str = "scope",
+        allowed_scopes: frozenset[str] | None = None,
+        owner_user_slug: str | None = None,
+    ) -> dict[str, Any]:
         slug = slugify(name)
         if scope:
             check_scope(scope)
@@ -80,7 +100,10 @@ class FakeMemoryStore:
                     return row
             raise MemdError(f"no memory named '{slug}' in scope {scope}")
         matches = sorted(
-            (r for r in self.rows.values() if r["name"] == slug),
+            (
+                r for r in self.rows.values()
+                if r["name"] == slug and _scope_visible(r["scope"], allowed_scopes, owner_user_slug)
+            ),
             key=lambda r: r["scope"],
         )
         if not matches:
@@ -90,27 +113,45 @@ class FakeMemoryStore:
             raise MemdError(f"'{slug}' exists in several scopes ({scopes}); pass {scope_param}")
         return matches[0]
 
-    def _relink(self, mem_id: str, scope: str, body: str) -> None:
+    def _relink(
+        self,
+        mem_id: str,
+        scope: str,
+        body: str,
+        *,
+        link_scopes: tuple[str, ...] | None = None,
+    ) -> None:
         self.links = {(s, d) for s, d in self.links if s != mem_id}
         targets = {slug for raw in dream.LINK_RE.findall(body) if (slug := dream.link_slug(raw))}
+        allowed = link_scopes if link_scopes is not None else (scope, "global")
         for target in targets:
             candidates = [
-                r for r in self.rows.values() if r["name"] == target and r["scope"] in (scope, "global")
+                r for r in self.rows.values() if r["name"] == target and r["scope"] in allowed
             ]
             if not candidates:
                 continue
-            candidates.sort(key=lambda r: r["scope"] == scope, reverse=True)
+            candidates.sort(key=lambda r: allowed.index(r["scope"]))
             dst = candidates[0]
             if dst["id"] != mem_id:
                 self.links.add((mem_id, dst["id"]))
 
-    def _resolve_supersedes(self, ref: str, scope: str, self_id: str | None = None) -> str:
+    def _resolve_supersedes(
+        self,
+        ref: str,
+        scope: str,
+        self_id: str | None = None,
+        *,
+        link_scopes: tuple[str, ...] | None = None,
+    ) -> str:
         if not isinstance(ref, str) or not ref.strip():
             raise MemdError("supersedes must be a memory name or 'scope/name'")
         raw = ref.strip()
+        allowed = link_scopes if link_scopes is not None else (scope, "global")
         if "/" in raw:
             ref_scope, ref_name = raw.split("/", 1)
             check_scope(ref_scope)
+            if link_scopes is not None and ref_scope not in link_scopes:
+                raise MemdError(f"forbidden: supersedes target scope {ref_scope!r} is outside scope visibility")
             target_slug = slugify(ref_name)
             row = next(
                 (r for r in self.rows.values() if r["scope"] == ref_scope and r["name"] == target_slug),
@@ -121,22 +162,25 @@ class FakeMemoryStore:
         else:
             target_slug = slugify(raw)
             candidates = [
-                r for r in self.rows.values() if r["name"] == target_slug and r["scope"] in (scope, "global")
+                r for r in self.rows.values() if r["name"] == target_slug and r["scope"] in allowed
             ]
             if not candidates:
-                raise MemdError(f"supersedes target '{target_slug}' not found in scope {scope} or global")
-            candidates.sort(key=lambda r: r["scope"] == scope, reverse=True)
+                raise MemdError(
+                    f"supersedes target '{target_slug}' not found in visible scopes ({', '.join(allowed)})"
+                )
+            candidates.sort(key=lambda r: allowed.index(r["scope"]))
             row = candidates[0]
         if self_id is not None and str(row["id"]) == str(self_id):
             raise MemdError("a memory cannot supersede itself")
         return row["id"]
 
-    def _snapshot(self, row: dict[str, Any], reason: str) -> None:
+    def _snapshot(self, row: dict[str, Any], reason: str, *, changed_by: str | None = None) -> None:
         snap = {k: row[k] for k in ("name", "scope", "type", "description", "body", "status", "source")}
         snap["tags"] = list(row.get("tags") or [])
         snap["expires_at"] = iso(row.get("expires_at"))
         snap["supersedes"] = str(row["supersedes"]) if row.get("supersedes") else None
         snap["updated_at"] = iso(row["updated_at"])
+        snap["changed_by"] = changed_by
         self.history.append(
             {
                 "id": self._next_hist,
@@ -148,8 +192,24 @@ class FakeMemoryStore:
         )
         self._next_hist += 1
 
-    async def find_memory(self, name: str, scope: str | None) -> dict[str, Any]:
-        return _copy_row(self._find_row(name, scope))
+    async def find_memory(
+        self,
+        name: str,
+        scope: str | None,
+        *,
+        scope_param: str = "scope",
+        allowed_scopes: frozenset[str] | None = None,
+        owner_user_slug: str | None = None,
+    ) -> dict[str, Any]:
+        return _copy_row(
+            self._find_row(
+                name,
+                scope,
+                scope_param=scope_param,
+                allowed_scopes=allowed_scopes,
+                owner_user_slug=owner_user_slug,
+            )
+        )
 
     async def save_memory(
         self,
@@ -168,6 +228,8 @@ class FakeMemoryStore:
         created_at: datetime | None,
         force: bool,
         dedup_threshold: float,
+        created_by: str | None = None,
+        link_scopes: tuple[str, ...] | None = None,
     ) -> dict[str, Any]:
         for existing in self.rows.values():
             if existing["name"] == name and existing["scope"] == scope:
@@ -177,7 +239,11 @@ class FakeMemoryStore:
                     else "it is archived; use memd_update to revive it"
                 )
                 raise MemdError(f"a memory named '{name}' already exists in {scope}; {hint}")
-        sup_id = self._resolve_supersedes(supersedes, scope) if supersedes is not None else None
+        sup_id = (
+            self._resolve_supersedes(supersedes, scope, link_scopes=link_scopes)
+            if supersedes is not None
+            else None
+        )
         now = created_at or self._tick()
         row = {
             "id": self._alloc_id(),
@@ -191,6 +257,8 @@ class FakeMemoryStore:
             "tags": list(tags),
             "expires_at": expires_at,
             "supersedes": sup_id,
+            "created_by": created_by,
+            "updated_by": created_by,
             "created_at": now,
             "updated_at": now,
             "access_count": 0,
@@ -199,26 +267,45 @@ class FakeMemoryStore:
         self.rows[row["id"]] = row
         if chunk_pairs:
             self.chunks[row["id"]] = list(chunk_pairs)
-        self._relink(row["id"], scope, body)
+        self._relink(row["id"], scope, body, link_scopes=link_scopes)
         return {"memory": _copy_row(row)}
 
     async def get_memory(
-        self, name: str, scope: str | None, *, count_access: bool = True
+        self,
+        name: str,
+        scope: str | None,
+        *,
+        count_access: bool = True,
+        allowed_scopes: frozenset[str] | None = None,
+        owner_user_slug: str | None = None,
     ) -> dict[str, Any]:
-        row = self._find_row(name, scope)
+        row = self._find_row(name, scope, allowed_scopes=allowed_scopes, owner_user_slug=owner_user_slug)
         snapshot = _copy_row(row)
         if count_access:
             row["access_count"] += 1
             row["last_accessed_at"] = self._tick()
         out_links = sorted(
-            f"{self.rows[d]['scope']}/{self.rows[d]['name']}" for s, d in self.links if s == row["id"] and d in self.rows
+            f"{self.rows[d]['scope']}/{self.rows[d]['name']}"
+            for s, d in self.links
+            if s == row["id"]
+            and d in self.rows
+            and _scope_visible(self.rows[d]["scope"], allowed_scopes, owner_user_slug)
         )
         in_links = sorted(
-            f"{self.rows[s]['scope']}/{self.rows[s]['name']}" for s, d in self.links if d == row["id"] and s in self.rows
+            f"{self.rows[s]['scope']}/{self.rows[s]['name']}"
+            for s, d in self.links
+            if d == row["id"]
+            and s in self.rows
+            and _scope_visible(self.rows[s]["scope"], allowed_scopes, owner_user_slug)
         )
         sup_row = self.rows.get(row["supersedes"]) if row.get("supersedes") else None
+        if sup_row and not _scope_visible(sup_row["scope"], allowed_scopes, owner_user_slug):
+            sup_row = None
         sup_by = sorted(
-            f"{r['scope']}/{r['name']}" for r in self.rows.values() if r.get("supersedes") == row["id"]
+            f"{r['scope']}/{r['name']}"
+            for r in self.rows.values()
+            if r.get("supersedes") == row["id"]
+            and _scope_visible(r["scope"], allowed_scopes, owner_user_slug)
         )
         return {
             "memory": snapshot,
@@ -246,6 +333,8 @@ class FakeMemoryStore:
         embedding: Any,
         chunk_pairs: list[tuple[chunker.Chunk, Any]],
         reason: str,
+        updated_by: str | None = None,
+        link_scopes: tuple[str, ...] | None = None,
     ) -> dict[str, Any] | None:
         locked = self._find_row(name, scope)
         if locked["updated_at"] != expected_updated_at:
@@ -254,10 +343,12 @@ class FakeMemoryStore:
         if clear_supersedes:
             new_sup = None
         elif supersedes is not None:
-            new_sup = self._resolve_supersedes(supersedes, locked["scope"], self_id=locked["id"])
+            new_sup = self._resolve_supersedes(
+                supersedes, locked["scope"], self_id=locked["id"], link_scopes=link_scopes
+            )
         else:
             new_sup = locked.get("supersedes")
-        self._snapshot(locked, reason)
+        self._snapshot(locked, reason, changed_by=updated_by)
         locked["description"] = description
         locked["body"] = body
         if type is not None:
@@ -268,15 +359,24 @@ class FakeMemoryStore:
             locked["tags"] = list(tags)
         locked["expires_at"] = new_exp
         locked["supersedes"] = new_sup
+        locked["updated_by"] = updated_by
         locked["updated_at"] = self._tick()
         self.chunks[locked["id"]] = list(chunk_pairs)
-        self._relink(locked["id"], locked["scope"], body)
+        self._relink(locked["id"], locked["scope"], body, link_scopes=link_scopes)
         return _copy_row(locked)
 
-    async def forget_memory(self, name: str, reason: str, scope: str | None) -> dict[str, Any]:
+    async def forget_memory(
+        self,
+        name: str,
+        reason: str,
+        scope: str | None,
+        *,
+        updated_by: str | None = None,
+    ) -> dict[str, Any]:
         row = self._find_row(name, scope)
-        self._snapshot(row, f"forget: {reason}")
+        self._snapshot(row, f"forget: {reason}", changed_by=updated_by)
         row["status"] = "archived"
+        row["updated_by"] = updated_by
         row["updated_at"] = self._tick()
         return {"name": row["name"], "scope": row["scope"]}
 
@@ -288,8 +388,18 @@ class FakeMemoryStore:
         from_scope: str | None,
         to_scope: str | None,
         target_name: str | None,
+        updated_by: str | None = None,
+        link_scopes: tuple[str, ...] | None = None,
+        allowed_scopes: frozenset[str] | None = None,
+        owner_user_slug: str | None = None,
     ) -> dict[str, Any]:
-        row = self._find_row(source_name, from_scope, scope_param="from_scope")
+        row = self._find_row(
+            source_name,
+            from_scope,
+            scope_param="from_scope",
+            allowed_scopes=allowed_scopes,
+            owner_user_slug=owner_user_slug,
+        )
         old_scope, old_name = row["scope"], row["name"]
         final_scope = to_scope if to_scope is not None else old_scope
         final_name = target_name if target_name is not None else old_name
@@ -299,11 +409,12 @@ class FakeMemoryStore:
             if other["id"] != row["id"] and other["scope"] == final_scope and other["name"] == final_name:
                 extra = f" (status: {other['status']})" if other["status"] != "active" else ""
                 raise MemdError(f"a memory named '{final_name}' already exists in scope {final_scope}{extra}")
-        self._snapshot(row, f"move to {final_scope}/{final_name}: {reason}")
+        self._snapshot(row, f"move to {final_scope}/{final_name}: {reason}", changed_by=updated_by)
         row["scope"] = final_scope
         row["name"] = final_name
+        row["updated_by"] = updated_by
         row["updated_at"] = self._tick()
-        self._relink(row["id"], final_scope, row["body"])
+        self._relink(row["id"], final_scope, row["body"], link_scopes=link_scopes)
         incoming = sorted(
             (self.rows[s] for s, d in self.links if d == row["id"] and s in self.rows),
             key=lambda r: (r["scope"], r["name"]),
@@ -335,6 +446,8 @@ class FakeMemoryStore:
         include_expired: bool,
         since_dt: datetime | None,
         until_dt: datetime | None,
+        allowed_scopes: frozenset[str] | None = None,
+        owner_user_slug: str | None = None,
     ) -> list[dict[str, Any]]:
         if tag_mode not in TAG_MODES:
             raise MemdError(f"tag_mode must be one of {', '.join(TAG_MODES)}")
@@ -352,8 +465,13 @@ class FakeMemoryStore:
                 if exact_scope:
                     if r["scope"] != scope:
                         continue
+                elif allowed_scopes is not None:
+                    if r["scope"] not in allowed_scopes:
+                        continue
                 elif r["scope"] not in (scope, "global"):
                     continue
+            elif not _scope_visible(r["scope"], allowed_scopes, owner_user_slug):
+                continue
             if type is not None and r["type"] != type:
                 continue
             if tags:
@@ -370,13 +488,28 @@ class FakeMemoryStore:
             out.append(_copy_row(r))
         return sorted(out, key=lambda r: (r["scope"], r["type"], r["name"]))
 
-    async def get_history(self, name: str, scope: str | None) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-        row = self._find_row(name, scope)
+    async def get_history(
+        self,
+        name: str,
+        scope: str | None,
+        *,
+        allowed_scopes: frozenset[str] | None = None,
+        owner_user_slug: str | None = None,
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        row = self._find_row(name, scope, allowed_scopes=allowed_scopes, owner_user_slug=owner_user_slug)
         hist = [h for h in reversed(self.history) if h["memory_id"] == row["id"]]
         return _copy_row(row), hist
 
-    async def get_restore_snapshot(self, name: str, version: int, scope: str | None) -> dict[str, Any]:
-        row = self._find_row(name, scope)
+    async def get_restore_snapshot(
+        self,
+        name: str,
+        version: int,
+        scope: str | None,
+        *,
+        allowed_scopes: frozenset[str] | None = None,
+        owner_user_slug: str | None = None,
+    ) -> dict[str, Any]:
+        row = self._find_row(name, scope, allowed_scopes=allowed_scopes, owner_user_slug=owner_user_slug)
         h = next((x for x in self.history if x["id"] == version and x["memory_id"] == row["id"]), None)
         if not h:
             raise MemdError(f"version {version} does not belong to '{row['name']}'")
@@ -385,7 +518,10 @@ class FakeMemoryStore:
         if "supersedes" in snap:
             if snap["supersedes"]:
                 srow = self.rows.get(snap["supersedes"])
-                sup_ref = f"{srow['scope']}/{srow['name']}" if srow else ""
+                if srow and _scope_visible(srow["scope"], allowed_scopes, owner_user_slug):
+                    sup_ref = f"{srow['scope']}/{srow['name']}"
+                else:
+                    sup_ref = ""
             else:
                 sup_ref = ""
         return {"name": row["name"], "scope": row["scope"], "snapshot": snap, "supersedes_ref": sup_ref}
@@ -468,6 +604,8 @@ class FakeMemoryStore:
         since_dt: datetime | None,
         until_dt: datetime | None,
         conn: Any = None,
+        allowed_scopes: frozenset[str] | None = None,
+        owner_user_slug: str | None = None,
     ) -> list[Hit]:
         if tag_mode not in TAG_MODES:
             raise MemdError(f"tag_mode must be one of {', '.join(TAG_MODES)}")
@@ -482,7 +620,9 @@ class FakeMemoryStore:
                 continue
             if not include_expired and r.get("expires_at") is not None and r["expires_at"] <= now:
                 continue
-            if scope and r["scope"] not in (scope, "global"):
+            if not _scope_visible(r["scope"], allowed_scopes, owner_user_slug):
+                continue
+            if scope and allowed_scopes is None and r["scope"] not in (scope, "global"):
                 continue
             if type is not None and r["type"] != type:
                 continue

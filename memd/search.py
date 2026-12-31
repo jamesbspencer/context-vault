@@ -82,3 +82,24 @@ def scope_filter(scope: str | None, column: str = "scope") -> tuple[str, list[An
     if scope == "global":
         return f"{column} = 'global'", []
     return f"{column} IN ('global', %s)", [scope]
+
+
+def scope_allow_sql(
+    allowed_scopes: frozenset[str] | None,
+    column: str = "scope",
+    *,
+    owner_user_slug: str | None = None,
+) -> tuple[str, list[Any]]:
+    """SQL condition enforcing authorized scope visibility and strict ``user:<other>`` privacy.
+
+    - Finite ``allowed_scopes`` (member principals): ``{column} = ANY(%s::text[])``.
+    - ``allowed_scopes is None`` (admin principals): excludes ``user:<other>``, allowing only
+      non-personal scopes plus ``user:{owner_user_slug}`` when set.
+    """
+    if allowed_scopes is not None:
+        if not allowed_scopes:
+            return "FALSE", []
+        return f"{column} = ANY(%s::text[])", [sorted(allowed_scopes)]
+    if owner_user_slug is not None:
+        return f"({column} NOT LIKE 'user:%%' OR {column} = %s)", [f"user:{owner_user_slug}"]
+    return f"{column} NOT LIKE 'user:%%'", []
