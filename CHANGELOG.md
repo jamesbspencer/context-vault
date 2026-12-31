@@ -4,6 +4,11 @@ Notable changes to `memd` (`context-vault`).
 
 ## Unreleased
 
+- **Docs, glossary, ADR, and reverse-proxy setup guide (`GLOSSARY.md`, `docs/adr/0005-single-instance-rbac-and-access-policy.md`, `docs/reference.md`, `docs/clients.md`, `README.md`)** (#56, part of #49):
+  - Added **User** and **Team** definitions to `GLOSSARY.md` alongside **Scope**, **Scope Visibility**, and **Principal**.
+  - Added `docs/adr/0005-single-instance-rbac-and-access-policy.md` documenting single-instance RBAC, strict `user:<slug>` privacy, normalized `project_owners`, and pure zero-I/O `AccessPolicy`.
+  - Synchronized `docs/reference.md`, `docs/clients.md`, and `README.md` with migrations `010_multi_user.sql`–`011_session_injections_user_pk.sql`, RBAC enforcement across all 35 RPC ops, `0.1.3` `/healthz` examples, `memd-ui` single-token deploy-time scoping, and the reverse-proxy TLS + `MEMD_EXTRA_ALLOWED_HOSTS` setup guide.
+
 - **Authorized scope enforcement for documents, inbox, hooks, stats, backfill, and dream report (`memd/service.py`, `memd/store.py`, `memd/documents.py`, `memd/hooks_inbox.py`, `tests/fake_store.py`)** (#54, part of #49):
   - Enforced `self.policy` across `ingest_url`, `ingest_local`, `doc_search`, `doc_get` (hides unauthorized UUIDs without leaking scope names), `doc_list`, `doc_forget` (adds `AND scope = %s` on parent/subpage archive + `updated_by`), `stats`, `backfill_memory_chunks` (counts writable rows only), and `dream_report` (strict `user:<other>` exclusion even for admins; `read_only` checks on all mutating ops including `inbox_review`).
   - Added migration `011_session_injections_user_pk.sql` adding `user_id` (coalesced `NULL` → nil UUID) to `session_injections` uniqueness so concurrent users sharing a `session_id` stay isolated.

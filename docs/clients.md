@@ -300,8 +300,9 @@ Key Valves:
 1. **Chat tags**: `memd:scope:<scope>` (e.g., `memd:scope:project:my-app`,
    `memd:scope:global`), `memd:project:<key>`, `memd:global`, or
    `memd:<project-key>` (e.g., `memd:my-app`). Note: on a multi-user Open WebUI
-   instance, chat tags let any user query any `memd` scope because `memd` is
-   single-user and has no per-user RBAC.
+   instance sharing a single `MEMD_API_TOKEN`, chat tags let any user query
+   scopes authorized by that token—issue a scoped or `read_only` API token
+   (`cli/memd_cli.py token issue`) per client/user to enforce strict isolation.
 2. **`model_scopes` Valve**: exact match, then case-insensitive match on
    `body["model"]`.
 3. **Model metadata tags** (**Workspace → Models → Tags**): same `memd:` tag
@@ -398,5 +399,57 @@ hits = memd_rpc("search", {"query": "database migrations", "scope": "project:my-
 
 Guard `if recall:` before injecting the `<memd-recall>` string, and format or
 serialize `hits` before adding them to your Ollama, Gemini, or OpenAI prompt.
-See [reference.md](reference.md) for all 23 RPC ops and MCP tool parameters (and
+See [reference.md](reference.md) for all 35 RPC ops and MCP tool parameters (and
 `memd/service.py` for RPC-only op signatures).
+
+---
+
+## Reverse-Proxy TLS Setup (Multi-User / Remote Access)
+
+`memd` binds only to `127.0.0.1:7811` over plaintext HTTP. Never expose `:7811`
+directly to a LAN or the internet. When sharing a single `memd` instance across
+multiple users or remote clients:
+
+1. **Terminate TLS at a reverse proxy** (Caddy, nginx, or Traefik) in front of
+   `http://127.0.0.1:7811`, forwarding the original `Host` header (for nginx,
+   set `proxy_set_header Host $host;`), `Authorization`, and `X-Memd-Client`
+   headers unchanged, and keeping client-to-proxy traffic on HTTPS only.
+2. **Allow the proxy hostname on `/mcp`**: set `MEMD_EXTRA_ALLOWED_HOSTS` (for
+   example, `MEMD_EXTRA_ALLOWED_HOSTS="memd.example.com"` or
+   `"memd.example.com:443"`) in `deploy/compose.yaml` / `/opt/memd/.env` and
+   restart `memd`. DNS-rebinding protection and loopback `Origin` checks remain
+   enabled (CLI/MCP clients that omit `Origin` work through the proxy, whereas
+   browser-based clients sending a non-loopback `Origin` header to `/mcp`
+   receive `403`).
+3. **Issue per-user API tokens**: keep the bootstrap `MEMD_API_TOKEN` for
+   local host administration only (`cli/memd_cli.py`), and create individual
+   users, teams, and scoped tokens:
+
+```bash
+python3 cli/memd_cli.py user create alice --display-name "Alice"
+python3 cli/memd_cli.py team create core --display-name "Core"
+python3 cli/memd_cli.py team add-member core alice --role editor
+python3 cli/memd_cli.py token issue alice --label laptop             # raw token printed once
+python3 cli/memd_cli.py token issue alice --label ui --read-only
+```
+
+4. **Verify caller scope**: confirm the resolved `Principal` before
+   distributing a token—either over loopback with `cli/memd_cli.py`
+   (which refuses non-loopback `MEMD_RPC_URL` values):
+
+```bash
+MEMD_TOKEN_FILE=/path/to/alice.token python3 cli/memd_cli.py whoami
+```
+
+or through the HTTPS reverse proxy with `curl` (reading the token from a file
+via `-H @<(printf ...)` so it stays out of process arguments):
+
+```bash
+curl -sS -X POST https://memd.example.com/api/rpc \
+  -H @<(printf 'Authorization: Bearer %s\n' "$(cat /path/to/alice.token)") \
+  -H 'Content-Type: application/json' \
+  -d '{"op":"whoami"}'
+```
+
+Each user's `user:<slug>` scope stays strictly private—even `admin` principals
+and `BOOTSTRAP_ADMIN` cannot read or write another user's scope.

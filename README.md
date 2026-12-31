@@ -7,8 +7,9 @@ running in Docker, that stores memories and ingested documents (web and local) i
 with pgvector, so the same memory is available from every project and client.
 
 - **Memories**: short typed facts (`user`, `feedback`, `project`, `reference`),
-  scoped `global`, `project:<key>`, `user:<slug>`, or `team:<slug>` (multi-user
-  schema and `AccessPolicy` added; API/service enforcement pending wiring).
+  scoped `global`, `project:<key>`, `user:<slug>`, or `team:<slug>`, with
+  per-principal RBAC enforced by `AccessPolicy` (`memd/policy.py`,
+  [ADR-0005](docs/adr/0005-single-instance-rbac-and-access-policy.md)).
   They're versioned, linked with `[[name]]`, deduplicated by similarity, and
   archived (soft-deleted) rather than removed.
 - **Documents**: web pages and PDFs fetched by URL (including their sub-pages),
@@ -58,7 +59,7 @@ refused too, unless allowlisted in `fetch.yaml`.
 
 ```
 memd/                 MCP server package (server.py: tools and HTTP app; service.py: logic)
-  migrations/         numbered SQL migrations (001–009), applied in order at startup
+  migrations/         numbered SQL migrations (001–011), applied in order at startup
   requirements.txt    direct dependencies
   constraints.txt     full pinned dependency set
 memd_fetch/           URL fetcher service (policy.py: address policy)
@@ -146,11 +147,11 @@ and `MEMD_HOST_DOCS_DIR` (optional, default `./docs` when enabling the `/docs:ro
 cd /opt/memd
 docker compose up -d
 docker compose ps                        # all three should become (healthy)
-curl -s http://127.0.0.1:7811/healthz    # {"status":"ok","version":"0.1.0"}
+curl -s http://127.0.0.1:7811/healthz    # {"status":"ok","version":"0.1.3"}
 ```
 
 On first start, the memd logs show migrations `001_init.sql` through
-`009_memory_expires_at.sql` being applied, then `memd 0.1.0 ready`.
+`011_session_injections_user_pk.sql` being applied, then `memd 0.1.3 ready`.
 
 ### 4. Connect your AI client
 
@@ -230,11 +231,16 @@ cd /opt/memd && docker compose --profile ui up -d memd-ui
 If you use GHCR images (`MEMD_IMAGE_PREFIX` set in `/opt/memd/.env`), you can
 skip the local build and run `docker compose --profile ui pull memd-ui` instead.
 
-Open `http://127.0.0.1:7812` and paste the contents of
-`/opt/memd/secrets/api_token`. The token is kept in `sessionStorage` only (never
-in cookies, URLs, or server logs). All `/api/rpc` calls enforce loopback `Host`
-and `Origin` checks, Bearer auth, and a read-only op allowlist (`count_access=false`
-is forced on `get`).
+Open `http://127.0.0.1:7812` and paste the Bearer token configured for
+`memd-ui` (`MEMD_API_TOKEN` / `MEMD_API_TOKEN_FILE`, defaulting to
+`/opt/memd/secrets/api_token` in `deploy/compose.yaml`; `memd-ui` rejects any
+other token). To restrict what the UI can view, point `memd-ui` at a
+user-scoped `--read-only` token created with
+`python3 cli/memd_cli.py token issue <slug> --label ui --read-only`. The token
+is kept in `sessionStorage` only (never in cookies, URLs, or server logs). All
+`/api/rpc` calls enforce loopback `Host` and `Origin` checks, Bearer auth, the
+configured token's `AccessPolicy` scope, and a read-only op allowlist
+(`count_access=false` is forced on `get`).
 
 ### Host CLI
 
@@ -310,7 +316,7 @@ memd reads its settings from the environment (`memd/config.py`):
 | `MEMD_DEDUP_THRESHOLD` | `0.95` | Similarity above which `memd_save` refuses a near-duplicate |
 | `MEMD_MAX_CHUNKS`, `MEMD_MAX_TEXT_BYTES` | `400`, `1000000` | Per-document limits |
 | `MEMD_CRAWL_DEPTH`, `MEMD_CRAWL_MAX_PAGES` | `1`, `25` | Sub-page crawl defaults |
-| `MEMD_EXTRA_ALLOWED_HOSTS` | empty | Optional comma-separated extra `Host` patterns for `/mcp` (e.g. `memd-internal:*` for trusted internal Docker clients such as Open WebUI) |
+| `MEMD_EXTRA_ALLOWED_HOSTS` | empty | Optional comma-separated extra `Host` patterns for `/mcp` (e.g. `memd-internal:*` for trusted internal Docker clients such as Open WebUI, or a TLS reverse-proxy hostname; see [docs/clients.md](docs/clients.md#reverse-proxy-tls-setup-multi-user--remote-access)) |
 
 memd-fetch reads `MEMD_FETCH_POLICY` (default `/etc/memd-fetch/fetch.yaml`) and `MEMD_FETCH_PORT` (default `8080`).
 
