@@ -20,7 +20,7 @@ from memd.policy import (
     hash_token,
     is_uuid,
 )
-from memd.search import Hit
+from memd.search import SIM_WEIGHT, Hit
 from memd.validation import TAG_MODES, check_scope, check_uuid, iso, normalize_tags, slugify
 
 
@@ -630,6 +630,7 @@ class FakeMemoryStore:
         conn: Any = None,
         allowed_scopes: frozenset[str] | None = None,
         owner_user_slug: str | None = None,
+        candidate_limit: int | None = None,
     ) -> list[Hit]:
         if tag_mode not in TAG_MODES:
             raise MemdError(f"tag_mode must be one of {', '.join(TAG_MODES)}")
@@ -668,14 +669,29 @@ class FakeMemoryStore:
             sim = 0.9
             if min_sim and sim < min_sim.get("memory", 0.0):
                 continue
-            hits.append(Hit("memory", r["id"], sim, sim, _copy_row(r)))
+            explain = {
+                "source": "memory",
+                "vec_rank": None,
+                "fts_rank": None,
+                "rrf": 0.0,
+                "similarity": sim,
+                "sim_term": round(SIM_WEIGHT * sim, 6),
+                "boost_factor": 1.0,
+                "boosts": {"project": 0.0, "type": 0.0, "recency": 0.0, "access": 0.0, "doc_multiplier": 1.0},
+                "fused_score": sim,
+            }
+            hits.append(Hit("memory", r["id"], sim, sim, _copy_row(r), explain=explain))
         hits.sort(key=lambda h: h.score, reverse=True)
         hits = hits[:k]
         if count_access:
-            for h in hits:
-                self.rows[h.id]["access_count"] += 1
-                self.rows[h.id]["last_accessed_at"] = self._tick()
+            await self.record_access([h.id for h in hits], conn=conn)
         return hits
+
+    async def record_access(self, mem_ids: list[str], conn: Any = None) -> None:
+        for mid in mem_ids:
+            if mid in self.rows:
+                self.rows[mid]["access_count"] += 1
+                self.rows[mid]["last_accessed_at"] = self._tick()
 
     # ── users, teams, tokens & project ownership ───────────────────────────
 

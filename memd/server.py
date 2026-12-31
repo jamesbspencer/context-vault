@@ -21,7 +21,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Mount, Route
 
-from . import __version__, config, db, embed
+from . import __version__, config, db, embed, rerank
 from .auth import Authenticator
 from .client import resolve_mcp_source, resolve_rpc_source
 from .errors import MemdError
@@ -120,6 +120,7 @@ async def memd_search(
     since: str | None = None,
     until: str | None = None,
     include_expired: bool = False,
+    explain: bool = False,
     ctx: Context | None = None,
 ) -> dict:
     """Hybrid (keyword + semantic) search over memories and ingested document chunks.
@@ -128,6 +129,7 @@ async def memd_search(
     tags: optional list of tags to filter by (restricts search to memories). tag_mode: 'any' (OR) or 'all' (AND).
     since/until: optional ISO-8601 timestamps with timezone (e.g. '2027-01-01T00:00:00Z'); filters updated_at (and restricts default search to memories).
     include_expired: include active memories whose expires_at timestamp has passed (default false).
+    explain: include per-hit score breakdown (ranks, similarity, RRF, boost factors, and optional rerank score). When an optional reranker is enabled, `score` reflects the reranker score (comparable within a single query response) rather than the fused RRF+boost score.
     """
     return {
         "results": await _call_tool(
@@ -142,6 +144,7 @@ async def memd_search(
             include_expired=include_expired,
             since=since,
             until=until,
+            explain=explain,
         )
     }
 
@@ -724,7 +727,12 @@ def build_app(settings: config.Settings):
                 embed.create, settings.embedder, settings.model_name, settings.model_dir
             )
             await anyio.to_thread.run_sync(embedder.query, "warm up")
-            state.memd = Memd(settings, pool, embedder)
+            reranker = await anyio.to_thread.run_sync(
+                rerank.create, settings.reranker, settings.reranker_model, settings.model_dir
+            )
+            if reranker is not None:
+                await anyio.to_thread.run_sync(reranker.score, "warm up", ["warm up"])
+            state.memd = Memd(settings, pool, embedder, reranker=reranker)
             log.info("memd %s ready", __version__)
             async with mcp_app.router.lifespan_context(mcp_app):
                 yield
