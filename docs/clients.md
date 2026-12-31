@@ -318,7 +318,7 @@ level.
 - `421 Invalid Host header` on `/mcp`: for Option 1, set
   `MEMD_EXTRA_ALLOWED_HOSTS: "memd-internal:*"` on `memd` and restart it. For
   Option 2, use `http://127.0.0.1:7811/mcp` from `network_mode: host`.
-- `401 unauthorized`: verify the Bearer token matches `/opt/memd/secrets/api_token`.
+- `401 unauthorized`: verify the Bearer token matches `/opt/memd/secrets/api_token`, or that the user API token is not revoked, expired, or tied to a deactivated user.
 - No recall injected: check Open WebUI logs for `memd filter:` warnings (token
   missing, host not in `allowed_rpc_hosts`, or timeout).
 
