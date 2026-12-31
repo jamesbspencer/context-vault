@@ -24,7 +24,17 @@ from .policy import (
     is_uuid,
     resolve_link_scopes,
 )
-from .search import CANDIDATES, SIM_WEIGHT, Hit, boost, rrf, scope_allow_sql, scope_filter, tsquery_from
+from .search import (
+    CANDIDATES,
+    SIM_WEIGHT,
+    Hit,
+    boost_detail,
+    build_explain,
+    rrf,
+    scope_allow_sql,
+    scope_filter,
+    tsquery_from,
+)
 from .validation import (
     check_scope,
     check_uuid,
@@ -236,7 +246,10 @@ class MemoryStore(Protocol):
         conn: Any = None,
         allowed_scopes: frozenset[str] | None = None,
         owner_user_slug: str | None = None,
+        candidate_limit: int | None = None,
     ) -> list[Hit]: ...
+
+    async def record_access(self, mem_ids: list[str], conn: Any = None) -> None: ...
 
     # ── hooks & inbox ──────────────────────────────────────────────────────
 
@@ -1198,6 +1211,7 @@ class PostgresStore:
         *,
         allowed_scopes: frozenset[str] | None = None,
         owner_user_slug: str | None = None,
+        limit: int = CANDIDATES,
     ) -> tuple[list[str], list[str]]:
         """Vector and FTS rankings (ID lists) for one table."""
         scope_col = "d.scope" if table == "chunks" else ("m.scope" if table == "memory_chunks" else "scope")
@@ -1216,7 +1230,7 @@ class PostgresStore:
             emb, tsv = "c.embedding", "c.tsv"
         vec = await (
             await conn.execute(
-                f"SELECT {id_col}::text AS id {base} ORDER BY {emb} <=> %s LIMIT {CANDIDATES}", [*sargs, *eargs, qvec]
+                f"SELECT {id_col}::text AS id {base} ORDER BY {emb} <=> %s LIMIT %s", [*sargs, *eargs, qvec, limit]
             )
         ).fetchall()
         fts: list[Any] = []
@@ -1224,8 +1238,8 @@ class PostgresStore:
             fts = await (
                 await conn.execute(
                     f"SELECT {id_col}::text AS id {base} AND {tsv} @@ to_tsquery('english', %s) "
-                    f"ORDER BY ts_rank_cd({tsv}, to_tsquery('english', %s)) DESC LIMIT {CANDIDATES}",
-                    [*sargs, *eargs, tsq, tsq],
+                    f"ORDER BY ts_rank_cd({tsv}, to_tsquery('english', %s)) DESC LIMIT %s",
+                    [*sargs, *eargs, tsq, tsq, limit],
                 )
             ).fetchall()
         return [r["id"] for r in vec], [r["id"] for r in fts]
@@ -1260,6 +1274,34 @@ class PostgresStore:
             args.append(until_dt)
         return " ".join(conds), args
 
+    @staticmethod
+    def _score_hit(
+        kind: str,
+        source: str,
+        item_id: str,
+        row: dict[str, Any],
+        *,
+        rrf_score: float,
+        vec_rank: int | None,
+        fts_rank: int | None,
+        project_scope: str | None,
+        excerpt: str | None = None,
+    ) -> Hit:
+        sim = float(row["sim"])
+        boosted, factor, breakdown = boost_detail(kind, rrf_score, row, project_scope)
+        score = boosted + SIM_WEIGHT * sim
+        explain = build_explain(
+            source=source,
+            vec_rank=vec_rank,
+            fts_rank=fts_rank,
+            rrf_score=rrf_score,
+            similarity=sim,
+            boost_factor=factor,
+            boosts=breakdown,
+            fused_score=score,
+        )
+        return Hit(kind, item_id, score, sim, row, excerpt=excerpt, explain=explain)
+
     async def _search_memories(
         self,
         conn: Any,
@@ -1276,6 +1318,7 @@ class PostgresStore:
         until_dt: datetime | None,
         allowed_scopes: frozenset[str] | None = None,
         owner_user_slug: str | None = None,
+        candidate_limit: int = CANDIDATES,
     ) -> list[Hit]:
         extra, eargs = self._memory_filter_sql(
             "",
@@ -1298,11 +1341,17 @@ class PostgresStore:
         vec_ids, fts_ids = await self._candidates(
             conn, "memories", qvec, tsq, scope, extra, eargs,
             allowed_scopes=allowed_scopes, owner_user_slug=owner_user_slug,
+            limit=candidate_limit,
         )
         mc_vec_ids, mc_fts_ids = await self._candidates(
             conn, "memory_chunks", qvec, tsq, scope, mc_extra, mc_eargs,
             allowed_scopes=allowed_scopes, owner_user_slug=owner_user_slug,
+            limit=candidate_limit,
         )
+        vec_rank = {item: idx for idx, item in enumerate(vec_ids, start=1)}
+        fts_rank = {item: idx for idx, item in enumerate(fts_ids, start=1)}
+        mc_vec_rank = {item: idx for idx, item in enumerate(mc_vec_ids, start=1)}
+        mc_fts_rank = {item: idx for idx, item in enumerate(mc_fts_ids, start=1)}
         best_by_mem: dict[str, Hit] = {}
         fused = rrf([vec_ids, fts_ids])
         if fused:
@@ -1314,8 +1363,16 @@ class PostgresStore:
             ).fetchall()
             for r in rows:
                 mid = str(r["id"])
-                score = boost("memory", fused[mid], r, project_scope) + SIM_WEIGHT * float(r["sim"])
-                best_by_mem[mid] = Hit("memory", mid, score, float(r["sim"]), r)
+                best_by_mem[mid] = self._score_hit(
+                    "memory",
+                    "memory",
+                    mid,
+                    r,
+                    rrf_score=fused[mid],
+                    vec_rank=vec_rank.get(mid),
+                    fts_rank=fts_rank.get(mid),
+                    project_scope=project_scope,
+                )
         mc_fused = rrf([mc_vec_ids, mc_fts_ids])
         if mc_fused:
             mc_rows = await (
@@ -1330,10 +1387,20 @@ class PostgresStore:
             for r in mc_rows:
                 mid = str(r["id"])
                 cid = str(r["chunk_id"])
-                score = boost("memory", mc_fused[cid], r, project_scope) + SIM_WEIGHT * float(r["sim"])
+                cand = self._score_hit(
+                    "memory",
+                    "memory_chunk",
+                    mid,
+                    r,
+                    rrf_score=mc_fused[cid],
+                    vec_rank=mc_vec_rank.get(cid),
+                    fts_rank=mc_fts_rank.get(cid),
+                    project_scope=project_scope,
+                    excerpt=r["chunk_text"],
+                )
                 prev = best_by_mem.get(mid)
-                if prev is None or score > prev.score:
-                    best_by_mem[mid] = Hit("memory", mid, score, float(r["sim"]), r, excerpt=r["chunk_text"])
+                if prev is None or cand.score > prev.score:
+                    best_by_mem[mid] = cand
         return list(best_by_mem.values())
 
     async def _search_docs(
@@ -1350,6 +1417,7 @@ class PostgresStore:
         until_dt: datetime | None,
         allowed_scopes: frozenset[str] | None = None,
         owner_user_slug: str | None = None,
+        candidate_limit: int = CANDIDATES,
     ) -> list[Hit]:
         dconds: list[str] = []
         deargs: list[Any] = []
@@ -1366,7 +1434,10 @@ class PostgresStore:
         vec_ids, fts_ids = await self._candidates(
             conn, "chunks", qvec, tsq, scope, " ".join(dconds), deargs,
             allowed_scopes=allowed_scopes, owner_user_slug=owner_user_slug,
+            limit=candidate_limit,
         )
+        vec_rank = {item: idx for idx, item in enumerate(vec_ids, start=1)}
+        fts_rank = {item: idx for idx, item in enumerate(fts_ids, start=1)}
         fused = rrf([vec_ids, fts_ids])
         if not fused:
             return []
@@ -1379,12 +1450,15 @@ class PostgresStore:
             )
         ).fetchall()
         return [
-            Hit(
+            self._score_hit(
                 "doc",
+                "doc_chunk",
                 str(r["id"]),
-                boost("doc", fused[str(r["id"])], r, project_scope) + SIM_WEIGHT * float(r["sim"]),
-                float(r["sim"]),
                 r,
+                rrf_score=fused[str(r["id"])],
+                vec_rank=vec_rank.get(str(r["id"])),
+                fts_rank=fts_rank.get(str(r["id"])),
+                project_scope=project_scope,
             )
             for r in rows
         ]
@@ -1409,6 +1483,7 @@ class PostgresStore:
         conn: Any = None,
         allowed_scopes: frozenset[str] | None = None,
         owner_user_slug: str | None = None,
+        candidate_limit: int | None = None,
     ) -> list[Hit]:
         if conn is None:
             async with self.pool.connection() as own:
@@ -1430,7 +1505,9 @@ class PostgresStore:
                     conn=own,
                     allowed_scopes=allowed_scopes,
                     owner_user_slug=owner_user_slug,
+                    candidate_limit=candidate_limit,
                 )
+        eff_limit = max(1, int(candidate_limit)) if candidate_limit is not None else CANDIDATES
         tsq = tsquery_from(query)
         project_scope = scope if scope and scope != "global" else None
         hits: list[Hit] = []
@@ -1450,6 +1527,7 @@ class PostgresStore:
                     until_dt=until_dt,
                     allowed_scopes=allowed_scopes,
                     owner_user_slug=owner_user_slug,
+                    candidate_limit=eff_limit,
                 )
             )
         if "doc" in kinds:
@@ -1466,6 +1544,7 @@ class PostgresStore:
                     until_dt=until_dt,
                     allowed_scopes=allowed_scopes,
                     owner_user_slug=owner_user_slug,
+                    candidate_limit=eff_limit,
                 )
             )
         if min_sim:
@@ -1476,11 +1555,20 @@ class PostgresStore:
         hits = hits[:k]
         mem_ids = [h.id for h in hits if h.kind == "memory"]
         if mem_ids and count_access:
-            await conn.execute(
-                "UPDATE memories SET access_count = access_count + 1, last_accessed_at = now() WHERE id = ANY(%s::uuid[])",
-                (mem_ids,),
-            )
+            await self.record_access(mem_ids, conn=conn)
         return hits
+
+    async def record_access(self, mem_ids: list[str], conn: Any = None) -> None:
+        if not mem_ids:
+            return
+        if conn is None:
+            async with self.pool.connection() as own:
+                await self.record_access(mem_ids, conn=own)
+                return
+        await conn.execute(
+            "UPDATE memories SET access_count = access_count + 1, last_accessed_at = now() WHERE id = ANY(%s::uuid[])",
+            (mem_ids,),
+        )
 
     # ── hooks & inbox ──────────────────────────────────────────────────────
     async def hook_session_start(

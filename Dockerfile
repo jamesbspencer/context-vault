@@ -12,7 +12,11 @@ RUN python -m venv /venv \
  && /venv/bin/pip install -r /tmp/requirements.txt -c /tmp/constraints.txt
 # Bake the embedding model in so the runtime can stay offline (HF_HUB_OFFLINE=1).
 ARG MEMD_MODEL
+ARG MEMD_RERANKER_MODEL=""
 RUN /venv/bin/python -c "from fastembed import TextEmbedding; TextEmbedding(model_name='${MEMD_MODEL}', cache_dir='/models')" \
+ && if [ -n "${MEMD_RERANKER_MODEL}" ]; then \
+      /venv/bin/python -c "from fastembed.rerank.cross_encoder import TextCrossEncoder; TextCrossEncoder(model_name='${MEMD_RERANKER_MODEL}', cache_dir='/models')"; \
+    fi \
  && chmod -R a+rX /models
 COPY memd /app/memd
 RUN rm -f /app/memd/requirements.txt /app/memd/constraints.txt \

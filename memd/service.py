@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import logging
+import math
 from collections import Counter
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +22,7 @@ from .config import Settings
 from .embed import Embedder
 from .errors import MemdError
 from .policy import BOOTSTRAP_ADMIN, AccessPolicy, Principal, resolve_link_scopes
+from .rerank import MAX_PASSAGE_CHARS, MAX_QUERY_CHARS, Reranker
 from .search import Hit
 from .store import MemdStore, PostgresStore
 from .validation import (
@@ -61,10 +64,12 @@ class Memd:
         embedder: Embedder,
         store: MemdStore | None = None,
         principal: Principal | None = None,
+        reranker: Reranker | None = None,
     ):
         self.s = settings
         self.pool = pool
         self.embedder = embedder
+        self.reranker = reranker
         self.store: MemdStore = store if store is not None else PostgresStore(pool)
         self._key_memo: dict[tuple[str, tuple[str, ...]], tuple[float, str]] = {}
         self.principal: Principal = principal if principal is not None else BOOTSTRAP_ADMIN
@@ -76,6 +81,7 @@ class Memd:
         bound.s = self.s
         bound.pool = self.pool
         bound.embedder = self.embedder
+        bound.reranker = self.reranker
         bound.store = self.store
         bound._key_memo = self._key_memo
         bound.principal = principal
@@ -507,6 +513,42 @@ class Memd:
         )
 
     # ── search ─────────────────────────────────────────────────────────────
+    @staticmethod
+    def _rerank_passage(h: Hit) -> str:
+        r = h.row
+        if h.kind == "memory":
+            text = h.excerpt if h.excerpt is not None else (r.get("body") or "")
+            raw = f"{r.get('description') or ''}\n\n{text}".strip()
+        else:
+            heading = r.get("heading_path") or ""
+            title = r.get("title") or ""
+            text = r.get("text") or ""
+            raw = f"{title}\n{heading}\n\n{text}".strip()
+        return raw[:MAX_PASSAGE_CHARS]
+
+    async def _rerank_hits(self, query: str, hits: list[Hit], k: int) -> list[Hit]:
+        assert self.reranker is not None
+        if not hits or k <= 0:
+            return []
+        passages = [self._rerank_passage(h) for h in hits]
+        scores = await anyio.to_thread.run_sync(self.reranker.score, query[:MAX_QUERY_CHARS], passages)
+        if len(scores) != len(hits):
+            raise MemdError("reranker returned mismatched score count")
+        reranked: list[tuple[float, float, Hit]] = []
+        for idx, (h, rscore) in enumerate(zip(hits, scores, strict=True), start=1):
+            fused = h.score
+            rf = float(rscore)
+            if not math.isfinite(rf):
+                raise MemdError("reranker returned non-finite score")
+            explain = dict(h.explain) if h.explain is not None else {"fused_score": round(fused, 6)}
+            explain["pre_rerank_rank"] = idx
+            explain["rerank_score"] = round(rf, 6)
+            h.explain = explain
+            h.score = rf
+            reranked.append((rf, fused, h))
+        reranked.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        return [item[2] for item in reranked[:k]]
+
     async def _search(
         self,
         query: str,
@@ -524,9 +566,13 @@ class Memd:
         include_expired: bool = False,
         since: str | None = None,
         until: str | None = None,
+        rerank: bool = True,
     ) -> list[Hit]:
         """Hybrid search. Pass `conn` to run on a connection the caller already holds, `qvec`
-        if the query is already embedded, and count_access=False for automatic recall."""
+        if the query is already embedded, `count_access=False` for automatic recall, and
+        `rerank=False` to stay inside a tight latency budget (e.g. prompt hooks)."""
+        if k <= 0:
+            return []
         if scope:
             check_scope(scope)
             self.policy.require_read(scope)
@@ -538,16 +584,18 @@ class Memd:
         if qvec is None:
             qvec = await self._embed_query(query)
         allowed = frozenset(await self._effective_link_scopes(scope)) if scope else self.policy.visible_scopes(None)
-        return await self.store.hybrid_search(
+        use_rerank = rerank and self.reranker is not None
+        search_k = max(k, min(max(int(self.s.reranker_top_k), 1), 100)) if use_rerank else k
+        hits = await self.store.hybrid_search(
             query=query,
             scope=scope,
             kinds=kinds,
-            k=k,
+            k=search_k,
             type=type,
             min_sim=min_sim,
             exclude=exclude,
             qvec=qvec,
-            count_access=count_access,
+            count_access=False if use_rerank else count_access,
             tags=tags,
             tag_mode=tag_mode,
             include_expired=include_expired,
@@ -556,10 +604,19 @@ class Memd:
             conn=conn,
             allowed_scopes=allowed,
             owner_user_slug=self.principal.slug,
+            candidate_limit=search_k if use_rerank else None,
         )
+        if not use_rerank:
+            return hits
+        hits = await self._rerank_hits(query, hits, k)
+        if count_access:
+            mem_ids = [h.id for h in hits if h.kind == "memory"]
+            if mem_ids:
+                await self.store.record_access(mem_ids, conn=conn)
+        return hits
 
     @staticmethod
-    def _hit_out(h: Hit, excerpt_chars: int = 400) -> dict[str, Any]:
+    def _hit_out(h: Hit, excerpt_chars: int = 400, *, explain: bool = False) -> dict[str, Any]:
         r = h.row
         if h.kind == "memory":
             out = {
@@ -575,8 +632,10 @@ class Memd:
             }
             if r.get("expires_at") is not None:
                 out["expires_at"] = _iso(r["expires_at"])
+            if explain and h.explain is not None:
+                out["explain"] = h.explain
             return out
-        return {
+        out = {
             "kind": "doc",
             "document_id": str(r["document_id"]),
             "chunk": r["ord"],
@@ -587,6 +646,9 @@ class Memd:
             "score": round(h.score, 5),
             "similarity": round(h.similarity, 3),
         }
+        if explain and h.explain is not None:
+            out["explain"] = h.explain
+        return out
 
     async def search(
         self,
@@ -601,10 +663,12 @@ class Memd:
         since: str | None = None,
         until: str | None = None,
         count_access: bool = True,
+        explain: bool = False,
     ) -> list[dict[str, Any]]:
         norm_tags = normalize_tags(tags)
         _check_bool(include_expired, "include_expired")
         _check_bool(count_access, "count_access")
+        _check_bool(explain, "explain")
         if tag_mode not in TAG_MODES:
             raise MemdError(f"tag_mode must be one of {', '.join(TAG_MODES)}")
         if kinds is not None:
@@ -626,7 +690,7 @@ class Memd:
             until=until,
             count_access=count_access,
         )
-        return [self._hit_out(h) for h in hits]
+        return [self._hit_out(h, explain=explain) for h in hits]
 
     # ── hooks ──────────────────────────────────────────────────────────────
     async def hook_session_start(
@@ -661,7 +725,7 @@ class Memd:
         return await self.store.hook_prompt(
             self._key_memo,
             self._embed_query,
-            self._search,
+            partial(self._search, rerank=False),
             self.s,
             prompt,
             project_key,

@@ -10,6 +10,10 @@ from pathlib import Path
 
 from psycopg.conninfo import make_conninfo
 
+# Matches defaults in memd/rerank.py (kept here so config.py stays standalone-loadable).
+DEFAULT_RERANKER_MODEL = "Xenova/ms-marco-MiniLM-L-6-v2"
+DEFAULT_RERANKER_TOP_K = 30
+
 
 def _read_secret(var: str, file_var: str) -> str:
     """Return a secret from `<var>` or from the file named by `<file_var>`."""
@@ -114,6 +118,10 @@ class Settings:
     local_max_files: int = 100
     # Optional extra Host-header entries for /mcp (e.g. shared internal Docker network aliases).
     extra_allowed_hosts: tuple[str, ...] = ()
+    # Optional offline second-stage cross-encoder reranker (""/"none" disables).
+    reranker: str = ""
+    reranker_model: str = DEFAULT_RERANKER_MODEL
+    reranker_top_k: int = DEFAULT_RERANKER_TOP_K
 
     @property
     def dsn(self) -> str:
@@ -124,6 +132,9 @@ class Settings:
 
 
 def load() -> Settings:
+    reranker_top_k = _int("MEMD_RERANKER_TOP_K", DEFAULT_RERANKER_TOP_K)
+    if not (1 <= reranker_top_k <= 100):
+        raise ValueError(f"MEMD_RERANKER_TOP_K must be between 1 and 100 (got {reranker_top_k})")
     return Settings(
         db_host=os.environ.get("MEMD_DB_HOST", "127.0.0.1"),
         db_port=_int("MEMD_DB_PORT", 5432),
@@ -149,4 +160,7 @@ def load() -> Settings:
         crawl_depth=_int("MEMD_CRAWL_DEPTH", 1),
         crawl_max_pages=_int("MEMD_CRAWL_MAX_PAGES", 25),
         extra_allowed_hosts=parse_extra_allowed_hosts(os.environ.get("MEMD_EXTRA_ALLOWED_HOSTS", "")),
+        reranker=os.environ.get("MEMD_RERANKER", ""),
+        reranker_model=os.environ.get("MEMD_RERANKER_MODEL", DEFAULT_RERANKER_MODEL),
+        reranker_top_k=reranker_top_k,
     )

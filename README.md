@@ -310,7 +310,7 @@ parameters, RPC ops, `memd-fetch` policy options, and database schema.
 
 | Tool | Purpose |
 |------|---------|
-| `memd_search`, `memd_get`, `memd_list`, `memd_dream_report` | Find, read, and audit memories (`memd_dream_report` scans for near-duplicates, broken `[[links]]`, expired/expiring items, oversized memories, and stale facts; search also covers document chunks and supports `since`/`until`/`include_expired`) |
+| `memd_search`, `memd_get`, `memd_list`, `memd_dream_report` | Find, read, and audit memories (`memd_dream_report` scans for near-duplicates, broken `[[links]]`, expired/expiring items, oversized memories, and stale facts; search also covers document chunks and supports `since`/`until`/`include_expired`/`explain`) |
 | `memd_save`, `memd_update`, `memd_move`, `memd_forget` | Create, edit (with history; `status=active` revives an archived one), move/rename in place (preserving id, history, and in-scope backlink edges), and archive memories (optional `expires_at` and `supersedes` lineage) |
 | `memd_review_inbox`, `memd_inbox_done` | Review queued session transcripts. Transcripts memd can't read are parked with the error, not dropped; `memd_review_inbox(retry_unreadable=true)` requeues them after a fix and `dismiss_unreadable=true` drops them |
 | `memd_ingest_url`, `memd_ingest_local` | Ingest a web page/PDF and its sub-pages, or local UTF-8 text/markup files from the optional read-only `/docs:ro` mount |
@@ -445,6 +445,9 @@ memd reads its settings from the environment (`memd/config.py`):
 | `MEMD_MODEL` | `BAAI/bge-small-en-v1.5` | Embedding model (must match the one baked into the image) |
 | `MEMD_MODEL_DIR` | none (`/models` in image) | Local cache directory for the baked-in model |
 | `MEMD_EMBEDDER` | `fastembed` | `fake` gives deterministic vectors for tests |
+| `MEMD_RERANKER` | empty (disabled) | Optional offline second-stage cross-encoder reranker: `fastembed` or `fake` (tests) |
+| `MEMD_RERANKER_MODEL` | `Xenova/ms-marco-MiniLM-L-6-v2` | Cross-encoder model (with `HF_HUB_OFFLINE=1`, pre-bake via `--build-arg MEMD_RERANKER_MODEL=...` in `Dockerfile` or cache in `MEMD_MODEL_DIR`) |
+| `MEMD_RERANKER_TOP_K` | `30` | Candidate pool size reranked per search (`1..100`; values above pgvector's default `hnsw.ef_search` of `40` only improve vector recall if `ef_search` is tuned) |
 | `MEMD_TRANSCRIPTS_DIR` | `/transcripts` | Container path where Claude Code transcripts are mounted |
 | `MEMD_HOST_TRANSCRIPTS_DIR` | none (`$HOME/.claude/projects` in compose) | Host path prefix rewritten to `MEMD_TRANSCRIPTS_DIR` when reading queued transcripts (multi-user tokens must stay under `<MEMD_HOST_TRANSCRIPTS_DIR>/<user_slug>/`) |
 | `MEMD_DOCS_DIR`, `MEMD_LOCAL_MAX_FILES` | `/docs`, `100` | Read-only local documents mount path for `memd_ingest_local` and default directory scan limit (max `500`) |
