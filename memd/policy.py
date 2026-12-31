@@ -143,6 +143,16 @@ class AccessPolicy:
         if not self.is_admin:
             raise MemdError(f"forbidden: admin privileges required to {action}")
 
+    def require_writable(self) -> None:
+        if self.principal.read_only:
+            raise MemdError("forbidden: read-only token cannot write")
+
+    def require_team_owner_or_admin(self, team_slug: str) -> None:
+        check_entity_slug("team", team_slug)
+        self.require_writable()
+        if not self.is_admin and self.principal.team_roles.get(team_slug) != "owner":
+            raise MemdError("forbidden: admin or team owner privileges required to manage team members")
+
     def can_read(self, scope: str) -> bool:
         kind, value = parse_scope(scope)
         if kind == "global":

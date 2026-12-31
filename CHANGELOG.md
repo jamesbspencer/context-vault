@@ -4,6 +4,12 @@ Notable changes to `memd` (`context-vault`).
 
 ## Unreleased
 
+- **Admin RPC ops and CLI management commands (`memd/service.py`, `memd/server.py`, `cli/memd_cli.py`)** (#55, part of #49):
+  - Wired 11 RBAC-checked RPC ops into `Memd` and `RPC_OPS`: `user_create`, `user_list`, `user_deactivate`, `team_create`, `team_list`, `team_add_member`, `team_remove_member`, `token_issue`, `token_list`, `token_revoke`, and `project_assign`.
+  - Non-admin users can list and revoke their own tokens; team `owner`s can manage their own team's membership; `read_only` tokens cannot mutate any resource; `memd_ui` `READ_ONLY_OPS` remains unchanged.
+  - Added stdlib-only, loopback-only CLI subcommands in `cli/memd_cli.py`: `whoami`, `user`, `team`, `token`, and `project` (raw tokens shown only once on `token issue`).
+  - Added unit tests in `tests/test_server.py` and `tests/test_cli.py`.
+
 - **Authorized scope enforcement for memories and attribution (`memd/service.py`, `memd/store.py`, `memd/search.py`, `memd/validation.py`, `tests/fake_store.py`)** (#53, part of #49):
   - Added `search.scope_allow_sql` enforcing finite `allowed_scopes` for `member` principals and strict `user:<other>` exclusion for `admin` / `BOOTSTRAP_ADMIN`.
   - Enforced `self.policy` across `save`, `get`, `update`, `forget`, `move`, `list`, `history`, `restore`, and `search` (omitted-`scope` reads intersect with `visible_scopes(None)`; explicit unauthorized scopes fail closed; `move` enforces `require_move`).

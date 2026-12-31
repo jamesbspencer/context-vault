@@ -566,3 +566,111 @@ def test_all_mcp_tools_forward_ctx():
         assert calls, f"{fn.name} does not call _call_tool"
         for c in calls:
             assert any(kw.arg == "_ctx" for kw in c.keywords), f"{fn.name} omits _ctx=ctx"
+
+
+def test_admin_team_token_and_project_rpc_ops(monkeypatch: pytest.MonkeyPatch):
+    from memd.policy import BOOTSTRAP_ADMIN, Principal
+    from memd_ui import app as ui_app
+    from tests.fake_store import FakeMemoryStore
+
+    server, _ = _load_server_module(monkeypatch)
+    memd_mod = importlib.import_module("memd.service")
+    store = FakeMemoryStore()
+    server.state.memd = memd_mod.Memd(types.SimpleNamespace(), object(), object(), store=store)
+
+    def call_rpc(op: str, args: dict[str, Any] | None, principal: Principal):
+        body = json.dumps({"op": op, "args": args or {}}).encode("utf-8")
+        return asyncio.run(server.rpc(_FakeRequest(body, scope={"memd_principal": principal})))
+
+    # 1. Admin creates users, team, tokens, and assigns project
+    assert call_rpc("user_create", {"slug": "alice", "display_name": "Alice", "role": "member"}, BOOTSTRAP_ADMIN).status_code == 200
+    assert call_rpc("user_create", {"slug": "bob", "display_name": "Bob", "role": "member"}, BOOTSTRAP_ADMIN).status_code == 200
+    assert call_rpc("user_list", {}, BOOTSTRAP_ADMIN).status_code == 200
+    assert call_rpc("team_create", {"slug": "core", "display_name": "Core"}, BOOTSTRAP_ADMIN).status_code == 200
+    assert call_rpc("team_list", {}, BOOTSTRAP_ADMIN).status_code == 200
+    assert call_rpc("team_add_member", {"team_slug": "core", "user_slug": "alice", "role": "owner"}, BOOTSTRAP_ADMIN).status_code == 200
+
+    tok_resp = call_rpc("token_issue", {"user_slug": "alice", "label": "cli", "read_only": False}, BOOTSTRAP_ADMIN)
+    assert tok_resp.status_code == 200
+    assert tok_resp.content["result"]["token"].startswith("memd_")
+    assert "token_hash" not in tok_resp.content["result"]["token_info"]
+    alice_tok_id = tok_resp.content["result"]["token_info"]["id"]
+
+    bob_tok_resp = call_rpc("token_issue", {"user_slug": "bob", "label": "dev"}, BOOTSTRAP_ADMIN)
+    assert bob_tok_resp.status_code == 200
+    bob_tok_id = bob_tok_resp.content["result"]["token_info"]["id"]
+
+    assign_resp = call_rpc("project_assign", {"project_key": "app", "team_slug": "core"}, BOOTSTRAP_ADMIN)
+    assert assign_resp.status_code == 200
+    assert assign_resp.content["result"] == {"project_key": "app", "owner_user_slug": None, "team_slug": "core"}
+
+    # 2. Non-admin member: denied admin ops, allowed self token list/revoke only
+    alice_p = Principal(user_id="u-a", slug="alice", instance_role="member", team_roles={"core": "owner"})
+    bob_p = Principal(user_id="u-b", slug="bob", instance_role="member", team_roles={"core": "editor"})
+    ro_admin_p = Principal(user_id="u-r", slug="root", instance_role="admin", read_only=True)
+
+    for op, args in (
+        ("user_create", {"slug": "eve"}),
+        ("user_list", {}),
+        ("user_deactivate", {"user": "bob"}),
+        ("team_create", {"slug": "x"}),
+        ("team_list", {}),
+        ("token_issue", {"user_slug": "alice"}),
+        ("project_assign", {"project_key": "app", "team_slug": "core"}),
+    ):
+        assert call_rpc(op, args, alice_p).status_code == 400
+        if op not in ("user_list", "team_list"):
+            assert call_rpc(op, args, ro_admin_p).status_code == 400
+
+    # Alice can list her own tokens, cannot list/revoke bob's tokens
+    own_list = call_rpc("token_list", {}, alice_p)
+    assert own_list.status_code == 200
+    assert [t["user_slug"] for t in own_list.content["result"]] == ["alice"]
+    assert call_rpc("token_list", {"user_slug": "bob"}, alice_p).status_code == 400
+    assert call_rpc("token_revoke", {"token_id": bob_tok_id, "user_slug": "bob"}, alice_p).status_code == 400
+    assert call_rpc("token_revoke", {"token_id": bob_tok_id}, alice_p).content["result"]["revoked"] is False
+
+    # Alice (team owner) can manage core membership; denied on other team, and bob (editor) / read_only owner denied
+    ro_owner_p = Principal(user_id="u-a", slug="alice", instance_role="member", read_only=True, team_roles={"core": "owner"})
+    assert call_rpc("team_add_member", {"team_slug": "core", "user_slug": "bob", "role": "viewer"}, alice_p).status_code == 200
+    assert call_rpc("team_remove_member", {"team_slug": "core", "user_slug": "bob"}, alice_p).status_code == 200
+    assert call_rpc("team_add_member", {"team_slug": "other", "user_slug": "bob", "role": "viewer"}, alice_p).status_code == 400
+    assert call_rpc("team_remove_member", {"team_slug": "other", "user_slug": "bob"}, alice_p).status_code == 400
+    assert call_rpc("team_add_member", {"team_slug": "core", "user_slug": "bob", "role": "viewer"}, ro_owner_p).status_code == 400
+    assert call_rpc("team_remove_member", {"team_slug": "core", "user_slug": "bob"}, ro_owner_p).status_code == 400
+    assert call_rpc("team_add_member", {"team_slug": "core", "user_slug": "bob", "role": "viewer"}, bob_p).status_code == 400
+    assert call_rpc("team_remove_member", {"team_slug": "core", "user_slug": "bob"}, bob_p).status_code == 400
+    assert call_rpc("team_add_member", {"team_slug": ["core"], "user_slug": "bob"}, alice_p).status_code == 400
+
+    # read_only admin can still read list ops; non-admin with slug=None denied token ops
+    assert call_rpc("user_list", {}, ro_admin_p).status_code == 200
+    assert call_rpc("team_list", {}, ro_admin_p).status_code == 200
+    assert call_rpc("token_list", {}, ro_admin_p).status_code == 200
+    no_slug_p = Principal(user_id="u-0", slug=None, instance_role="member")
+    assert call_rpc("token_list", {}, no_slug_p).status_code == 400
+    assert call_rpc("token_revoke", {"token_id": bob_tok_id}, no_slug_p).status_code == 400
+
+    # Non-bool flags and invalid expires_at rejected with 400
+    assert call_rpc("user_list", {"include_inactive": 1}, BOOTSTRAP_ADMIN).status_code == 400
+    assert call_rpc("token_list", {"include_revoked": "yes"}, BOOTSTRAP_ADMIN).status_code == 400
+    assert call_rpc("token_issue", {"user_slug": "alice", "read_only": "true"}, BOOTSTRAP_ADMIN).status_code == 400
+    assert call_rpc("token_issue", {"user_slug": "alice", "expires_at": "2027-01-01"}, BOOTSTRAP_ADMIN).status_code == 400
+    assert call_rpc("token_issue", {"user_slug": "alice", "expires_at": "2027-01-01T00:00:00Z"}, BOOTSTRAP_ADMIN).status_code == 200
+
+    # Alice can revoke her own token; read_only token cannot revoke
+    ro_alice_p = Principal(user_id="u-a", slug="alice", instance_role="member", read_only=True)
+    assert call_rpc("token_revoke", {"token_id": alice_tok_id}, ro_alice_p).status_code == 400
+    assert call_rpc("token_revoke", {"token_id": alice_tok_id}, alice_p).content["result"]["revoked"] is True
+
+    # Assign project to user, deactivate user & clear project ownership
+    assert call_rpc("project_assign", {"project_key": "app", "owner_user_slug": "bob"}, BOOTSTRAP_ADMIN).content["result"]["owner_user_slug"] == "bob"
+    assert call_rpc("user_deactivate", {"user": "bob"}, BOOTSTRAP_ADMIN).content["result"]["active"] is False
+    assert call_rpc("project_assign", {"project_key": "app"}, BOOTSTRAP_ADMIN).content["result"]["team_slug"] is None
+
+    # memd_ui stays strictly read-only
+    admin_ops = {
+        "user_create", "user_list", "user_deactivate", "team_create", "team_list",
+        "team_add_member", "team_remove_member", "token_issue", "token_list",
+        "token_revoke", "project_assign",
+    }
+    assert admin_ops.isdisjoint(ui_app.READ_ONLY_OPS)

@@ -252,6 +252,11 @@ python3 cli/memd_cli.py history <name>              # view version history
 python3 cli/memd_cli.py restore <name> <version>    # restore a prior version
 python3 cli/memd_cli.py export ~/backups/memd-md    # export Markdown + YAML frontmatter vault
 python3 cli/memd_cli.py rpc doc_list '{}'           # call any RPC op
+python3 cli/memd_cli.py whoami                      # show caller Principal summary
+python3 cli/memd_cli.py user list                   # manage users (admin: create/list/deactivate)
+python3 cli/memd_cli.py team list                   # manage teams & members (admin/team owner)
+python3 cli/memd_cli.py token list                  # manage API tokens (issue prints raw token once)
+python3 cli/memd_cli.py project assign <k> --team t # assign/clear project ownership (admin)
 ```
 
 Every subcommand except `doctor` and `rpc` accepts `--json` for scripting; pass
@@ -267,7 +272,7 @@ token path with `MEMD_RPC_URL` and `MEMD_TOKEN_FILE`.
 exposes the service directly, for hooks and scripts. Ops: `save`, `get`,
 `update`, `move`, `forget`, `list`, `history`, `restore`, `search`, `ingest_url`, `ingest_local`,
 `doc_search`, `doc_get`, `doc_list`, `doc_forget`, `inbox_add`,
-`inbox_review`, `inbox_done`, `hook_session_start`, `hook_prompt`, `dream_report`, `backfill_memory_chunks`, `stats`.
+`inbox_review`, `inbox_done`, `hook_session_start`, `hook_prompt`, `dream_report`, `backfill_memory_chunks`, `stats`, `whoami`, `user_create`, `user_list`, `user_deactivate`, `team_create`, `team_list`, `team_add_member`, `team_remove_member`, `token_issue`, `token_list`, `token_revoke`, `project_assign`.
 
 ```bash
 curl -s -X POST http://127.0.0.1:7811/api/rpc \
