@@ -180,9 +180,21 @@ class MemoryStore(Protocol):
         owner_user_slug: str | None = None,
     ) -> dict[str, Any]: ...
 
-    async def get_stats(self) -> dict[str, Any]: ...
+    async def get_stats(
+        self,
+        *,
+        allowed_scopes: frozenset[str] | None = None,
+        owner_user_slug: str | None = None,
+        user_id: str | None = None,
+    ) -> dict[str, Any]: ...
 
-    async def list_active_for_backfill(self, scope: str | None) -> list[dict[str, Any]]: ...
+    async def list_active_for_backfill(
+        self,
+        scope: str | None,
+        *,
+        allowed_scopes: frozenset[str] | None = None,
+        owner_user_slug: str | None = None,
+    ) -> list[dict[str, Any]]: ...
 
     async def apply_memory_chunks(
         self,
@@ -199,6 +211,8 @@ class MemoryStore(Protocol):
         max_dist: float,
         max_pairs: int,
         stale_days: int,
+        allowed_scopes: frozenset[str] | None = None,
+        owner_user_slug: str | None = None,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]: ...
 
     async def hybrid_search(
@@ -238,6 +252,10 @@ class HooksInboxStore(Protocol):
         repo_ids: list[str] | None = None,
         source: str | None = None,
         scope_unknown: bool = False,
+        user_id: str | None = None,
+        allowed_scopes: frozenset[str] | None = None,
+        owner_user_slug: str | None = None,
+        read_only: bool = False,
     ) -> str: ...
 
     async def hook_prompt(
@@ -252,6 +270,9 @@ class HooksInboxStore(Protocol):
         *,
         repo_ids: list[str] | None = None,
         scope_unknown: bool = False,
+        user_id: str | None = None,
+        allowed_scopes: frozenset[str] | None = None,
+        read_only: bool = False,
     ) -> str: ...
 
     async def inbox_add(
@@ -263,6 +284,7 @@ class HooksInboxStore(Protocol):
         project_key: str | None = None,
         repo_ids: list[str] | None = None,
         scope_unknown: bool = False,
+        user_id: str | None = None,
     ) -> dict[str, Any]: ...
 
     async def inbox_review(
@@ -274,9 +296,10 @@ class HooksInboxStore(Protocol):
         min_chars: int = 1_500,
         retry_unreadable: bool = False,
         dismiss_unreadable: bool = False,
+        user_id: str | None = None,
     ) -> dict[str, Any]: ...
 
-    async def inbox_done(self, session_ids: list[str]) -> dict[str, Any]: ...
+    async def inbox_done(self, session_ids: list[str], *, user_id: str | None = None) -> dict[str, Any]: ...
 
 
 class DocumentStore(Protocol):
@@ -298,6 +321,7 @@ class DocumentStore(Protocol):
         last_modified: str | None = None,
         links: list[str] | None = None,
         update_http_meta: bool = False,
+        updated_by: str | None = None,
     ) -> dict[str, Any]: ...
 
     async def store_document(
@@ -311,6 +335,8 @@ class DocumentStore(Protocol):
         parent_id: str | None,
         chunks: list[chunker.Chunk],
         embs: list[Any],
+        *,
+        updated_by: str | None = None,
     ) -> tuple[Any, str]: ...
 
     async def handle_document_unique_violation(
@@ -327,10 +353,23 @@ class DocumentStore(Protocol):
     ) -> tuple[dict[str, Any], list[dict[str, Any]]]: ...
 
     async def list_documents(
-        self, *, scope: str | None = None, tag: str | None = None, status: str = "active"
+        self,
+        *,
+        scope: str | None = None,
+        tag: str | None = None,
+        status: str = "active",
+        allowed_scopes: frozenset[str] | None = None,
+        owner_user_slug: str | None = None,
     ) -> list[dict[str, Any]]: ...
 
-    async def forget_document(self, document_id: str, *, include_subpages: bool = True) -> dict[str, Any]: ...
+    async def forget_document(
+        self,
+        document_id: str,
+        *,
+        include_subpages: bool = True,
+        expected_scope: str | None = None,
+        updated_by: str | None = None,
+    ) -> dict[str, Any]: ...
 
 
 class MemdStore(MemoryStore, HooksInboxStore, DocumentStore, Protocol):
@@ -947,22 +986,40 @@ class PostgresStore:
                     sup_ref = ""
         return {"name": row["name"], "scope": row["scope"], "snapshot": snap, "supersedes_ref": sup_ref}
 
-    async def get_stats(self) -> dict[str, Any]:
+    async def get_stats(
+        self,
+        *,
+        allowed_scopes: frozenset[str] | None = None,
+        owner_user_slug: str | None = None,
+        user_id: str | None = None,
+    ) -> dict[str, Any]:
+        sf, sargs = scope_allow_sql(allowed_scopes, "scope", owner_user_slug=owner_user_slug)
+        csf, cargs = scope_allow_sql(allowed_scopes, "d.scope", owner_user_slug=owner_user_slug)
         async with self.pool.connection() as conn:
             row = await (
                 await conn.execute(
-                    "SELECT (SELECT count(*) FROM memories WHERE status='active') AS memories, "
-                    "(SELECT count(*) FROM memories WHERE status='archived') AS archived, "
-                    "(SELECT count(*) FROM documents WHERE status='active') AS documents, "
-                    "(SELECT count(*) FROM chunks) AS chunks, "
-                    "(SELECT max(version) FROM schema_migrations) AS schema"
+                    f"SELECT (SELECT count(*) FROM memories WHERE status='active' AND {sf}) AS memories, "
+                    f"(SELECT count(*) FROM memories WHERE status='archived' AND {sf}) AS archived, "
+                    f"(SELECT count(*) FROM documents WHERE status='active' AND {sf}) AS documents, "
+                    f"(SELECT count(*) FROM chunks c JOIN documents d ON d.id = c.document_id WHERE {csf}) AS chunks, "
+                    "(SELECT max(version) FROM schema_migrations) AS schema",
+                    [*sargs, *sargs, *sargs, *cargs],
                 )
             ).fetchone()
-            counts = await inbox_counts(conn)
+            counts = await inbox_counts(conn, user_id=user_id)
         return {**row, "inbox_pending": counts["pending"], "inbox_unreadable": counts["unreadable"]}
 
-    async def list_active_for_backfill(self, scope: str | None) -> list[dict[str, Any]]:
-        sf, sargs = scope_filter(scope, "m.scope")
+    async def list_active_for_backfill(
+        self,
+        scope: str | None,
+        *,
+        allowed_scopes: frozenset[str] | None = None,
+        owner_user_slug: str | None = None,
+    ) -> list[dict[str, Any]]:
+        if allowed_scopes is not None or scope is None:
+            sf, sargs = scope_allow_sql(allowed_scopes, "m.scope", owner_user_slug=owner_user_slug)
+        else:
+            sf, sargs = scope_filter(scope, "m.scope")
         async with self.pool.connection() as conn:
             return await (
                 await conn.execute(
@@ -999,11 +1056,19 @@ class PostgresStore:
         max_dist: float,
         max_pairs: int,
         stale_days: int,
+        allowed_scopes: frozenset[str] | None = None,
+        owner_user_slug: str | None = None,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
-        sf, sargs = scope_filter(scope)
-        sfm, sm_args = scope_filter(scope, "m.scope")
-        sfa, sa_args = scope_filter(scope, "a.scope")
-        sfb, sb_args = scope_filter(scope, "b.scope")
+        if allowed_scopes is not None or scope is None:
+            sf, sargs = scope_allow_sql(allowed_scopes, "scope", owner_user_slug=owner_user_slug)
+            sfm, sm_args = scope_allow_sql(allowed_scopes, "m.scope", owner_user_slug=owner_user_slug)
+            sfa, sa_args = scope_allow_sql(allowed_scopes, "a.scope", owner_user_slug=owner_user_slug)
+            sfb, sb_args = scope_allow_sql(allowed_scopes, "b.scope", owner_user_slug=owner_user_slug)
+        else:
+            sf, sargs = scope_filter(scope)
+            sfm, sm_args = scope_filter(scope, "m.scope")
+            sfa, sa_args = scope_filter(scope, "a.scope")
+            sfb, sb_args = scope_filter(scope, "b.scope")
         async with self.pool.connection() as conn, conn.transaction():
             await conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             await conn.execute("SET LOCAL statement_timeout = '10s'")
@@ -1354,6 +1419,10 @@ class PostgresStore:
         repo_ids: list[str] | None = None,
         source: str | None = None,
         scope_unknown: bool = False,
+        user_id: str | None = None,
+        allowed_scopes: frozenset[str] | None = None,
+        owner_user_slug: str | None = None,
+        read_only: bool = False,
     ) -> str:
         return await hooks_inbox.hook_session_start(
             self.pool,
@@ -1363,6 +1432,10 @@ class PostgresStore:
             repo_ids=repo_ids,
             source=source,
             scope_unknown=scope_unknown,
+            user_id=user_id,
+            allowed_scopes=allowed_scopes,
+            owner_user_slug=owner_user_slug,
+            read_only=read_only,
         )
 
     async def hook_prompt(
@@ -1377,6 +1450,9 @@ class PostgresStore:
         *,
         repo_ids: list[str] | None = None,
         scope_unknown: bool = False,
+        user_id: str | None = None,
+        allowed_scopes: frozenset[str] | None = None,
+        read_only: bool = False,
     ) -> str:
         return await hooks_inbox.hook_prompt(
             self.pool,
@@ -1389,6 +1465,9 @@ class PostgresStore:
             session_id,
             repo_ids=repo_ids,
             scope_unknown=scope_unknown,
+            user_id=user_id,
+            allowed_scopes=allowed_scopes,
+            read_only=read_only,
         )
 
     async def inbox_add(
@@ -1400,6 +1479,7 @@ class PostgresStore:
         project_key: str | None = None,
         repo_ids: list[str] | None = None,
         scope_unknown: bool = False,
+        user_id: str | None = None,
     ) -> dict[str, Any]:
         return await hooks_inbox.inbox_add(
             self.pool,
@@ -1409,6 +1489,7 @@ class PostgresStore:
             project_key=project_key,
             repo_ids=repo_ids,
             scope_unknown=scope_unknown,
+            user_id=user_id,
         )
 
     async def inbox_review(
@@ -1420,6 +1501,7 @@ class PostgresStore:
         min_chars: int = 1_500,
         retry_unreadable: bool = False,
         dismiss_unreadable: bool = False,
+        user_id: str | None = None,
     ) -> dict[str, Any]:
         return await hooks_inbox.inbox_review(
             self.pool,
@@ -1429,10 +1511,11 @@ class PostgresStore:
             min_chars=min_chars,
             retry_unreadable=retry_unreadable,
             dismiss_unreadable=dismiss_unreadable,
+            user_id=user_id,
         )
 
-    async def inbox_done(self, session_ids: list[str]) -> dict[str, Any]:
-        return await hooks_inbox.inbox_done(self.pool, session_ids)
+    async def inbox_done(self, session_ids: list[str], *, user_id: str | None = None) -> dict[str, Any]:
+        return await hooks_inbox.inbox_done(self.pool, session_ids, user_id=user_id)
 
     # ── documents ──────────────────────────────────────────────────────────
     async def lookup_existing_document(self, uri: str, scope: str) -> dict[str, Any] | None:
@@ -1455,6 +1538,7 @@ class PostgresStore:
         last_modified: str | None = None,
         links: list[str] | None = None,
         update_http_meta: bool = False,
+        updated_by: str | None = None,
     ) -> dict[str, Any]:
         async with self.pool.connection() as conn:
             return await documents.mark_unchanged(
@@ -1468,6 +1552,7 @@ class PostgresStore:
                 last_modified=last_modified,
                 links=links,
                 update_http_meta=update_http_meta,
+                updated_by=updated_by,
             )
 
     async def store_document(
@@ -1481,8 +1566,12 @@ class PostgresStore:
         parent_id: str | None,
         chunks: list[chunker.Chunk],
         embs: list[Any],
+        *,
+        updated_by: str | None = None,
     ) -> tuple[Any, str]:
-        return await documents.store_document(self.pool, existing, meta, url, scope, tags, note, parent_id, chunks, embs)
+        return await documents.store_document(
+            self.pool, existing, meta, url, scope, tags, note, parent_id, chunks, embs, updated_by=updated_by
+        )
 
     async def handle_document_unique_violation(
         self,
@@ -1501,7 +1590,7 @@ class PostgresStore:
             doc = await (
                 await conn.execute(
                     "SELECT id, url, final_url, title, scope, content_type, fetched_at, status::text AS status, tags, note, redactions, "
-                    "parent_id, (SELECT count(*) FROM documents s WHERE s.parent_id = d.id AND s.status = 'active') AS nsub "
+                    "parent_id, (SELECT count(*) FROM documents s WHERE s.parent_id = d.id AND s.scope = d.scope AND s.status = 'active') AS nsub "
                     "FROM documents d WHERE id = %s::uuid",
                     (document_id,),
                 )
@@ -1520,10 +1609,20 @@ class PostgresStore:
         return doc, rows
 
     async def list_documents(
-        self, *, scope: str | None = None, tag: str | None = None, status: str = "active"
+        self,
+        *,
+        scope: str | None = None,
+        tag: str | None = None,
+        status: str = "active",
+        allowed_scopes: frozenset[str] | None = None,
+        owner_user_slug: str | None = None,
     ) -> list[dict[str, Any]]:
         conds, args = ["d.status = %s::doc_status"], [status]
-        if scope:
+        if allowed_scopes is not None or scope is None:
+            sf, sargs = scope_allow_sql(allowed_scopes, "d.scope", owner_user_slug=owner_user_slug)
+            conds.append(sf)
+            args += sargs
+        elif scope:
             sf, sargs = scope_filter(scope, "d.scope")
             conds.append(sf)
             args += sargs
@@ -1540,17 +1639,30 @@ class PostgresStore:
                 )
             ).fetchall()
 
-    async def forget_document(self, document_id: str, *, include_subpages: bool = True) -> dict[str, Any]:
+    async def forget_document(
+        self,
+        document_id: str,
+        *,
+        include_subpages: bool = True,
+        expected_scope: str | None = None,
+        updated_by: str | None = None,
+    ) -> dict[str, Any]:
+        scope_sql = " AND scope = %s" if expected_scope is not None else ""
+        scope_args = [expected_scope] if expected_scope is not None else []
         async with self.pool.connection() as conn, conn.transaction():
             cur = await conn.execute(
-                "UPDATE documents SET status='archived' WHERE id = %s::uuid AND status='active'", (document_id,)
+                f"UPDATE documents SET status='archived', updated_by=%s::uuid "
+                f"WHERE id = %s::uuid AND status='active'{scope_sql}",
+                [updated_by, document_id, *scope_args],
             )
             if not cur.rowcount:
                 raise MemdError(f"no active document {document_id}")
             subs = 0
             if include_subpages:
                 cur = await conn.execute(
-                    "UPDATE documents SET status='archived' WHERE parent_id = %s::uuid AND status='active'", (document_id,)
+                    f"UPDATE documents SET status='archived', updated_by=%s::uuid "
+                    f"WHERE parent_id = %s::uuid AND status='active'{scope_sql}",
+                    [updated_by, document_id, *scope_args],
                 )
                 subs = cur.rowcount
         return {"status": "archived", "document_id": document_id, "subpages_archived": subs}

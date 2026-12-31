@@ -631,6 +631,10 @@ class Memd:
             repo_ids=repo_ids,
             source=source,
             scope_unknown=scope_unknown,
+            user_id=self.principal.user_id,
+            allowed_scopes=self.policy.visible_scopes(None),
+            owner_user_slug=self.principal.slug,
+            read_only=self.principal.read_only,
         )
 
     async def hook_prompt(
@@ -651,6 +655,9 @@ class Memd:
             session_id,
             repo_ids=repo_ids,
             scope_unknown=scope_unknown,
+            user_id=self.principal.user_id,
+            allowed_scopes=self.policy.visible_scopes(None),
+            read_only=self.principal.read_only,
         )
 
     # ── inbox ──────────────────────────────────────────────────────────────
@@ -662,6 +669,7 @@ class Memd:
         repo_ids: list[str] | None = None,
         scope_unknown: bool = False,
     ) -> dict[str, Any]:
+        self.policy.require_writable()
         return await self.store.inbox_add(
             self._key_memo,
             session_id,
@@ -669,6 +677,7 @@ class Memd:
             project_key=project_key,
             repo_ids=repo_ids,
             scope_unknown=scope_unknown,
+            user_id=self.principal.user_id,
         )
 
     async def inbox_review(
@@ -679,6 +688,8 @@ class Memd:
         retry_unreadable: bool = False,
         dismiss_unreadable: bool = False,
     ) -> dict[str, Any]:
+        # inbox_review auto-skips short sessions and parks unreadable transcripts in DB.
+        self.policy.require_writable()
         return await self.store.inbox_review(
             self.s,
             limit=limit,
@@ -686,10 +697,12 @@ class Memd:
             min_chars=min_chars,
             retry_unreadable=retry_unreadable,
             dismiss_unreadable=dismiss_unreadable,
+            user_id=self.principal.user_id,
         )
 
     async def inbox_done(self, session_ids: list[str]) -> dict[str, Any]:
-        return await self.store.inbox_done(session_ids)
+        self.policy.require_writable()
+        return await self.store.inbox_done(session_ids, user_id=self.principal.user_id)
 
     # ── documents ──────────────────────────────────────────────────────────
     def _validate_doc_metadata(self, tags: list[str] | None, note: str | None) -> tuple[list[str] | None, str | None]:
@@ -729,6 +742,8 @@ class Memd:
         so the address policy applies to it exactly as to the start page.
         """
         tags, note = self._validate_doc_metadata(tags, note)
+        check_scope(scope)
+        self.policy.require_write(scope)
         if follow:
             max_pages = _clamp_int(self.s.crawl_max_pages if max_pages is None else max_pages, "max_pages", 0, 500)
             depth = _clamp_int(self.s.crawl_depth if depth is None else depth, "depth", 0, 3)
@@ -884,6 +899,7 @@ class Memd:
                 final_url=existing["final_url"],
                 tags=tags,
                 note=note,
+                updated_by=self.principal.user_id,
             )
             return out, existing["links"] or []
 
@@ -909,6 +925,7 @@ class Memd:
                 last_modified=fetched.get("last_modified"),
                 links=links,
                 update_http_meta=True,
+                updated_by=self.principal.user_id,
             )
             return out, links
 
@@ -940,7 +957,9 @@ class Memd:
         ), links
 
     async def _store_document(self, existing, meta, url, scope, tags, note, parent_id, chunks, embs):
-        return await self.store.store_document(existing, meta, url, scope, tags, note, parent_id, chunks, embs)
+        return await self.store.store_document(
+            existing, meta, url, scope, tags, note, parent_id, chunks, embs, updated_by=self.principal.user_id
+        )
 
     async def ingest_local(
         self,
@@ -959,6 +978,7 @@ class Memd:
         symlinks are refused. Content is cleaned, secret-redacted, and wrapped as untrusted.
         """
         check_scope(scope)
+        self.policy.require_write(scope)
         _check_bool(refresh, "refresh")
         _check_bool(recursive, "recursive")
         tags, note = self._validate_doc_metadata(tags, note)
@@ -1055,7 +1075,12 @@ class Memd:
 
         if existing and existing["content_hash"] == content_hash:
             return await self.store.mark_document_unchanged(
-                existing, title=title, final_url=local_uri, tags=tags, note=note
+                existing,
+                title=title,
+                final_url=local_uri,
+                tags=tags,
+                note=note,
+                updated_by=self.principal.user_id,
             )
 
         chunks = await documents.chunk_off_loop(
@@ -1094,6 +1119,8 @@ class Memd:
             if not isinstance(chunks, list) or not all(isinstance(c, int) and not isinstance(c, bool) for c in chunks):
                 raise MemdError("chunks must be a list of integers")
         doc, rows = await self.store.get_document(document_id, chunks)
+        if not self.policy.can_read(doc["scope"]):
+            raise MemdError(f"no document {document_id}")
         return {
             "document_id": str(doc["id"]),
             "title": doc["title"],
@@ -1117,13 +1144,21 @@ class Memd:
             raise MemdError(f"status must be one of {', '.join(DOC_STATUSES)}")
         if scope:
             check_scope(scope)
+            self.policy.require_read(scope)
         norm_tag: str | None = None
         if tag is not None:
             if not isinstance(tag, str):
                 raise MemdError("tag must be a string")
             if tag.strip():
                 norm_tag = normalize_tags([tag])[0]
-        rows = await self.store.list_documents(scope=scope, tag=norm_tag, status=status)
+        allowed = frozenset(self.policy.link_scopes(scope)) if scope else self.policy.visible_scopes(None)
+        rows = await self.store.list_documents(
+            scope=scope,
+            tag=norm_tag,
+            status=status,
+            allowed_scopes=allowed,
+            owner_user_slug=self.principal.slug,
+        )
         return [
             {"document_id": str(r["id"]), "title": r["title"], "url": r["final_url"], "scope": r["scope"],
              "fetched_at": _iso(r["fetched_at"]), "tags": r["tags"], "chunks": r["nchunks"],
@@ -1133,18 +1168,43 @@ class Memd:
 
     async def doc_forget(self, document_id: str, include_subpages: bool = True) -> dict[str, Any]:
         document_id = _check_uuid(document_id)
-        return await self.store.forget_document(document_id, include_subpages=include_subpages)
+        self.policy.require_writable()
+        doc, _ = await self.store.get_document(document_id, chunks=[])
+        if not self.policy.can_read(doc["scope"]):
+            raise MemdError(f"no active document {document_id}")
+        self.policy.require_write(doc["scope"])
+        return await self.store.forget_document(
+            document_id,
+            include_subpages=include_subpages,
+            expected_scope=doc["scope"],
+            updated_by=self.principal.user_id,
+        )
 
     async def stats(self) -> dict[str, Any]:
-        return await self.store.get_stats()
+        return await self.store.get_stats(
+            allowed_scopes=self.policy.visible_scopes(None),
+            owner_user_slug=self.principal.slug,
+            user_id=self.principal.user_id,
+        )
 
     async def backfill_memory_chunks(self, scope: str | None = None) -> dict[str, Any]:
         """Populate `memory_chunks` for pre-existing oversized active memories that have none yet."""
+        self.policy.require_writable()
         if scope is not None:
             if not isinstance(scope, str):
                 raise MemdError("scope must be a string")
             check_scope(scope)
-        rows = await self.store.list_active_for_backfill(scope)
+            self.policy.require_write(scope)
+        allowed = frozenset({scope}) if scope else self.policy.visible_scopes(None)
+        rows = [
+            r
+            for r in await self.store.list_active_for_backfill(
+                scope,
+                allowed_scopes=allowed,
+                owner_user_slug=self.principal.slug,
+            )
+            if self.policy.can_write(r["scope"])
+        ]
         chunked = 0
         chunks_created = 0
         skipped_already_chunked = 0
@@ -1185,6 +1245,7 @@ class Memd:
             if not isinstance(scope, str):
                 raise MemdError("scope must be a string")
             check_scope(scope)
+            self.policy.require_read(scope)
         try:
             threshold = dream.validate_similarity_threshold(similarity_threshold)
         except ValueError as exc:
@@ -1194,8 +1255,14 @@ class Memd:
         expiring_soon_days = _clamp_int(expiring_soon_days, "expiring_soon_days", 1, 365)
 
         max_dist = max(0.0, 1.0 - threshold)
+        allowed = frozenset(self.policy.link_scopes(scope)) if scope else self.policy.visible_scopes(None)
         active_rows, pair_rows, stale_rows = await self.store.fetch_dream_snapshot(
-            scope=scope, max_dist=max_dist, max_pairs=max_pairs, stale_days=stale_days
+            scope=scope,
+            max_dist=max_dist,
+            max_pairs=max_pairs,
+            stale_days=stale_days,
+            allowed_scopes=allowed,
+            owner_user_slug=self.principal.slug,
         )
 
         active_keys = {(r["scope"], r["name"]) for r in active_rows}

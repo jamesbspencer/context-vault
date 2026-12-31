@@ -11,7 +11,7 @@ import anyio
 
 from . import inbox, ingest
 from .errors import MemdError
-from .search import Hit
+from .search import Hit, scope_allow_sql
 from .validation import check_scope, clamp_int, iso, not_expired_sql
 
 log = logging.getLogger(__name__)
@@ -23,12 +23,20 @@ CONTEXT_LIMIT = 9_000  # Claude Code caps hook additionalContext at 10,000 chars
 _REPO_ID = re.compile(r"^[0-9a-f]{16,64}$")
 
 
-async def inbox_counts(conn) -> dict[str, int]:
+def _owner_sql(user_id: str | None, col: str = "user_id") -> tuple[str, list[Any]]:
+    if user_id is None:
+        return f"{col} IS NULL", []
+    return f"{col} = %s::uuid", [user_id]
+
+
+async def inbox_counts(conn, *, user_id: str | None = None) -> dict[str, int]:
     """Sessions awaiting review: `pending` (readable or not yet tried) and `unreadable` (parked)."""
+    own_sql, own_args = _owner_sql(user_id)
     return await (
         await conn.execute(
             "SELECT count(*) FILTER (WHERE unreadable_at IS NULL) AS pending, "
-            "count(*) FILTER (WHERE unreadable_at IS NOT NULL) AS unreadable FROM inbox WHERE reviewed_at IS NULL"
+            f"count(*) FILTER (WHERE unreadable_at IS NOT NULL) AS unreadable FROM inbox WHERE reviewed_at IS NULL AND {own_sql}",
+            own_args,
         )
     ).fetchone()
 
@@ -127,18 +135,31 @@ async def hook_session_start(
     repo_ids: list[str] | None = None,
     source: str | None = None,
     scope_unknown: bool = False,
+    *,
+    user_id: str | None = None,
+    allowed_scopes: frozenset[str] | None = None,
+    owner_user_slug: str | None = None,
+    read_only: bool = False,
 ) -> str:
     async with pool.connection() as conn:
         requested = project_key
         project_key = await resolve_key(conn, memo_cache, project_key, repo_ids)
-        note = await key_note(conn, requested, project_key) if repo_ids else None
         scope = f"project:{project_key}" if project_key else None
-        if session_id:
-            await conn.execute("DELETE FROM session_injections WHERE injected_at < now() - interval '7 days'")
+        scope_allowed = scope is not None and (allowed_scopes is None or scope in allowed_scopes)
+        note = await key_note(conn, requested, project_key) if (repo_ids and scope_allowed) else None
+        own_sql, own_args = _owner_sql(user_id)
+        if session_id and not read_only:
+            await conn.execute(
+                f"DELETE FROM session_injections WHERE injected_at < now() - interval '7 days' AND {own_sql}",
+                own_args,
+            )
             if source in ("compact", "clear"):
                 # The earlier recall injections are gone from the model's context, so let
                 # hook_prompt offer them again.
-                await conn.execute("DELETE FROM session_injections WHERE session_id=%s", (session_id,))
+                await conn.execute(
+                    f"DELETE FROM session_injections WHERE session_id=%s AND {own_sql}",
+                    [session_id, *own_args],
+                )
         glob = await (
             await conn.execute(
                 f"SELECT name, type::text AS type, description FROM memories WHERE scope='global' AND status='active' "
@@ -146,7 +167,7 @@ async def hook_session_start(
             )
         ).fetchall()
         proj = []
-        if scope:
+        if scope and scope_allowed:
             proj = await (
                 await conn.execute(
                     f"SELECT name, type::text AS type, description FROM memories WHERE scope=%s AND status='active' "
@@ -154,17 +175,21 @@ async def hook_session_start(
                     (scope,),
                 )
             ).fetchall()
+        doc_scope = scope if scope_allowed else "global"
+        doc_allow_sql, doc_allow_args = scope_allow_sql(
+            allowed_scopes, "scope", owner_user_slug=owner_user_slug
+        )
         ndocs = (
             await (
                 await conn.execute(
-                    "SELECT count(*) AS n FROM documents WHERE status='active' AND scope IN ('global', %s)",
-                    (scope or "global",),
+                    f"SELECT count(*) AS n FROM documents WHERE status='active' AND scope IN ('global', %s) AND {doc_allow_sql}",
+                    [doc_scope, *doc_allow_args],
                 )
             ).fetchone()
         )["n"]
-        counts = await inbox_counts(conn)
+        counts = await inbox_counts(conn, user_id=user_id)
     lines = ["<memd-context>"]
-    if scope:
+    if scope and scope_allowed:
         lines.append(f"memd scope for this project: {scope}  (pass it as `scope` when saving project memories)")
     elif scope_unknown:
         lines.append(
@@ -209,6 +234,10 @@ async def hook_prompt(
     session_id: str | None,
     repo_ids: list[str] | None = None,
     scope_unknown: bool = False,
+    *,
+    user_id: str | None = None,
+    allowed_scopes: frozenset[str] | None = None,
+    read_only: bool = False,
 ) -> str:
     prompt = (prompt or "").strip()
     # hooks/memd_hook.py applies the same rule (MIN_PROMPT_CHARS) before calling: keep in step.
@@ -220,14 +249,22 @@ async def hook_prompt(
     async with pool.connection() as conn:
         project_key = await resolve_key(conn, memo_cache, project_key, repo_ids)
         exclude: set[str] = set()
+        own_sql, own_args = _owner_sql(user_id)
         if session_id:
             rows = await (
-                await conn.execute("SELECT item_id::text AS id FROM session_injections WHERE session_id=%s", (session_id,))
+                await conn.execute(
+                    f"SELECT item_id::text AS id FROM session_injections WHERE session_id=%s AND {own_sql}",
+                    [session_id, *own_args],
+                )
             ).fetchall()
             exclude = {r["id"] for r in rows}
         # No key normally means "not in a project" (search everything); when the hook couldn't
         # tell, stay in global scope so another repository's project memories don't leak in.
-        scope = f"project:{project_key}" if project_key else ("global" if scope_unknown else None)
+        cand_scope = f"project:{project_key}" if project_key else None
+        if cand_scope and allowed_scopes is not None and cand_scope not in allowed_scopes:
+            scope: str | None = "global"
+        else:
+            scope = cand_scope if cand_scope else ("global" if scope_unknown else None)
         hits = await search_fn(
             prompt,
             scope,
@@ -266,11 +303,12 @@ async def hook_prompt(
         if not shown:
             return ""
         parts.append(closing)
-        if session_id:
+        if session_id and not read_only:
             async with conn.cursor() as cur:
                 await cur.executemany(
-                    "INSERT INTO session_injections (session_id, item_id) VALUES (%s, %s) ON CONFLICT DO NOTHING",
-                    [(session_id, h.id) for h in shown],
+                    "INSERT INTO session_injections (session_id, item_id, user_id) VALUES (%s, %s, %s::uuid) "
+                    "ON CONFLICT (session_id, item_id, COALESCE(user_id, '00000000-0000-0000-0000-000000000000'::uuid)) DO NOTHING",
+                    [(session_id, h.id, user_id) for h in shown],
                 )
     return "\n\n".join(parts)
 
@@ -283,6 +321,8 @@ async def inbox_add(
     project_key: str | None = None,
     repo_ids: list[str] | None = None,
     scope_unknown: bool = False,
+    *,
+    user_id: str | None = None,
 ) -> dict[str, Any]:
     if not session_id or not transcript_path:
         raise MemdError("session_id and transcript_path are required")
@@ -290,14 +330,18 @@ async def inbox_add(
         raise MemdError("transcript_path must be an absolute path")
     async with pool.connection() as conn:
         project_key = await resolve_key(conn, memo_cache, project_key, repo_ids)
-        await conn.execute(
-            "INSERT INTO inbox (session_id, transcript_path, project_key, scope_unknown) VALUES (%s, %s, %s, %s) "
+        cur = await conn.execute(
+            "INSERT INTO inbox (session_id, transcript_path, project_key, scope_unknown, user_id) "
+            "VALUES (%s, %s, %s, %s, %s::uuid) "
             "ON CONFLICT (session_id) DO UPDATE SET transcript_path = EXCLUDED.transcript_path, "
             "project_key = COALESCE(EXCLUDED.project_key, inbox.project_key), "
             "scope_unknown = (EXCLUDED.project_key IS NULL AND (EXCLUDED.scope_unknown OR inbox.scope_unknown)), "
-            "queued_at = now(), reviewed_at = NULL, unreadable_at = NULL, last_error = NULL",
-            (session_id, transcript_path, project_key, bool(scope_unknown and not project_key)),
+            "queued_at = now(), reviewed_at = NULL, unreadable_at = NULL, last_error = NULL "
+            "WHERE inbox.user_id IS NOT DISTINCT FROM EXCLUDED.user_id",
+            (session_id, transcript_path, project_key, bool(scope_unknown and not project_key), user_id),
         )
+        if cur.rowcount == 0:
+            raise MemdError("forbidden: session_id belongs to another user")
     return {"status": "queued", "session_id": session_id}
 
 
@@ -315,6 +359,8 @@ async def inbox_review(
     min_chars: int = 1_500,
     retry_unreadable: bool = False,
     dismiss_unreadable: bool = False,
+    *,
+    user_id: str | None = None,
 ) -> dict[str, Any]:
     limit = clamp_int(limit, "limit", 1, 5)
     max_chars = clamp_int(max_chars, "max_chars", 1, 500_000)
@@ -323,14 +369,17 @@ async def inbox_review(
         raise MemdError("max_chars must be >= min_chars")
     items: list[dict[str, Any]] = []
     skipped = 0
+    own_sql, own_args = _owner_sql(user_id)
     async with pool.connection() as conn:
         if dismiss_unreadable:
             await conn.execute(
-                "UPDATE inbox SET reviewed_at = now() WHERE reviewed_at IS NULL AND unreadable_at IS NOT NULL"
+                f"UPDATE inbox SET reviewed_at = now() WHERE reviewed_at IS NULL AND unreadable_at IS NOT NULL AND {own_sql}",
+                own_args,
             )
         elif retry_unreadable:
             await conn.execute(
-                "UPDATE inbox SET unreadable_at = NULL, last_error = NULL WHERE reviewed_at IS NULL AND unreadable_at IS NOT NULL"
+                f"UPDATE inbox SET unreadable_at = NULL, last_error = NULL WHERE reviewed_at IS NULL AND unreadable_at IS NOT NULL AND {own_sql}",
+                own_args,
             )
         # Keep going through batches until `limit` sessions are found or the inbox runs out:
         # a batch made only of short or unreadable sessions must not end daydream's phase 1.
@@ -338,9 +387,9 @@ async def inbox_review(
             rows = await (
                 await conn.execute(
                     "SELECT session_id, transcript_path, project_key, scope_unknown, queued_at FROM inbox "
-                    "WHERE reviewed_at IS NULL AND unreadable_at IS NULL AND NOT (session_id = ANY(%s)) "
+                    f"WHERE reviewed_at IS NULL AND unreadable_at IS NULL AND {own_sql} AND NOT (session_id = ANY(%s)) "
                     "ORDER BY queued_at LIMIT 50",
-                    ([i["session_id"] for i in items],),
+                    [*own_args, [i["session_id"] for i in items]],
                 )
             ).fetchall()
             if not rows:
@@ -356,12 +405,15 @@ async def inbox_review(
                     # user retries after a fix or dismisses (memd_review_inbox).
                     log.warning("inbox %s unreadable: %s", r["session_id"], exc)
                     await conn.execute(
-                        "UPDATE inbox SET unreadable_at = now(), last_error = %s WHERE session_id = %s",
-                        (f"{type(exc).__name__}: {exc}"[:500], r["session_id"]),
+                        f"UPDATE inbox SET unreadable_at = now(), last_error = %s WHERE session_id = %s AND {own_sql}",
+                        [f"{type(exc).__name__}: {exc}"[:500], r["session_id"], *own_args],
                     )
                     continue
                 if len(text) < min_chars:
-                    await conn.execute("UPDATE inbox SET reviewed_at = now() WHERE session_id = %s", (r["session_id"],))
+                    await conn.execute(
+                        f"UPDATE inbox SET reviewed_at = now() WHERE session_id = %s AND {own_sql}",
+                        [r["session_id"], *own_args],
+                    )
                     skipped += 1
                     continue
                 items.append(
@@ -375,13 +427,15 @@ async def inbox_review(
                         "transcript": text,
                     }
                 )
-        counts = await inbox_counts(conn)
+        counts = await inbox_counts(conn, user_id=user_id)
         examples = []
         if counts["unreadable"]:
             examples = await (
                 await conn.execute(
-                    "SELECT session_id, last_error AS error FROM inbox WHERE reviewed_at IS NULL AND unreadable_at IS NOT NULL "
-                    "ORDER BY unreadable_at DESC LIMIT 3"
+                    "SELECT session_id, last_error AS error FROM inbox "
+                    f"WHERE reviewed_at IS NULL AND unreadable_at IS NOT NULL AND {own_sql} "
+                    "ORDER BY unreadable_at DESC LIMIT 3",
+                    own_args,
                 )
             ).fetchall()
     out: dict[str, Any] = {
@@ -402,9 +456,11 @@ async def inbox_review(
     return out
 
 
-async def inbox_done(pool, session_ids: list[str]) -> dict[str, Any]:
+async def inbox_done(pool, session_ids: list[str], *, user_id: str | None = None) -> dict[str, Any]:
+    own_sql, own_args = _owner_sql(user_id)
     async with pool.connection() as conn:
         cur = await conn.execute(
-            "UPDATE inbox SET reviewed_at = now() WHERE session_id = ANY(%s) AND reviewed_at IS NULL", (session_ids,)
+            f"UPDATE inbox SET reviewed_at = now() WHERE session_id = ANY(%s) AND reviewed_at IS NULL AND {own_sql}",
+            [session_ids, *own_args],
         )
     return {"status": "done", "marked": cur.rowcount}

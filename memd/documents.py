@@ -73,6 +73,8 @@ async def store_document(
     parent_id: str | None,
     chunks: list[chunker.Chunk],
     embs: list[Any],
+    *,
+    updated_by: str | None = None,
 ) -> tuple[Any, str]:
     """Insert or refresh a document row, snapshot previous version, and replace chunks atomically."""
     async with pool.connection() as conn, conn.transaction():
@@ -89,8 +91,9 @@ async def store_document(
             await conn.execute(
                 "UPDATE documents SET final_url=%s, title=%s, content_type=%s, content_hash=%s, etag=%s, last_modified=%s, "
                 "text=%s, redactions=%s, links=%s, fetched_at=now(), status='active', "
-                "tags = CASE WHEN %s::text[] IS NULL THEN tags ELSE %s::text[] END, note = COALESCE(%s, note) WHERE id=%s",
-                (*meta, tags, tags, note, doc_id),
+                "tags = CASE WHEN %s::text[] IS NULL THEN tags ELSE %s::text[] END, "
+                "note = COALESCE(%s, note), updated_by=%s::uuid WHERE id=%s",
+                (*meta, tags, tags, note, updated_by, doc_id),
             )
             status = "refreshed"
         else:
@@ -98,9 +101,9 @@ async def store_document(
                 await (
                     await conn.execute(
                         "INSERT INTO documents (final_url, title, content_type, content_hash, etag, last_modified, text, "
-                        "redactions, links, url, scope, tags, note, parent_id) "
-                        "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::uuid) RETURNING id",
-                        (*meta, url, scope, tags or [], note, parent_id),
+                        "redactions, links, url, scope, tags, note, parent_id, created_by, updated_by) "
+                        "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::uuid,%s::uuid,%s::uuid) RETURNING id",
+                        (*meta, url, scope, tags or [], note, parent_id, updated_by, updated_by),
                     )
                 ).fetchone()
             )["id"]
@@ -137,6 +140,7 @@ async def mark_unchanged(
     last_modified: str | None = None,
     links: list[str] | None = None,
     update_http_meta: bool = False,
+    updated_by: str | None = None,
 ) -> dict[str, Any]:
     """Touch an unchanged document, restoring it if archived and applying any provided tags/note."""
     set_parts = [
@@ -145,8 +149,9 @@ async def mark_unchanged(
         "status='active'",
         "tags = CASE WHEN %s::text[] IS NULL THEN d.tags ELSE %s::text[] END",
         "note = COALESCE(%s, d.note)",
+        "updated_by = %s::uuid",
     ]
-    params: list[Any] = [existing["id"], title, tags, tags, note]
+    params: list[Any] = [existing["id"], title, tags, tags, note, updated_by]
     if update_http_meta:
         set_parts.extend(["etag=%s", "last_modified=%s", "links=%s"])
         params.extend([etag, last_modified, links])
