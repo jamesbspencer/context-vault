@@ -81,11 +81,12 @@ Every endpoint except `GET /healthz` requires `Authorization: Bearer <token>`.
 `save`, `get`, `update`, `move`, `forget`, `list`, `history`, `restore`, `search`,
 `hook_session_start`, `hook_prompt`, `inbox_add`, `inbox_review`, `inbox_done`,
 `ingest_url`, `ingest_local`, `doc_search`, `doc_get`, `doc_list`, `doc_forget`, `dream_report`,
-`backfill_memory_chunks`, `stats`.
+`backfill_memory_chunks`, `stats`, `whoami`.
 
 Note that `history`, `restore`, `hook_session_start`, `hook_prompt`, `inbox_add`,
 `backfill_memory_chunks` (optional `scope` arg; chunks pre-existing oversized
-active memories that have no `memory_chunks` rows yet), and `stats` are exposed
+active memories that have no `memory_chunks` rows yet), `stats`, and `whoami`
+(returns the authenticated caller's non-secret `Principal` summary) are exposed
 on `/api/rpc` (for hooks and administration; see [Host CLI](../README.md#host-cli)
 for `cli/memd_cli.py`) rather than as MCP tools.
 
