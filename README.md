@@ -7,8 +7,10 @@ running in Docker, that stores memories and ingested documents (web and local) i
 with pgvector, so the same memory is available from every project and client.
 
 - **Memories**: short typed facts (`user`, `feedback`, `project`, `reference`),
-  scoped `global` or `project:<key>`. They're versioned, linked with `[[name]]`,
-  deduplicated by similarity, and archived (soft-deleted) rather than removed.
+  scoped `global`, `project:<key>`, `user:<slug>`, or `team:<slug>` (multi-user
+  schema and `AccessPolicy` added; API/service enforcement pending wiring).
+  They're versioned, linked with `[[name]]`, deduplicated by similarity, and
+  archived (soft-deleted) rather than removed.
 - **Documents**: web pages and PDFs fetched by URL (including their sub-pages),
   or local UTF-8 text/markup files from an optional read-only mount (`/docs:ro`),
   then chunked, embedded and searchable. Ingested content is treated as untrusted

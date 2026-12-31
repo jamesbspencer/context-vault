@@ -45,12 +45,16 @@ _Avoid_: Label, keyword, topic
 ### Scoping
 
 **Scope**:
-The ownership boundary of a **Memory** or **Document**—either `global` (shared everywhere) or `project:<key>` (owned by a single project identified by a **Project Key**).
+The ownership boundary of a **Memory** or **Document**—`global` (shared everywhere), `project:<key>` (owned by a single project identified by a **Project Key**, optionally assigned to a user or team), `user:<slug>` (strictly private personal scope, denied even to admins), or `team:<slug>` (shared team scope).
 _Avoid_: Namespace, workspace, tenant
 
 **Scope Visibility**:
-The read-time rule deciding which **Scopes** a query can see: a project scope sees both its own items and `global`, `global` sees only `global`, and an omitted scope sees all **Scopes**.
+The read-time rule deciding which **Scopes** a query can see: a project scope sees its own items, its owning `team:<slug>` (when team-owned), and `global`; `user:<slug>` and `team:<slug>` see themselves and `global`; `global` sees only `global`; and an omitted scope intersects with the caller's authorized **Scopes**.
 _Avoid_: Scope (when referring to read visibility), inheritance
+
+**Principal**:
+The authenticated caller identity and preloaded authorization grants (`instance_role`, `team_roles`, `owned_projects`, `team_projects`, and `read_only` flag) evaluated by `AccessPolicy`. The single-user bootstrap token resolves to `BOOTSTRAP_ADMIN`.
+_Avoid_: Session, account (when referring to resolved grants)
 
 **Project Key**:
 The canonical identifier for a project in `project:<key>` **Scopes**, disambiguated across repositories that share a directory name and linked to one or more opaque repository identifiers.

@@ -1,0 +1,188 @@
+"""Pure principal and RBAC access policy for memd (zero I/O, no adapter)."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from types import MappingProxyType
+from typing import Literal
+
+from .errors import MemdError
+from .validation import check_scope
+
+INSTANCE_ROLES = ("admin", "member")
+TEAM_ROLES = ("owner", "editor", "viewer")
+_TEAM_WRITE_ROLES = frozenset(("owner", "editor"))
+
+
+@dataclass(frozen=True)
+class Principal:
+    """Authenticated caller identity and preloaded authorization grants."""
+
+    user_id: str | None
+    slug: str | None
+    instance_role: Literal["admin", "member"]
+    is_bootstrap: bool = False
+    read_only: bool = False
+    team_roles: Mapping[str, str] = field(default_factory=dict)
+    owned_projects: frozenset[str] = frozenset()
+    team_projects: Mapping[str, str] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if self.instance_role not in INSTANCE_ROLES:
+            raise MemdError(f"invalid instance_role: {self.instance_role!r}")
+        if self.slug is not None:
+            if not isinstance(self.slug, str):
+                raise MemdError("principal slug must be a string or None")
+            check_scope(f"user:{self.slug}")
+        for team_slug, role in self.team_roles.items():
+            if not isinstance(team_slug, str):
+                raise MemdError("team slug must be a string")
+            check_scope(f"team:{team_slug}")
+            if role not in TEAM_ROLES:
+                raise MemdError(f"invalid team role {role!r} for team {team_slug!r}")
+        if not isinstance(self.team_roles, MappingProxyType):
+            object.__setattr__(self, "team_roles", MappingProxyType(dict(self.team_roles)))
+        if not isinstance(self.owned_projects, frozenset):
+            object.__setattr__(self, "owned_projects", frozenset(self.owned_projects))
+        if not isinstance(self.team_projects, MappingProxyType):
+            object.__setattr__(self, "team_projects", MappingProxyType(dict(self.team_projects)))
+
+
+BOOTSTRAP_ADMIN = Principal(
+    user_id=None,
+    slug=None,
+    instance_role="admin",
+    is_bootstrap=True,
+    read_only=False,
+)
+
+
+def parse_scope(scope: str) -> tuple[str, str | None]:
+    """Validate and split a scope into ``(kind, value)``."""
+    check_scope(scope)
+    if scope == "global":
+        return ("global", None)
+    kind, value = scope.split(":", 1)
+    return (kind, value)
+
+
+class AccessPolicy:
+    """Single source of truth for multi-user and team authorization rules."""
+
+    def __init__(self, principal: Principal) -> None:
+        self.principal = principal
+
+    @property
+    def is_admin(self) -> bool:
+        return self.principal.instance_role == "admin"
+
+    def require_admin(self, action: str = "perform this action") -> None:
+        if not self.is_admin:
+            raise MemdError(f"forbidden: admin privileges required to {action}")
+
+    def can_read(self, scope: str) -> bool:
+        kind, value = parse_scope(scope)
+        if kind == "global":
+            return True
+        if kind == "user":
+            # Strictly private: even admin (including BOOTSTRAP_ADMIN) cannot read user:<other>.
+            return self.principal.slug is not None and value == self.principal.slug
+        if kind == "team":
+            assert value is not None
+            return self.is_admin or value in self.principal.team_roles
+        # kind == "project"
+        assert value is not None
+        if value in self.principal.owned_projects:
+            return True
+        team_slug = self.principal.team_projects.get(value)
+        if team_slug is not None and team_slug in self.principal.team_roles:
+            return True
+        return self.is_admin
+
+    def require_read(self, scope: str) -> str:
+        check_scope(scope)
+        if not self.can_read(scope):
+            raise MemdError(f"forbidden: no read access to scope {scope!r}")
+        return scope
+
+    def can_write(self, scope: str) -> bool:
+        kind, value = parse_scope(scope)
+        if self.principal.read_only:
+            return False
+        if kind == "global":
+            return self.is_admin
+        if kind == "user":
+            # Strictly private: even admin (including BOOTSTRAP_ADMIN) cannot write user:<other>.
+            return self.principal.slug is not None and value == self.principal.slug
+        if kind == "team":
+            assert value is not None
+            if self.is_admin:
+                return True
+            return self.principal.team_roles.get(value) in _TEAM_WRITE_ROLES
+        # kind == "project"
+        assert value is not None
+        if value in self.principal.owned_projects:
+            return True
+        team_slug = self.principal.team_projects.get(value)
+        if team_slug is not None and self.principal.team_roles.get(team_slug) in _TEAM_WRITE_ROLES:
+            return True
+        return self.is_admin
+
+    def require_write(self, scope: str) -> str:
+        check_scope(scope)
+        if self.principal.read_only:
+            raise MemdError("forbidden: read-only token cannot write")
+        if not self.can_write(scope):
+            raise MemdError(f"forbidden: no write access to scope {scope!r}")
+        return scope
+
+    def require_move(self, src_scope: str, dst_scope: str) -> None:
+        self.require_write(src_scope)
+        self.require_write(dst_scope)
+
+    def visible_scopes(self, requested: str | None) -> frozenset[str] | None:
+        """Return allowed scopes for a query.
+
+        Returns ``frozenset({requested})`` if an explicit scope is permitted (raises ``MemdError``
+        otherwise). When ``requested`` is ``None``:
+        - For ``member`` principals, returns the finite set of authorized scopes.
+        - For ``admin`` principals, returns ``None`` (caller must still exclude ``user:<other>``
+          at the store boundary so strict personal-scope privacy holds).
+        """
+        if requested is not None:
+            self.require_read(requested)
+            return frozenset({requested})
+        if self.is_admin:
+            return None
+        scopes: set[str] = {"global"}
+        if self.principal.slug is not None:
+            scopes.add(f"user:{self.principal.slug}")
+        for team_slug in self.principal.team_roles:
+            scopes.add(f"team:{team_slug}")
+        for project_key in self.principal.owned_projects:
+            scopes.add(f"project:{project_key}")
+        for project_key, team_slug in self.principal.team_projects.items():
+            if team_slug in self.principal.team_roles:
+                scopes.add(f"project:{project_key}")
+        return frozenset(scopes)
+
+    def link_scopes(self, source_scope: str) -> tuple[str, ...]:
+        """Scope Visibility order for Memory Links and Supersession from ``source_scope``.
+
+        Callers are responsible for authorizing ``source_scope`` first and populating
+        ``team_projects`` on admin principals when team-owned project link resolution is needed.
+        """
+        kind, value = parse_scope(source_scope)
+        if kind == "global":
+            return ("global",)
+        if kind == "user":
+            return (source_scope, "global")
+        if kind == "team":
+            return (source_scope, "global")
+        # kind == "project"
+        assert value is not None
+        team_slug = self.principal.team_projects.get(value)
+        if team_slug is not None and (self.is_admin or team_slug in self.principal.team_roles):
+            return (source_scope, f"team:{team_slug}", "global")
+        return (source_scope, "global")

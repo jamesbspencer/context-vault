@@ -34,8 +34,40 @@ def test_tag_filter_modes():
 def test_scope_uuid_clamp_bool():
     assert validation.check_scope("global") == "global"
     assert validation.check_scope("project:my-repo_1.0") == "project:my-repo_1.0"
-    with pytest.raises(MemdError, match="scope must be"):
-        validation.check_scope("bad scope")
+    assert validation.check_scope("user:alice") == "user:alice"
+    assert validation.check_scope("user:alice-1") == "user:alice-1"
+    assert validation.check_scope("user:a") == "user:a"
+    assert validation.check_scope("user:0a") == "user:0a"
+    assert validation.check_scope(f"user:{'a' * 64}") == f"user:{'a' * 64}"
+    assert validation.check_scope("team:platform-eng") == "team:platform-eng"
+    assert validation.check_scope("team:a") == "team:a"
+    assert validation.check_scope("team:1st") == "team:1st"
+    assert validation.check_scope(f"team:{'t' * 64}") == f"team:{'t' * 64}"
+    for bad in (
+        "",
+        None,
+        123,
+        "bad scope",
+        "global\n",
+        "user:alice\n",
+        "team:core\n",
+        "project:app\n",
+        "user:alice ",
+        " team:core",
+        "user:",
+        "user:Alice",
+        "user:-alice",
+        "user:alice_1",
+        f"user:{'a' * 65}",
+        "team:",
+        "team:Team",
+        "team:-team",
+        "team:team.one",
+        f"team:{'t' * 65}",
+        "org:acme",
+    ):
+        with pytest.raises(MemdError, match="scope must be"):
+            validation.check_scope(bad)  # type: ignore[arg-type]
 
     uid = validation.check_uuid("12345678-1234-5678-1234-567812345678")
     assert uid == "12345678-1234-5678-1234-567812345678"
