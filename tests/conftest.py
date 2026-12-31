@@ -27,9 +27,14 @@ def _install_missing_stubs(
     if not missing:
         return False
 
-    for name in ("numpy", "httpx"):
-        if name in missing:
-            monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    if "httpx" in missing:
+        monkeypatch.setitem(sys.modules, "httpx", types.ModuleType("httpx"))
+
+    if "numpy" in missing:
+        np_mod = types.ModuleType("numpy")
+        np_mod.float32 = float
+        np_mod.asarray = lambda v, dtype=None: list(v)
+        monkeypatch.setitem(sys.modules, "numpy", np_mod)
 
     if "anyio" in missing:
         anyio_mod = types.ModuleType("anyio")
