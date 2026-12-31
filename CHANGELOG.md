@@ -4,6 +4,13 @@ Notable changes to `memd` (`context-vault`).
 
 ## Unreleased
 
+- **Repository & git-history ingestion (`memd/repo_ingest.py`, `memd/service.py`, `memd/server.py`, docs)** (`feature/repo-ingestion`):
+  - Added `memd_ingest_repo` MCP tool and `ingest_repo` RPC op operating strictly inside `MEMD_DOCS_DIR` (`/docs:ro`) with `local_docs` containment and `O_NOFOLLOW | O_NONBLOCK` reads.
+  - Prioritizes high-signal docs (`README`, `AGENTS`, `GLOSSARY`, ADRs, `docs/*`), excludes dotfiles/dotdirs, symlinks, binaries, lockfiles, secret-like filenames, and `.gitignore` entries (`git ls-files` with root `.gitignore` fallback), and optionally includes common source/config extensions (`include_code=true`).
+  - Extracts privacy-safe git history summaries (`repo://<repo>/git-history`, no author emails, safe argv with `core.fsmonitor=false` / `core.hooksPath=/dev/null` / `--no-textconv` / `--no-ext-diff`) and degrades gracefully via `history_warning` when `git` is unavailable or the directory is not a git repo.
+  - Content flows through `Memd._index_document` (`guard.redact`, content-hash incremental refresh, `ingest.wrap_untrusted`).
+  - Added unit tests in `tests/test_repo_ingest.py` and updated `tests/test_documents.py` and `tests/test_mcp_annotations.py` (17 MCP tools).
+
 - **Retrieval quality: `explain=true` score breakdown and optional offline ONNX reranker (`memd/`, `Dockerfile`, docs)** (`feature/retrieval-quality`):
   - Added `explain: bool = False` to `memd_search`, `Memd.search`, and RPC `search`, backed by shared `search.boost_detail(...)` and `search.build_explain(...)` (`source`, `vec_rank`, `fts_rank`, `rrf`, `similarity`, `sim_term`, `boost_factor`, `boosts`, `fused_score`, plus `pre_rerank_rank`/`rerank_score` when reranked).
   - Added optional `memd/rerank.py` (`MEMD_RERANKER` default off, `MEMD_RERANKER_MODEL`, `MEMD_RERANKER_TOP_K` validated `1..100`) with `OnnxReranker` (batched, lock-bounded, telemetry disabled, clear offline error), `FakeReranker`, query/passage truncation, non-finite score rejection, and optional `Dockerfile` `ARG MEMD_RERANKER_MODEL`.

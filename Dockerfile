@@ -28,6 +28,9 @@ FROM ${PYTHON_IMAGE}
 ARG MEMD_MODEL
 LABEL org.opencontainers.image.title=memd \
       org.opencontainers.image.description="Local-only memory service for AI coding assistants"
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends git \
+ && rm -rf /var/lib/apt/lists/*
 COPY --from=build /venv /venv
 COPY --from=build /models /models
 COPY --from=build /app /app
