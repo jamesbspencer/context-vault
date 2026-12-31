@@ -71,11 +71,11 @@ def hash_parts(*parts: str) -> str:
     return hashlib.sha256("\x1f".join(parts).encode()).hexdigest()
 
 
-def check_uuid(value: str) -> str:
+def check_uuid(value: str, label: str = "document id") -> str:
     try:
         return str(uuid.UUID(str(value)))
     except ValueError:
-        raise MemdError(f"not a document id: {str(value)[:80]!r}") from None
+        raise MemdError(f"not a {label}: {str(value)[:80]!r}") from None
 
 
 def clamp_int(value: Any, name: str, lo: int, hi: int | None = None) -> int:

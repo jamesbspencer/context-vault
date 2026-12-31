@@ -4,6 +4,11 @@ Notable changes to `memd` (`context-vault`).
 
 ## Unreleased
 
+- **Store seam extensions for users, teams, tokens, and project ownership (`memd/store.py`, `memd/policy.py`, `memd/validation.py`, `tests/fake_store.py`)** (#51, part of #49):
+  - Extended `MemdStore`, `PostgresStore`, and `FakeMemoryStore` (no separate `AuthStore` seam) with `create_user`, `list_users`, `get_user`, `deactivate_user` (atomically revokes active tokens), `create_team`, `list_teams`, `add_team_member`, `remove_team_member`, `issue_token` (SHA-256 hash + 12-char prefix only, raw token returned once, `FOR SHARE` user check), `lookup_token` (fails fast on non-`memd_` tokens/surrogates, bumps `last_used_at`, loads preloaded grants), `list_tokens`, `revoke_token`, and `assign_project_owner` against `project_owners`.
+  - Added shared pure token & validation helpers in `memd/policy.py` (`generate_token`, `hash_token`, `check_entity_slug`, `check_role`, `check_display_text`, `check_expires_at`, `is_uuid`), optional `label` on `validation.check_uuid`, and `::text` UUID casts in new `PostgresStore` queries for `str` parity with `FakeMemoryStore` and `Principal`.
+  - Added SQL/parameter and round-trip parity unit tests in `tests/test_store.py`.
+
 - **Multi-user schema, scope validation, and pure `AccessPolicy` (`memd/migrations/010_multi_user.sql`, `memd/validation.py`, `memd/policy.py`)** (#50, part of #49):
   - Added additive migration `010_multi_user.sql` creating `users`, `teams`, `team_members`, `api_tokens` (with `token_hash` hex CHECK and `token_prefix` length cap), and normalized `project_owners` (keyed by canonical project `key` to prevent split-brain ownership across `project_keys` aliases), expanding `scope` CHECK constraints on `memories` and `documents` for `user:<slug>` and `team:<slug>`, and adding nullable `created_by`/`updated_by` and `inbox`/`session_injections` `user_id` columns (`ON DELETE RESTRICT` on `inbox`/`session_injections`).
   - Updated `memd/validation.py` `_SCOPE` to accept `user:<slug>` and `team:<slug>` with `\A...\Z` + `fullmatch` and `isinstance(scope, str)` guards (rejecting trailing newlines and non-strings).

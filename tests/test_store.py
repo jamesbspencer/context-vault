@@ -30,9 +30,10 @@ def _load_store_module(monkeypatch: pytest.MonkeyPatch):
 
 
 class _FakeResult:
-    def __init__(self, row: Any = None, rows: list[Any] | None = None):
+    def __init__(self, row: Any = None, rows: list[Any] | None = None, rowcount: int = 1):
         self._row = row
         self._rows = rows or []
+        self.rowcount = rowcount
 
     async def fetchone(self):
         return self._row
@@ -477,3 +478,275 @@ def test_postgres_store_hybrid_search_filters_dedup_and_access_count(monkeypatch
     )
     assert filtered == []
     assert not any(s.startswith("UPDATE memories SET access_count") for s, _ in conn2.executed)
+
+
+def test_postgres_store_users_teams_tokens_and_project_owners(monkeypatch: pytest.MonkeyPatch):
+    store_mod, unique_violation = _load_store_module(monkeypatch)
+    now = datetime(2026, 12, 31, 12, 0, tzinfo=timezone.utc)
+    uid = "11111111-1111-1111-1111-111111111111"
+    tid = "22222222-2222-2222-2222-222222222222"
+    tok_id = "33333333-3333-3333-3333-333333333333"
+
+    # Users: create, duplicate UniqueViolation, list, get (slug/uuid), deactivate (revokes tokens)
+    def user_handler(sql: str, params: Any):
+        if sql.startswith("INSERT INTO users"):
+            if params[0] == "dup":
+                raise unique_violation("duplicate")
+            return _FakeResult(row={"id": uid, "slug": params[0], "display_name": params[1], "role": params[2], "active": True, "created_at": now})
+        if sql.startswith("SELECT id::text AS id, slug, display_name, role, active, created_at FROM users"):
+            if "WHERE active = true" in sql or "ORDER BY slug" in sql:
+                return _FakeResult(rows=[{"id": uid, "slug": "alice", "display_name": "Alice", "role": "member", "active": True, "created_at": now}])
+            return _FakeResult(row={"id": uid, "slug": "alice", "display_name": "Alice", "role": "member", "active": True, "created_at": now})
+        if sql.startswith("UPDATE users SET active = false"):
+            return _FakeResult(row={"id": uid, "slug": "alice", "display_name": "Alice", "role": "member", "active": False, "created_at": now})
+        if sql.startswith("UPDATE api_tokens SET revoked_at = now() WHERE user_id = %s::uuid"):
+            return _FakeResult(rowcount=1)
+        raise AssertionError(f"unexpected SQL: {sql}")
+
+    uconn = _FakeConn(user_handler)
+    store = store_mod.PostgresStore(_FakePool(uconn))
+    created = asyncio.run(store.create_user(slug="alice", display_name="Alice", role="member"))
+    assert created["slug"] == "alice"
+    with pytest.raises(MemdError, match="already exists"):
+        asyncio.run(store.create_user(slug="dup"))
+    with pytest.raises(MemdError, match="control characters"):
+        asyncio.run(store.create_user(slug="alice", display_name="bad\nname"))
+    assert len(asyncio.run(store.list_users(include_inactive=False))) == 1
+    assert any("WHERE active = true" in s for s, _ in uconn.executed)
+    assert asyncio.run(store.get_user("alice"))["id"] == uid
+    assert asyncio.run(store.get_user(uid))["slug"] == "alice"
+    assert any("WHERE id = %s::uuid" in s for s, _ in uconn.executed)
+    assert asyncio.run(store.deactivate_user("alice"))["active"] is False
+    assert any("UPDATE api_tokens SET revoked_at = now() WHERE user_id = %s::uuid" in s for s, _ in uconn.executed)
+
+    # Teams & memberships
+    def team_handler(sql: str, params: Any):
+        if sql.startswith("INSERT INTO teams"):
+            if params[0] == "dup":
+                raise unique_violation("duplicate")
+            return _FakeResult(row={"id": tid, "slug": params[0], "display_name": params[1], "created_at": now})
+        if sql.startswith("SELECT id::text AS id, slug, display_name, created_at FROM teams"):
+            return _FakeResult(rows=[{"id": tid, "slug": "core", "display_name": "Core", "created_at": now}])
+        if sql.startswith("SELECT id::text AS id FROM teams"):
+            return _FakeResult(row={"id": tid})
+        if sql.startswith("SELECT id::text AS id, active FROM users"):
+            return _FakeResult(row={"id": uid, "active": True})
+        if sql.startswith("SELECT id::text AS id FROM users"):
+            return _FakeResult(row={"id": uid})
+        if sql.startswith("INSERT INTO team_members"):
+            return _FakeResult()
+        if sql.startswith("DELETE FROM team_members"):
+            return _FakeResult(rowcount=1)
+        raise AssertionError(f"unexpected SQL: {sql}")
+
+    tconn = _FakeConn(team_handler)
+    tstore = store_mod.PostgresStore(_FakePool(tconn))
+    assert asyncio.run(tstore.create_team(slug="core", display_name="Core"))["slug"] == "core"
+    with pytest.raises(MemdError, match="already exists"):
+        asyncio.run(tstore.create_team(slug="dup"))
+    assert asyncio.run(tstore.list_teams())[0]["slug"] == "core"
+    member = asyncio.run(tstore.add_team_member(team_slug="core", user_slug="alice", role="editor"))
+    assert member["role"] == "editor"
+    assert any("ON CONFLICT (team_id, user_id) DO UPDATE SET role" in s for s, _ in tconn.executed)
+    assert asyncio.run(tstore.remove_team_member(team_slug="core", user_slug="alice")) is True
+
+    # Tokens: issue stores hash & prefix (never raw), lookup updates last_used_at and loads grants
+    lookup_role = {"role": "member"}
+
+    def tok_handler(sql: str, params: Any):
+        if sql.startswith("SELECT id::text AS id, active FROM users"):
+            return _FakeResult(row={"id": uid, "active": params[0] != "inactive"})
+        if sql.startswith("INSERT INTO api_tokens"):
+            return _FakeResult(
+                row={
+                    "id": tok_id,
+                    "user_id": params[0],
+                    "token_prefix": params[2],
+                    "label": params[3],
+                    "read_only": params[4],
+                    "expires_at": params[5],
+                    "revoked_at": None,
+                    "last_used_at": None,
+                    "created_at": now,
+                }
+            )
+        if sql.startswith("UPDATE api_tokens t SET last_used_at = now()"):
+            return _FakeResult(
+                row={
+                    "token_id": tok_id,
+                    "user_id": uid,
+                    "slug": "alice",
+                    "display_name": "Alice",
+                    "instance_role": lookup_role["role"],
+                    "read_only": True,
+                    "token_prefix": "memd_1234567",
+                    "label": "ci",
+                    "expires_at": None,
+                    "last_used_at": now,
+                }
+            )
+        if "FROM team_members m JOIN teams tm" in sql:
+            return _FakeResult(rows=[{"team_slug": "core", "role": "viewer"}])
+        if "SELECT key FROM project_owners WHERE owner_user_id = %s::uuid" in sql:
+            return _FakeResult(rows=[{"key": "solo"}])
+        if "FROM project_owners po JOIN teams tm" in sql:
+            return _FakeResult(rows=[{"key": "shared", "team_slug": "core"}])
+        if sql.startswith("SELECT t.id::text AS id, t.user_id::text AS user_id"):
+            return _FakeResult(rows=[{"id": tok_id, "user_id": uid, "user_slug": "alice", "token_prefix": "memd_1234567"}])
+        if sql.startswith("UPDATE api_tokens") and "SET revoked_at = now()" in sql:
+            return _FakeResult(rowcount=1)
+        raise AssertionError(f"unexpected SQL: {sql}")
+
+    tok_conn = _FakeConn(tok_handler)
+    tok_store = store_mod.PostgresStore(_FakePool(tok_conn))
+    raw, meta = asyncio.run(tok_store.issue_token(user_slug="alice", label="ci", read_only=True))
+    assert raw.startswith("memd_")
+    assert meta["token_prefix"] == raw[:12]
+    assert "token_hash" not in meta
+    insert_params = next(p for s, p in tok_conn.executed if s.startswith("INSERT INTO api_tokens"))
+    assert raw not in insert_params
+    assert insert_params[1] == store_mod.hash_token(raw)
+    assert any("FOR SHARE" in s for s, _ in tok_conn.executed if "SELECT id::text AS id, active FROM users" in s)
+
+    with pytest.raises(MemdError, match="inactive"):
+        asyncio.run(tok_store.issue_token(user_slug="inactive"))
+    with pytest.raises(MemdError, match="timezone-aware"):
+        asyncio.run(tok_store.issue_token(user_slug="alice", expires_at=datetime(2027, 1, 1)))
+
+    # Non-memd_ token & lone surrogate fail fast without DB query
+    before = len(tok_conn.executed)
+    assert asyncio.run(tok_store.lookup_token("not-a-memd-token")) is None
+    assert asyncio.run(tok_store.lookup_token("memd_\ud800")) is None
+    assert len(tok_conn.executed) == before
+
+    found = asyncio.run(tok_store.lookup_token(raw))
+    assert found is not None
+    assert found["team_roles"] == {"core": "viewer"}
+    assert found["owned_projects"] == frozenset({"solo"})
+    assert found["team_projects"] == {"shared": "core"}
+    assert "token_hash" not in found
+    lookup_sql, lookup_params = next((s, p) for s, p in tok_conn.executed if "SET last_used_at = now()" in s)
+    assert "u.active = true" in lookup_sql
+    assert "t.revoked_at IS NULL" in lookup_sql
+    assert "t.expires_at IS NULL OR t.expires_at > now()" in lookup_sql
+    assert lookup_params == (store_mod.hash_token(raw),)
+
+    # Admin lookup_token loads all team-owned projects (without JOIN team_members)
+    lookup_role["role"] = "admin"
+    admin_found = asyncio.run(tok_store.lookup_token(raw))
+    assert admin_found is not None and admin_found["team_projects"] == {"shared": "core"}
+    assert any(
+        s == "SELECT po.key, tm.slug AS team_slug FROM project_owners po JOIN teams tm ON tm.id = po.team_id"
+        for s, _ in tok_conn.executed
+    )
+
+    listed = asyncio.run(tok_store.list_tokens(user_slug="alice"))
+    assert len(listed) == 1 and "token_hash" not in listed[0]
+    assert len(asyncio.run(tok_store.list_tokens(include_revoked=True))) == 1
+    assert asyncio.run(tok_store.revoke_token(tok_id, user_slug="alice")) is True
+    assert asyncio.run(tok_store.revoke_token(tok_id)) is True
+    with pytest.raises(MemdError, match="token id"):
+        asyncio.run(tok_store.revoke_token("not-a-uuid"))
+
+    # Project owners: assign user, assign team, reject both, clear
+    def po_handler(sql: str, params: Any):
+        if sql.startswith("SELECT id::text AS id, active FROM users"):
+            return _FakeResult(row={"id": uid, "active": True})
+        if sql.startswith("SELECT id::text AS id FROM teams"):
+            return _FakeResult(row={"id": tid})
+        if sql.startswith("INSERT INTO project_owners") or sql.startswith("DELETE FROM project_owners"):
+            return _FakeResult(rowcount=1)
+        raise AssertionError(f"unexpected SQL: {sql}")
+
+    po_conn = _FakeConn(po_handler)
+    po_store = store_mod.PostgresStore(_FakePool(po_conn))
+    with pytest.raises(MemdError, match="at most one"):
+        asyncio.run(po_store.assign_project_owner(project_key="app", owner_user_slug="alice", team_slug="core"))
+    assert asyncio.run(po_store.assign_project_owner(project_key="app", owner_user_slug="alice"))["owner_user_slug"] == "alice"
+    assert asyncio.run(po_store.assign_project_owner(project_key="app", team_slug="core"))["team_slug"] == "core"
+    assert asyncio.run(po_store.assign_project_owner(project_key="app")) == {
+        "project_key": "app",
+        "owner_user_slug": None,
+        "team_slug": None,
+    }
+    assert any(s.startswith("DELETE FROM project_owners WHERE key = %s") for s, _ in po_conn.executed)
+
+
+def test_fake_store_multi_user_round_trip():
+    from datetime import timedelta
+    from tests.fake_store import FakeMemoryStore
+
+    store = FakeMemoryStore()
+    alice = asyncio.run(store.create_user(slug="alice", display_name="Alice", role="member"))
+    asyncio.run(store.create_user(slug="bob", display_name="Bob", role="admin"))
+    with pytest.raises(MemdError, match="already exists"):
+        asyncio.run(store.create_user(slug="alice"))
+    with pytest.raises(MemdError, match="must be a string"):
+        asyncio.run(store.create_user(slug=123))  # type: ignore[arg-type]
+    with pytest.raises(MemdError, match="scope must be"):
+        asyncio.run(store.get_user("INVALID!"))
+    assert asyncio.run(store.get_user(alice["id"].upper()))["slug"] == "alice"
+
+    asyncio.run(store.create_team(slug="core", display_name="Core"))
+    with pytest.raises(MemdError, match="already exists"):
+        asyncio.run(store.create_team(slug="core"))
+    asyncio.run(store.add_team_member(team_slug="core", user_slug="alice", role="editor"))
+    asyncio.run(store.assign_project_owner(project_key="solo", owner_user_slug="alice"))
+    asyncio.run(store.assign_project_owner(project_key="shared", team_slug="core"))
+
+    raw, meta = asyncio.run(store.issue_token(user_slug="alice", label="dev"))
+    assert raw.startswith("memd_")
+    assert meta["token_prefix"] == raw[:12]
+    assert "token_hash" not in meta
+
+    with pytest.raises(MemdError, match="timezone-aware"):
+        asyncio.run(store.issue_token(user_slug="alice", expires_at=datetime(2027, 1, 1)))
+
+    # Non-memd_ token & lone surrogate return None
+    assert asyncio.run(store.lookup_token("bad")) is None
+    assert asyncio.run(store.lookup_token("memd_\ud800")) is None
+
+    found = asyncio.run(store.lookup_token(raw))
+    assert found is not None
+    assert found["user_id"] == alice["id"]
+    assert found["team_roles"] == {"core": "editor"}
+    assert found["owned_projects"] == frozenset({"solo"})
+    assert found["team_projects"] == {"shared": "core"}
+    assert found["last_used_at"] is not None
+
+    # Admin token loads team_projects across all teams even without membership
+    bob_raw, _ = asyncio.run(store.issue_token(user_slug="bob", label="admin"))
+    bob_found = asyncio.run(store.lookup_token(bob_raw))
+    assert bob_found is not None and bob_found["team_projects"] == {"shared": "core"}
+
+    # Expired token rejected
+    past = datetime.now(timezone.utc) - timedelta(seconds=5)
+    exp_raw, _ = asyncio.run(store.issue_token(user_slug="alice", expires_at=past))
+    assert asyncio.run(store.lookup_token(exp_raw)) is None
+
+    # Scoped revoke cannot revoke another user's token
+    assert asyncio.run(store.revoke_token(meta["id"], user_slug="bob")) is False
+    assert asyncio.run(store.revoke_token(meta["id"], user_slug="alice")) is True
+    assert asyncio.run(store.lookup_token(raw)) is None
+    assert len(asyncio.run(store.list_tokens(user_slug="alice", include_revoked=False))) == 1
+    assert len(asyncio.run(store.list_tokens(user_slug="alice", include_revoked=True))) == 2
+
+    # Deactivating user invalidates & revokes remaining active tokens
+    tok2, _ = asyncio.run(store.issue_token(user_slug="alice"))
+    assert asyncio.run(store.lookup_token(tok2)) is not None
+    asyncio.run(store.deactivate_user("alice"))
+    assert asyncio.run(store.lookup_token(tok2)) is None
+    assert asyncio.run(store.list_tokens(user_slug="alice", include_revoked=False)) == []
+    assert len(asyncio.run(store.list_users(include_inactive=False))) == 1
+    with pytest.raises(MemdError, match="inactive"):
+        asyncio.run(store.issue_token(user_slug="alice"))
+    with pytest.raises(MemdError, match="inactive"):
+        asyncio.run(store.add_team_member(team_slug="core", user_slug="alice", role="owner"))
+    with pytest.raises(MemdError, match="inactive"):
+        asyncio.run(store.assign_project_owner(project_key="other", owner_user_slug="alice"))
+
+    # Remove membership & clear owner
+    assert asyncio.run(store.remove_team_member(team_slug="core", user_slug="alice")) is True
+    assert asyncio.run(store.remove_team_member(team_slug="core", user_slug="alice")) is False
+    cleared = asyncio.run(store.assign_project_owner(project_key="solo"))
+    assert cleared == {"project_key": "solo", "owner_user_slug": None, "team_slug": None}

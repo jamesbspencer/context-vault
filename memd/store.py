@@ -1,4 +1,4 @@
-"""Internal storage seam for memd memory operations and its Postgres adapter."""
+"""Internal storage seam for memd (memories, hooks/inbox, documents, multi-user) and its Postgres adapter."""
 
 from __future__ import annotations
 
@@ -11,15 +11,38 @@ import psycopg
 from . import chunker, documents, dream, hooks_inbox
 from .errors import MemdError
 from .hooks_inbox import inbox_counts
+from .policy import (
+    INSTANCE_ROLES,
+    TEAM_ROLES,
+    TOKEN_PREFIX,
+    check_display_text,
+    check_entity_slug,
+    check_expires_at,
+    check_role,
+    generate_token,
+    hash_token,
+    is_uuid,
+)
 from .search import CANDIDATES, SIM_WEIGHT, Hit, boost, rrf, scope_filter, tsquery_from
 from .validation import (
     check_scope,
+    check_uuid,
     not_expired_sql,
     slugify,
     tag_filter,
 )
 from .validation import hash_parts as _hash
 from .validation import iso as _iso
+
+
+def _user_where(slug_or_id: str) -> tuple[str, str]:
+    """Resolve a user identifier to ``(sql_predicate, validated_value)``."""
+    if not isinstance(slug_or_id, str) or not slug_or_id:
+        raise MemdError("user identifier must be a non-empty string")
+    if is_uuid(slug_or_id):
+        return "id = %s::uuid", slug_or_id
+    return "slug = %s", check_entity_slug("user", slug_or_id)
+
 
 MEMORY_COLS = (
     "id, name, scope, type::text AS type, description, body, status::text AS status, source, tags, "
@@ -261,7 +284,64 @@ class DocumentStore(Protocol):
 
 
 class MemdStore(MemoryStore, HooksInboxStore, DocumentStore, Protocol):
-    """Combined persistence seam covering memories, hooks/inbox, and documents."""
+    """Combined persistence seam covering memories, hooks/inbox, documents, and multi-user entities."""
+
+    # ── users, teams, tokens & project ownership ───────────────────────────
+
+    async def create_user(
+        self, *, slug: str, display_name: str = "", role: str = "member"
+    ) -> dict[str, Any]: ...
+
+    async def list_users(self, *, include_inactive: bool = True) -> list[dict[str, Any]]: ...
+
+    async def get_user(self, slug_or_id: str) -> dict[str, Any]: ...
+
+    async def deactivate_user(self, slug_or_id: str) -> dict[str, Any]: ...
+
+    async def create_team(self, *, slug: str, display_name: str = "") -> dict[str, Any]: ...
+
+    async def list_teams(self) -> list[dict[str, Any]]: ...
+
+    async def add_team_member(
+        self, *, team_slug: str, user_slug: str, role: str = "viewer"
+    ) -> dict[str, Any]: ...
+
+    async def remove_team_member(self, *, team_slug: str, user_slug: str) -> bool: ...
+
+    async def issue_token(
+        self,
+        *,
+        user_slug: str,
+        label: str = "",
+        read_only: bool = False,
+        expires_at: datetime | None = None,
+    ) -> tuple[str, dict[str, Any]]:
+        """Issue a new hashed token; raw token is returned once and never persisted."""
+        ...
+
+    async def lookup_token(self, raw_token: str) -> dict[str, Any] | None:
+        """Resolve an active, unrevoked, unexpired token, bumping ``last_used_at`` and loading grants."""
+        ...
+
+    async def list_tokens(
+        self, *, user_slug: str | None = None, include_revoked: bool = False
+    ) -> list[dict[str, Any]]:
+        """List token metadata (never hashes/raw tokens). ``user_slug=None`` is admin-only."""
+        ...
+
+    async def revoke_token(self, token_id: str, *, user_slug: str | None = None) -> bool:
+        """Revoke a live token; returns ``False`` if absent, revoked, or wrong owner. ``user_slug=None`` is admin-only."""
+        ...
+
+    async def assign_project_owner(
+        self,
+        *,
+        project_key: str,
+        owner_user_slug: str | None = None,
+        team_slug: str | None = None,
+    ) -> dict[str, Any]:
+        """Assign ``project_key`` to a user or team (rejects both); clears ownership when both are ``None``."""
+        ...
 
 
 class PostgresStore:
@@ -1240,3 +1320,333 @@ class PostgresStore:
                 )
                 subs = cur.rowcount
         return {"status": "archived", "document_id": document_id, "subpages_archived": subs}
+
+    # ── users, teams, tokens & project ownership ───────────────────────────
+
+    async def create_user(
+        self, *, slug: str, display_name: str = "", role: str = "member"
+    ) -> dict[str, Any]:
+        check_entity_slug("user", slug)
+        check_display_text(display_name, "display_name")
+        check_role(role, INSTANCE_ROLES, "role")
+        async with self.pool.connection() as conn, conn.transaction():
+            try:
+                row = await (
+                    await conn.execute(
+                        "INSERT INTO users (slug, display_name, role) VALUES (%s, %s, %s) "
+                        "RETURNING id::text AS id, slug, display_name, role, active, created_at",
+                        (slug, display_name, role),
+                    )
+                ).fetchone()
+            except psycopg.errors.UniqueViolation:
+                raise MemdError(f"user '{slug}' already exists") from None
+        return row
+
+    async def list_users(self, *, include_inactive: bool = True) -> list[dict[str, Any]]:
+        q = "SELECT id::text AS id, slug, display_name, role, active, created_at FROM users"
+        if not include_inactive:
+            q += " WHERE active = true"
+        q += " ORDER BY slug"
+        async with self.pool.connection() as conn:
+            return await (await conn.execute(q)).fetchall()
+
+    async def get_user(self, slug_or_id: str) -> dict[str, Any]:
+        col, val = _user_where(slug_or_id)
+        async with self.pool.connection() as conn:
+            row = await (
+                await conn.execute(
+                    f"SELECT id::text AS id, slug, display_name, role, active, created_at FROM users WHERE {col}",
+                    (val,),
+                )
+            ).fetchone()
+        if not row:
+            raise MemdError(f"user '{slug_or_id}' not found")
+        return row
+
+    async def deactivate_user(self, slug_or_id: str) -> dict[str, Any]:
+        col, val = _user_where(slug_or_id)
+        async with self.pool.connection() as conn, conn.transaction():
+            row = await (
+                await conn.execute(
+                    f"UPDATE users SET active = false WHERE {col} "
+                    "RETURNING id::text AS id, slug, display_name, role, active, created_at",
+                    (val,),
+                )
+            ).fetchone()
+            if not row:
+                raise MemdError(f"user '{slug_or_id}' not found")
+            # Revoke all live tokens atomically so reactivation never restores old credentials.
+            await conn.execute(
+                "UPDATE api_tokens SET revoked_at = now() WHERE user_id = %s::uuid AND revoked_at IS NULL",
+                (row["id"],),
+            )
+        return row
+
+    async def create_team(self, *, slug: str, display_name: str = "") -> dict[str, Any]:
+        check_entity_slug("team", slug)
+        check_display_text(display_name, "display_name")
+        async with self.pool.connection() as conn, conn.transaction():
+            try:
+                row = await (
+                    await conn.execute(
+                        "INSERT INTO teams (slug, display_name) VALUES (%s, %s) "
+                        "RETURNING id::text AS id, slug, display_name, created_at",
+                        (slug, display_name),
+                    )
+                ).fetchone()
+            except psycopg.errors.UniqueViolation:
+                raise MemdError(f"team '{slug}' already exists") from None
+        return row
+
+    async def list_teams(self) -> list[dict[str, Any]]:
+        async with self.pool.connection() as conn:
+            return await (
+                await conn.execute("SELECT id::text AS id, slug, display_name, created_at FROM teams ORDER BY slug")
+            ).fetchall()
+
+    async def add_team_member(
+        self, *, team_slug: str, user_slug: str, role: str = "viewer"
+    ) -> dict[str, Any]:
+        check_entity_slug("team", team_slug)
+        check_entity_slug("user", user_slug)
+        check_role(role, TEAM_ROLES, "team role")
+        async with self.pool.connection() as conn, conn.transaction():
+            team = await (
+                await conn.execute("SELECT id::text AS id FROM teams WHERE slug = %s", (team_slug,))
+            ).fetchone()
+            if not team:
+                raise MemdError(f"team '{team_slug}' not found")
+            user = await (
+                await conn.execute("SELECT id::text AS id, active FROM users WHERE slug = %s", (user_slug,))
+            ).fetchone()
+            if not user:
+                raise MemdError(f"user '{user_slug}' not found")
+            if not user["active"]:
+                raise MemdError(f"user '{user_slug}' is inactive")
+            await conn.execute(
+                "INSERT INTO team_members (team_id, user_id, role) VALUES (%s::uuid, %s::uuid, %s) "
+                "ON CONFLICT (team_id, user_id) DO UPDATE SET role = EXCLUDED.role",
+                (team["id"], user["id"], role),
+            )
+        return {
+            "team_id": team["id"],
+            "team_slug": team_slug,
+            "user_id": user["id"],
+            "user_slug": user_slug,
+            "role": role,
+        }
+
+    async def remove_team_member(self, *, team_slug: str, user_slug: str) -> bool:
+        check_entity_slug("team", team_slug)
+        check_entity_slug("user", user_slug)
+        async with self.pool.connection() as conn, conn.transaction():
+            team = await (
+                await conn.execute("SELECT id::text AS id FROM teams WHERE slug = %s", (team_slug,))
+            ).fetchone()
+            if not team:
+                raise MemdError(f"team '{team_slug}' not found")
+            user = await (
+                await conn.execute("SELECT id::text AS id FROM users WHERE slug = %s", (user_slug,))
+            ).fetchone()
+            if not user:
+                raise MemdError(f"user '{user_slug}' not found")
+            cur = await conn.execute(
+                "DELETE FROM team_members WHERE team_id = %s::uuid AND user_id = %s::uuid",
+                (team["id"], user["id"]),
+            )
+            return bool(cur.rowcount)
+
+    async def issue_token(
+        self,
+        *,
+        user_slug: str,
+        label: str = "",
+        read_only: bool = False,
+        expires_at: datetime | None = None,
+    ) -> tuple[str, dict[str, Any]]:
+        check_entity_slug("user", user_slug)
+        check_display_text(label, "label")
+        exp_utc = check_expires_at(expires_at)
+        raw_token, token_hash, token_prefix = generate_token()
+        async with self.pool.connection() as conn, conn.transaction():
+            user = await (
+                await conn.execute(
+                    "SELECT id::text AS id, active FROM users WHERE slug = %s FOR SHARE",
+                    (user_slug,),
+                )
+            ).fetchone()
+            if not user:
+                raise MemdError(f"user '{user_slug}' not found")
+            if not user["active"]:
+                raise MemdError(f"user '{user_slug}' is inactive")
+            row = await (
+                await conn.execute(
+                    "INSERT INTO api_tokens (user_id, token_hash, token_prefix, label, read_only, expires_at) "
+                    "VALUES (%s::uuid, %s, %s, %s, %s, %s) "
+                    "RETURNING id::text AS id, user_id::text AS user_id, token_prefix, label, read_only, "
+                    "expires_at, revoked_at, last_used_at, created_at",
+                    (user["id"], token_hash, token_prefix, label, bool(read_only), exp_utc),
+                )
+            ).fetchone()
+        meta = dict(row)
+        meta["user_slug"] = user_slug
+        return raw_token, meta
+
+    async def lookup_token(self, raw_token: str) -> dict[str, Any] | None:
+        if not isinstance(raw_token, str) or not raw_token.startswith(TOKEN_PREFIX):
+            return None
+        try:
+            digest = hash_token(raw_token)
+        except UnicodeEncodeError:
+            return None
+        async with self.pool.connection() as conn, conn.transaction():
+            row = await (
+                await conn.execute(
+                    "UPDATE api_tokens t SET last_used_at = now() "
+                    "FROM users u "
+                    "WHERE t.user_id = u.id "
+                    "  AND t.token_hash = %s "
+                    "  AND u.active = true "
+                    "  AND t.revoked_at IS NULL "
+                    "  AND (t.expires_at IS NULL OR t.expires_at > now()) "
+                    "RETURNING t.id::text AS token_id, u.id::text AS user_id, u.slug, u.display_name, "
+                    "  u.role AS instance_role, t.read_only, t.token_prefix, t.label, "
+                    "  t.expires_at, t.last_used_at",
+                    (digest,),
+                )
+            ).fetchone()
+            if not row:
+                return None
+            user_id = row["user_id"]
+            team_rows = await (
+                await conn.execute(
+                    "SELECT tm.slug AS team_slug, m.role "
+                    "FROM team_members m JOIN teams tm ON tm.id = m.team_id "
+                    "WHERE m.user_id = %s::uuid",
+                    (user_id,),
+                )
+            ).fetchall()
+            owned_rows = await (
+                await conn.execute(
+                    "SELECT key FROM project_owners WHERE owner_user_id = %s::uuid",
+                    (user_id,),
+                )
+            ).fetchall()
+            if row["instance_role"] == "admin":
+                tp_rows = await (
+                    await conn.execute(
+                        "SELECT po.key, tm.slug AS team_slug "
+                        "FROM project_owners po JOIN teams tm ON tm.id = po.team_id"
+                    )
+                ).fetchall()
+            else:
+                tp_rows = await (
+                    await conn.execute(
+                        "SELECT po.key, tm.slug AS team_slug "
+                        "FROM project_owners po "
+                        "JOIN teams tm ON tm.id = po.team_id "
+                        "JOIN team_members m ON m.team_id = po.team_id "
+                        "WHERE m.user_id = %s::uuid",
+                        (user_id,),
+                    )
+                ).fetchall()
+        out = dict(row)
+        out["team_roles"] = {r["team_slug"]: r["role"] for r in team_rows}
+        out["owned_projects"] = frozenset(r["key"] for r in owned_rows)
+        out["team_projects"] = {r["key"]: r["team_slug"] for r in tp_rows}
+        return out
+
+    async def list_tokens(
+        self, *, user_slug: str | None = None, include_revoked: bool = False
+    ) -> list[dict[str, Any]]:
+        conds: list[str] = []
+        args: list[Any] = []
+        if user_slug is not None:
+            check_entity_slug("user", user_slug)
+            conds.append("u.slug = %s")
+            args.append(user_slug)
+        if not include_revoked:
+            conds.append("t.revoked_at IS NULL")
+        where = f" WHERE {' AND '.join(conds)}" if conds else ""
+        async with self.pool.connection() as conn:
+            return await (
+                await conn.execute(
+                    "SELECT t.id::text AS id, t.user_id::text AS user_id, u.slug AS user_slug, "
+                    "t.token_prefix, t.label, t.read_only, t.expires_at, t.revoked_at, "
+                    "t.last_used_at, t.created_at "
+                    f"FROM api_tokens t JOIN users u ON u.id = t.user_id{where} "
+                    "ORDER BY t.created_at DESC",
+                    args,
+                )
+            ).fetchall()
+
+    async def revoke_token(self, token_id: str, *, user_slug: str | None = None) -> bool:
+        tid = check_uuid(token_id, "token id")
+        if user_slug is not None:
+            check_entity_slug("user", user_slug)
+        async with self.pool.connection() as conn, conn.transaction():
+            if user_slug is not None:
+                cur = await conn.execute(
+                    "UPDATE api_tokens t SET revoked_at = now() "
+                    "FROM users u "
+                    "WHERE t.id = %s::uuid AND t.user_id = u.id AND u.slug = %s AND t.revoked_at IS NULL",
+                    (tid, user_slug),
+                )
+            else:
+                cur = await conn.execute(
+                    "UPDATE api_tokens SET revoked_at = now() WHERE id = %s::uuid AND revoked_at IS NULL",
+                    (tid,),
+                )
+            return bool(cur.rowcount)
+
+    async def assign_project_owner(
+        self,
+        *,
+        project_key: str,
+        owner_user_slug: str | None = None,
+        team_slug: str | None = None,
+    ) -> dict[str, Any]:
+        check_entity_slug("project", project_key)
+        if owner_user_slug is not None and team_slug is not None:
+            raise MemdError("specify at most one of owner_user_slug or team_slug")
+        if owner_user_slug is not None:
+            check_entity_slug("user", owner_user_slug)
+        if team_slug is not None:
+            check_entity_slug("team", team_slug)
+        async with self.pool.connection() as conn, conn.transaction():
+            if owner_user_slug is None and team_slug is None:
+                await conn.execute("DELETE FROM project_owners WHERE key = %s", (project_key,))
+                return {"project_key": project_key, "owner_user_slug": None, "team_slug": None}
+            if owner_user_slug is not None:
+                user = await (
+                    await conn.execute(
+                        "SELECT id::text AS id, active FROM users WHERE slug = %s",
+                        (owner_user_slug,),
+                    )
+                ).fetchone()
+                if not user:
+                    raise MemdError(f"user '{owner_user_slug}' not found")
+                if not user["active"]:
+                    raise MemdError(f"user '{owner_user_slug}' is inactive")
+                await conn.execute(
+                    "INSERT INTO project_owners (key, owner_user_id, team_id) VALUES (%s, %s::uuid, NULL) "
+                    "ON CONFLICT (key) DO UPDATE SET owner_user_id = EXCLUDED.owner_user_id, team_id = NULL",
+                    (project_key, user["id"]),
+                )
+                return {
+                    "project_key": project_key,
+                    "owner_user_slug": owner_user_slug,
+                    "team_slug": None,
+                }
+            assert team_slug is not None
+            team = await (
+                await conn.execute("SELECT id::text AS id FROM teams WHERE slug = %s", (team_slug,))
+            ).fetchone()
+            if not team:
+                raise MemdError(f"team '{team_slug}' not found")
+            await conn.execute(
+                "INSERT INTO project_owners (key, owner_user_id, team_id) VALUES (%s, NULL, %s::uuid) "
+                "ON CONFLICT (key) DO UPDATE SET owner_user_id = NULL, team_id = EXCLUDED.team_id",
+                (project_key, team["id"]),
+            )
+            return {"project_key": project_key, "owner_user_slug": None, "team_slug": team_slug}

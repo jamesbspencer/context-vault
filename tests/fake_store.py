@@ -4,11 +4,24 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from typing import Any
+import uuid
 
 from memd import chunker, dream
 from memd.errors import MemdError
+from memd.policy import (
+    INSTANCE_ROLES,
+    TEAM_ROLES,
+    TOKEN_PREFIX,
+    check_display_text,
+    check_entity_slug,
+    check_expires_at,
+    check_role,
+    generate_token,
+    hash_token,
+    is_uuid,
+)
 from memd.search import Hit
-from memd.validation import TAG_MODES, check_scope, iso, normalize_tags, slugify
+from memd.validation import TAG_MODES, check_scope, check_uuid, iso, normalize_tags, slugify
 
 
 def _copy_row(row: dict[str, Any]) -> dict[str, Any]:
@@ -25,6 +38,11 @@ class FakeMemoryStore:
         self.history: list[dict[str, Any]] = []
         self.links: set[tuple[str, str]] = set()
         self.chunks: dict[str, list[tuple[chunker.Chunk, Any]]] = {}
+        self.users: dict[str, dict[str, Any]] = {}
+        self.teams: dict[str, dict[str, Any]] = {}
+        self.team_members: dict[tuple[str, str], str] = {}
+        self.tokens: dict[str, dict[str, Any]] = {}
+        self.project_owners: dict[str, tuple[str | None, str | None]] = {}
         self._next_id = 1
         self._next_hist = 1
         self._now = datetime(2026, 12, 29, 0, 0, tzinfo=timezone.utc)
@@ -494,3 +512,247 @@ class FakeMemoryStore:
                 self.rows[h.id]["access_count"] += 1
                 self.rows[h.id]["last_accessed_at"] = self._tick()
         return hits
+
+    # ── users, teams, tokens & project ownership ───────────────────────────
+
+    def _find_user(self, slug_or_id: str) -> dict[str, Any]:
+        if not isinstance(slug_or_id, str) or not slug_or_id:
+            raise MemdError("user identifier must be a non-empty string")
+        if is_uuid(slug_or_id):
+            norm = str(uuid.UUID(slug_or_id))
+            user = self.users.get(norm)
+            if user:
+                return user
+            raise MemdError(f"user '{slug_or_id}' not found")
+        check_entity_slug("user", slug_or_id)
+        for u in self.users.values():
+            if u["slug"] == slug_or_id:
+                return u
+        raise MemdError(f"user '{slug_or_id}' not found")
+
+    def _find_team_by_slug(self, slug: str) -> dict[str, Any]:
+        for t in self.teams.values():
+            if t["slug"] == slug:
+                return t
+        raise MemdError(f"team '{slug}' not found")
+
+    async def create_user(
+        self, *, slug: str, display_name: str = "", role: str = "member"
+    ) -> dict[str, Any]:
+        check_entity_slug("user", slug)
+        check_display_text(display_name, "display_name")
+        check_role(role, INSTANCE_ROLES, "role")
+        if any(u["slug"] == slug for u in self.users.values()):
+            raise MemdError(f"user '{slug}' already exists")
+        uid = str(uuid.uuid4())
+        row = {
+            "id": uid,
+            "slug": slug,
+            "display_name": display_name,
+            "role": role,
+            "active": True,
+            "created_at": self._tick(),
+        }
+        self.users[uid] = row
+        return dict(row)
+
+    async def list_users(self, *, include_inactive: bool = True) -> list[dict[str, Any]]:
+        rows = [
+            dict(u)
+            for u in self.users.values()
+            if include_inactive or u["active"]
+        ]
+        rows.sort(key=lambda u: u["slug"])
+        return rows
+
+    async def get_user(self, slug_or_id: str) -> dict[str, Any]:
+        return dict(self._find_user(slug_or_id))
+
+    async def deactivate_user(self, slug_or_id: str) -> dict[str, Any]:
+        u = self._find_user(slug_or_id)
+        u["active"] = False
+        now = datetime.now(timezone.utc)
+        for rec in self.tokens.values():
+            if rec["user_id"] == u["id"] and rec["revoked_at"] is None:
+                rec["revoked_at"] = now
+        return dict(u)
+
+    async def create_team(self, *, slug: str, display_name: str = "") -> dict[str, Any]:
+        check_entity_slug("team", slug)
+        check_display_text(display_name, "display_name")
+        if any(t["slug"] == slug for t in self.teams.values()):
+            raise MemdError(f"team '{slug}' already exists")
+        tid = str(uuid.uuid4())
+        row = {
+            "id": tid,
+            "slug": slug,
+            "display_name": display_name,
+            "created_at": self._tick(),
+        }
+        self.teams[tid] = row
+        return dict(row)
+
+    async def list_teams(self) -> list[dict[str, Any]]:
+        return sorted((dict(t) for t in self.teams.values()), key=lambda t: t["slug"])
+
+    async def add_team_member(
+        self, *, team_slug: str, user_slug: str, role: str = "viewer"
+    ) -> dict[str, Any]:
+        check_entity_slug("team", team_slug)
+        check_entity_slug("user", user_slug)
+        check_role(role, TEAM_ROLES, "team role")
+        team = self._find_team_by_slug(team_slug)
+        user = self._find_user(user_slug)
+        if not user["active"]:
+            raise MemdError(f"user '{user_slug}' is inactive")
+        self.team_members[(team["id"], user["id"])] = role
+        return {
+            "team_id": team["id"],
+            "team_slug": team_slug,
+            "user_id": user["id"],
+            "user_slug": user_slug,
+            "role": role,
+        }
+
+    async def remove_team_member(self, *, team_slug: str, user_slug: str) -> bool:
+        check_entity_slug("team", team_slug)
+        check_entity_slug("user", user_slug)
+        team = self._find_team_by_slug(team_slug)
+        user = self._find_user(user_slug)
+        return self.team_members.pop((team["id"], user["id"]), None) is not None
+
+    async def issue_token(
+        self,
+        *,
+        user_slug: str,
+        label: str = "",
+        read_only: bool = False,
+        expires_at: datetime | None = None,
+    ) -> tuple[str, dict[str, Any]]:
+        check_entity_slug("user", user_slug)
+        check_display_text(label, "label")
+        exp_utc = check_expires_at(expires_at)
+        user = self._find_user(user_slug)
+        if not user["active"]:
+            raise MemdError(f"user '{user_slug}' is inactive")
+        raw_token, token_hash, token_prefix = generate_token()
+        tid = str(uuid.uuid4())
+        rec = {
+            "id": tid,
+            "user_id": user["id"],
+            "token_hash": token_hash,
+            "token_prefix": token_prefix,
+            "label": label,
+            "read_only": bool(read_only),
+            "expires_at": exp_utc,
+            "revoked_at": None,
+            "last_used_at": None,
+            "created_at": self._tick(),
+        }
+        self.tokens[tid] = rec
+        meta = {k: v for k, v in rec.items() if k != "token_hash"}
+        meta["user_slug"] = user_slug
+        return raw_token, meta
+
+    async def lookup_token(self, raw_token: str) -> dict[str, Any] | None:
+        if not isinstance(raw_token, str) or not raw_token.startswith(TOKEN_PREFIX):
+            return None
+        try:
+            digest = hash_token(raw_token)
+        except UnicodeEncodeError:
+            return None
+        now = datetime.now(timezone.utc)
+        rec = next((t for t in self.tokens.values() if t["token_hash"] == digest), None)
+        if not rec or rec["revoked_at"] is not None:
+            return None
+        if rec["expires_at"] is not None and rec["expires_at"] <= now:
+            return None
+        user = self.users.get(rec["user_id"])
+        if not user or not user["active"]:
+            return None
+        rec["last_used_at"] = now
+        team_roles = {
+            self.teams[tid]["slug"]: role
+            for (tid, uid), role in self.team_members.items()
+            if uid == user["id"]
+        }
+        owned_projects = frozenset(
+            key for key, (owner_uid, _tid) in self.project_owners.items() if owner_uid == user["id"]
+        )
+        team_projects = {
+            key: self.teams[tid]["slug"]
+            for key, (_owner_uid, tid) in self.project_owners.items()
+            if tid is not None
+            and (user["role"] == "admin" or self.teams[tid]["slug"] in team_roles)
+        }
+        return {
+            "token_id": rec["id"],
+            "user_id": user["id"],
+            "slug": user["slug"],
+            "display_name": user["display_name"],
+            "instance_role": user["role"],
+            "read_only": rec["read_only"],
+            "token_prefix": rec["token_prefix"],
+            "label": rec["label"],
+            "expires_at": rec["expires_at"],
+            "last_used_at": rec["last_used_at"],
+            "team_roles": team_roles,
+            "owned_projects": owned_projects,
+            "team_projects": team_projects,
+        }
+
+    async def list_tokens(
+        self, *, user_slug: str | None = None, include_revoked: bool = False
+    ) -> list[dict[str, Any]]:
+        if user_slug is not None:
+            check_entity_slug("user", user_slug)
+        out: list[dict[str, Any]] = []
+        for rec in self.tokens.values():
+            if not include_revoked and rec["revoked_at"] is not None:
+                continue
+            user = self.users[rec["user_id"]]
+            if user_slug is not None and user["slug"] != user_slug:
+                continue
+            meta = {k: v for k, v in rec.items() if k != "token_hash"}
+            meta["user_slug"] = user["slug"]
+            out.append(meta)
+        out.sort(key=lambda t: t["created_at"], reverse=True)
+        return out
+
+    async def revoke_token(self, token_id: str, *, user_slug: str | None = None) -> bool:
+        tid = check_uuid(token_id, "token id")
+        if user_slug is not None:
+            check_entity_slug("user", user_slug)
+        rec = self.tokens.get(tid)
+        if not rec or rec["revoked_at"] is not None:
+            return False
+        if user_slug is not None and self.users[rec["user_id"]]["slug"] != user_slug:
+            return False
+        rec["revoked_at"] = datetime.now(timezone.utc)
+        return True
+
+    async def assign_project_owner(
+        self,
+        *,
+        project_key: str,
+        owner_user_slug: str | None = None,
+        team_slug: str | None = None,
+    ) -> dict[str, Any]:
+        check_entity_slug("project", project_key)
+        if owner_user_slug is not None and team_slug is not None:
+            raise MemdError("specify at most one of owner_user_slug or team_slug")
+        if owner_user_slug is None and team_slug is None:
+            self.project_owners.pop(project_key, None)
+            return {"project_key": project_key, "owner_user_slug": None, "team_slug": None}
+        if owner_user_slug is not None:
+            check_entity_slug("user", owner_user_slug)
+            user = self._find_user(owner_user_slug)
+            if not user["active"]:
+                raise MemdError(f"user '{owner_user_slug}' is inactive")
+            self.project_owners[project_key] = (user["id"], None)
+            return {"project_key": project_key, "owner_user_slug": owner_user_slug, "team_slug": None}
+        assert team_slug is not None
+        check_entity_slug("team", team_slug)
+        team = self._find_team_by_slug(team_slug)
+        self.project_owners[project_key] = (None, team["id"])
+        return {"project_key": project_key, "owner_user_slug": None, "team_slug": team_slug}
