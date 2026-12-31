@@ -86,13 +86,21 @@ def is_subpage(url: str, base: str) -> bool:
 
 
 async def fetch(
-    fetch_url: str, url: str, etag: str | None = None, last_modified: str | None = None
+    fetch_url: str,
+    url: str,
+    etag: str | None = None,
+    last_modified: str | None = None,
+    *,
+    client: httpx.AsyncClient | None = None,
 ) -> dict[str, Any]:
     """Ask memd-fetch for a URL. Returns its JSON; raises IngestError on policy or fetch failure."""
     payload = {"url": url, "etag": etag, "last_modified": last_modified}
     try:
-        async with httpx.AsyncClient(timeout=60.0) as client:
+        if client is not None:
             resp = await client.post(f"{fetch_url}/fetch", json=payload)
+        else:
+            async with httpx.AsyncClient(timeout=60.0) as own:
+                resp = await own.post(f"{fetch_url}/fetch", json=payload)
     except httpx.HTTPError as exc:
         raise IngestError(f"memd-fetch is unreachable: {exc}") from exc
     try:

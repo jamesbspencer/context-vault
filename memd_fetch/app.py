@@ -16,7 +16,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from . import __version__, policy as policy_mod
-from .extract import extract, extract_links
+from .extract import _decode, extract, extract_links
 from .fetcher import FetchError, fetch
 from .policy import PolicyError
 
@@ -54,7 +54,16 @@ def _do_fetch(url: str, etag: str | None, last_modified: str | None) -> dict:
     resp = fetch(POLICY, url, etag=etag, last_modified=last_modified)
     if resp is None:
         return {"status": "not_modified"}
-    title, text = extract(resp.body, resp.content_type, resp.final_url, resp.charset, max_text_bytes=POLICY.max_text_bytes)
+    is_html = resp.content_type in ("text/html", "application/xhtml+xml")
+    decoded_html = _decode(resp.body, resp.charset) if is_html else None
+    title, text = extract(
+        resp.body,
+        resp.content_type,
+        resp.final_url,
+        resp.charset,
+        max_text_bytes=POLICY.max_text_bytes,
+        html=decoded_html,
+    )
     if len(text.encode()) > POLICY.max_text_bytes:
         raise FetchError(f"extracted text exceeds {POLICY.max_text_bytes:,} bytes", "too_large")
     return {
@@ -65,9 +74,7 @@ def _do_fetch(url: str, etag: str | None, last_modified: str | None) -> dict:
         "etag": resp.etag,
         "last_modified": resp.last_modified,
         "text": text,
-        "links": extract_links(resp.body, resp.final_url, resp.charset)
-        if resp.content_type in ("text/html", "application/xhtml+xml")
-        else [],
+        "links": extract_links(resp.body, resp.final_url, resp.charset, html=decoded_html) if is_html else [],
     }
 
 

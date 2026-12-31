@@ -424,6 +424,12 @@ def _export_relpath(scope: Any, name: Any) -> Path:
     if isinstance(scope, str) and scope.startswith("project:"):
         key = _safe_segment(scope.removeprefix("project:"), "project key")
         return Path("projects") / key / f"{safe_name}.md"
+    if isinstance(scope, str) and scope.startswith("user:"):
+        slug = _safe_segment(scope.removeprefix("user:"), "user slug")
+        return Path("users") / slug / f"{safe_name}.md"
+    if isinstance(scope, str) and scope.startswith("team:"):
+        slug = _safe_segment(scope.removeprefix("team:"), "team slug")
+        return Path("teams") / slug / f"{safe_name}.md"
     raise CLIError(f"unsupported scope for export: {scope!r}")
 
 
@@ -869,7 +875,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(func=cmd_stats)
 
     sp = sub.add_parser("list", help="List memories")
-    sp.add_argument("--scope", help="Filter by scope ('global' or 'project:<key>')")
+    sp.add_argument("--scope", help="Filter by scope ('global', 'project:<key>', 'user:<slug>', or 'team:<slug>')")
     sp.add_argument("--type", choices=("user", "feedback", "project", "reference"), help="Filter by memory type")
     sp.add_argument("--status", default="active", choices=("active", "archived", "pending_review"))
     sp.add_argument("--exact-scope", action="store_true", help="Match only the given scope (do not include global)")
@@ -883,7 +889,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("search", help="Hybrid search over memories and ingested documents")
     sp.add_argument("query", help="Search query")
-    sp.add_argument("--scope", help="Scope ('global' or 'project:<key>')")
+    sp.add_argument("--scope", help="Scope ('global', 'project:<key>', 'user:<slug>', or 'team:<slug>')")
     sp.add_argument("--type", choices=("user", "feedback", "project", "reference"), help="Filter memories by type")
     sp.add_argument("--tag", action="append", dest="tags", help="Filter by tag (repeatable)")
     sp.add_argument("--tag-mode", choices=("any", "all"), default="any", help="Match any (OR) or all (AND) --tag values")
@@ -920,7 +926,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("export", help="Export memories to Markdown files with YAML frontmatter")
     sp.add_argument("out_dir", help="Target directory for exported Markdown vault")
-    sp.add_argument("--scope", help="Filter by scope ('global' or 'project:<key>')")
+    sp.add_argument("--scope", help="Filter by scope ('global', 'project:<key>', 'user:<slug>', or 'team:<slug>')")
     sp.add_argument(
         "--status",
         default="active",

@@ -32,6 +32,8 @@ _ALWAYS_BLOCKED = [
         "fe80::/10",
         "ff00::/8",
         "fd00:ec2::254/128",
+        "64:ff9b::/96",  # RFC 6052 NAT64 well-known prefix
+        "64:ff9b:1::/48",  # RFC 8215 NAT64 local-use prefix
     )
 ]
 

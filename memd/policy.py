@@ -77,6 +77,19 @@ def is_uuid(value: str) -> bool:
         return False
 
 
+def resolve_link_scopes(scope: str, team_projects: Mapping[str, str]) -> tuple[str, ...]:
+    """Scope Visibility order for Memory Links and Supersession from ``scope``."""
+    kind, value = parse_scope(scope)
+    if kind == "global":
+        return ("global",)
+    if kind == "project":
+        assert value is not None
+        team_slug = team_projects.get(value)
+        if team_slug is not None:
+            return (scope, f"team:{team_slug}", "global")
+    return (scope, "global")
+
+
 @dataclass(frozen=True)
 class Principal:
     """Authenticated caller identity and preloaded authorization grants."""
@@ -246,15 +259,9 @@ class AccessPolicy:
         ``team_projects`` on admin principals when team-owned project link resolution is needed.
         """
         kind, value = parse_scope(source_scope)
-        if kind == "global":
-            return ("global",)
-        if kind == "user":
-            return (source_scope, "global")
-        if kind == "team":
-            return (source_scope, "global")
-        # kind == "project"
-        assert value is not None
-        team_slug = self.principal.team_projects.get(value)
-        if team_slug is not None and (self.is_admin or team_slug in self.principal.team_roles):
-            return (source_scope, f"team:{team_slug}", "global")
-        return (source_scope, "global")
+        if kind == "project":
+            assert value is not None
+            team_slug = self.principal.team_projects.get(value)
+            if team_slug is not None and not (self.is_admin or team_slug in self.principal.team_roles):
+                return (source_scope, "global")
+        return resolve_link_scopes(source_scope, self.principal.team_projects)

@@ -570,7 +570,7 @@ def test_postgres_store_users_teams_tokens_and_project_owners(monkeypatch: pytes
                     "created_at": now,
                 }
             )
-        if sql.startswith("UPDATE api_tokens t SET last_used_at = now()"):
+        if sql.startswith("SELECT t.id::text AS token_id, u.id::text AS user_id"):
             return _FakeResult(
                 row={
                     "token_id": tok_id,
@@ -585,6 +585,8 @@ def test_postgres_store_users_teams_tokens_and_project_owners(monkeypatch: pytes
                     "last_used_at": now,
                 }
             )
+        if sql.startswith("UPDATE api_tokens SET last_used_at = now()"):
+            return _FakeResult(row={"last_used_at": now})
         if "FROM team_members m JOIN teams tm" in sql:
             return _FakeResult(rows=[{"team_slug": "core", "role": "viewer"}])
         if "SELECT key FROM project_owners WHERE owner_user_id = %s::uuid" in sql:
@@ -625,11 +627,42 @@ def test_postgres_store_users_teams_tokens_and_project_owners(monkeypatch: pytes
     assert found["owned_projects"] == frozenset({"solo"})
     assert found["team_projects"] == {"shared": "core"}
     assert "token_hash" not in found
-    lookup_sql, lookup_params = next((s, p) for s, p in tok_conn.executed if "SET last_used_at = now()" in s)
+    lookup_sql, lookup_params = next((s, p) for s, p in tok_conn.executed if s.startswith("SELECT t.id::text AS token_id"))
     assert "u.active = true" in lookup_sql
     assert "t.revoked_at IS NULL" in lookup_sql
     assert "t.expires_at IS NULL OR t.expires_at > now()" in lookup_sql
     assert lookup_params == (store_mod.hash_token(raw),)
+    update_sql, update_params = next((s, p) for s, p in tok_conn.executed if "SET last_used_at = now()" in s)
+    assert "60 seconds" in update_sql
+    assert update_params == (tok_id,)
+
+    # Fresh token (conditional UPDATE returns no row) keeps original last_used_at
+    prior_ts = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+    def fresh_handler(sql: str, params: Any):
+        if sql.startswith("SELECT t.id::text AS token_id, u.id::text AS user_id"):
+            return _FakeResult(
+                row={
+                    "token_id": tok_id,
+                    "user_id": uid,
+                    "slug": "alice",
+                    "display_name": "Alice",
+                    "instance_role": "member",
+                    "read_only": True,
+                    "token_prefix": "memd_1234567",
+                    "label": "ci",
+                    "expires_at": None,
+                    "last_used_at": prior_ts,
+                }
+            )
+        if sql.startswith("UPDATE api_tokens SET last_used_at = now()"):
+            return _FakeResult(row=None)
+        return tok_handler(sql, params)
+
+    fresh_store = store_mod.PostgresStore(_FakePool(_FakeConn(fresh_handler)))
+    fresh_found = asyncio.run(fresh_store.lookup_token(raw))
+    assert fresh_found is not None
+    assert fresh_found["last_used_at"] == prior_ts
 
     # Admin lookup_token loads all team-owned projects (without JOIN team_members)
     lookup_role["role"] = "admin"
