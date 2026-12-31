@@ -295,7 +295,10 @@ def test_mark_unchanged_restores_archived_and_updates_metadata(monkeypatch: pyte
     assert "title=%s" in sql
     assert "status='active'" in sql
     assert "etag=%s" in sql
-    assert params == ("doc-1", "Page", ["ops"], ["ops"], "kept", '"e1"', "Mon, 01 Jan 2026 00:00:00 GMT", ["https://example.com/sub"])
+    assert params == (
+        "doc-1", "Page", ["ops"], ["ops"], "kept", None,
+        '"e1"', "Mon, 01 Jan 2026 00:00:00 GMT", ["https://example.com/sub"],
+    )
 
     conn2 = _FakeConn(row={"old_status": "active"})
     out2 = asyncio.run(
@@ -358,7 +361,7 @@ def test_doc_list_normalizes_tag(monkeypatch: pytest.MonkeyPatch):
     seen: list[tuple[str | None, str | None, str]] = []
 
     class _DocListStore:
-        async def list_documents(self, *, scope=None, tag=None, status="active"):
+        async def list_documents(self, *, scope=None, tag=None, status="active", allowed_scopes=None, owner_user_slug=None):
             seen.append((scope, tag, status))
             return [
                 {

@@ -526,9 +526,21 @@ class FakeMemoryStore:
                 sup_ref = ""
         return {"name": row["name"], "scope": row["scope"], "snapshot": snap, "supersedes_ref": sup_ref}
 
-    async def get_stats(self) -> dict[str, Any]:
-        active = sum(1 for r in self.rows.values() if r["status"] == "active")
-        archived = sum(1 for r in self.rows.values() if r["status"] == "archived")
+    async def get_stats(
+        self,
+        *,
+        allowed_scopes: frozenset[str] | None = None,
+        owner_user_slug: str | None = None,
+        user_id: str | None = None,
+    ) -> dict[str, Any]:
+        active = sum(
+            1 for r in self.rows.values()
+            if r["status"] == "active" and _scope_visible(r["scope"], allowed_scopes, owner_user_slug)
+        )
+        archived = sum(
+            1 for r in self.rows.values()
+            if r["status"] == "archived" and _scope_visible(r["scope"], allowed_scopes, owner_user_slug)
+        )
         return {
             "memories": active,
             "archived": archived,
@@ -539,12 +551,20 @@ class FakeMemoryStore:
             "inbox_unreadable": 0,
         }
 
-    async def list_active_for_backfill(self, scope: str | None) -> list[dict[str, Any]]:
+    async def list_active_for_backfill(
+        self,
+        scope: str | None,
+        *,
+        allowed_scopes: frozenset[str] | None = None,
+        owner_user_slug: str | None = None,
+    ) -> list[dict[str, Any]]:
         out = []
         for r in self.rows.values():
             if r["status"] != "active":
                 continue
-            if scope and r["scope"] not in (scope, "global"):
+            if not _scope_visible(r["scope"], allowed_scopes, owner_user_slug):
+                continue
+            if scope and allowed_scopes is None and r["scope"] not in (scope, "global"):
                 continue
             out.append({**_copy_row(r), "nchunks": len(self.chunks.get(r["id"], []))})
         return sorted(out, key=lambda r: (r["scope"], r["name"]))
@@ -569,6 +589,8 @@ class FakeMemoryStore:
         max_dist: float,
         max_pairs: int,
         stale_days: int,
+        allowed_scopes: frozenset[str] | None = None,
+        owner_user_slug: str | None = None,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
         cutoff = datetime.now(timezone.utc) - timedelta(days=stale_days)
         active = []
@@ -576,7 +598,9 @@ class FakeMemoryStore:
         for r in self.rows.values():
             if r["status"] != "active":
                 continue
-            if scope and r["scope"] not in (scope, "global"):
+            if not _scope_visible(r["scope"], allowed_scopes, owner_user_slug):
+                continue
+            if scope and allowed_scopes is None and r["scope"] not in (scope, "global"):
                 continue
             active.append({**_copy_row(r), "nchunks": len(self.chunks.get(r["id"], []))})
             last_acc = r.get("last_accessed_at")

@@ -4,6 +4,14 @@ Notable changes to `memd` (`context-vault`).
 
 ## Unreleased
 
+- **Authorized scope enforcement for documents, inbox, hooks, stats, backfill, and dream report (`memd/service.py`, `memd/store.py`, `memd/documents.py`, `memd/hooks_inbox.py`, `tests/fake_store.py`)** (#54, part of #49):
+  - Enforced `self.policy` across `ingest_url`, `ingest_local`, `doc_search`, `doc_get` (hides unauthorized UUIDs without leaking scope names), `doc_list`, `doc_forget` (adds `AND scope = %s` on parent/subpage archive + `updated_by`), `stats`, `backfill_memory_chunks` (counts writable rows only), and `dream_report` (strict `user:<other>` exclusion even for admins; `read_only` checks on all mutating ops including `inbox_review`).
+  - Added migration `011_session_injections_user_pk.sql` adding `user_id` (coalesced `NULL` → nil UUID) to `session_injections` uniqueness so concurrent users sharing a `session_id` stay isolated.
+  - Threaded `updated_by` into `documents.store_document` (sets `created_by`/`updated_by` on insert and `updated_by` on refresh), `documents.mark_unchanged`, and `forget_document`.
+  - Isolated **Transcript Inbox** (`inbox_add` guards `ON CONFLICT (session_id)` against cross-user takeover, `inbox_review`, `inbox_done`, `inbox_counts`) and **Session Injections** (TTL delete, compact/clear delete, select, and insert) by `user_id` (`NULL` owned by bootstrap `admin`).
+  - Scoped `hook_session_start` (gates `key_note` and save-scope hint behind `scope_allowed`), `hook_prompt`, and `dream_report` strictly to caller's authorized scopes; skipped `session_injections` mutations when `read_only=True`.
+  - Added tests in `tests/test_docs_inbox_hooks_rbac.py`.
+
 - **Admin RPC ops and CLI management commands (`memd/service.py`, `memd/server.py`, `cli/memd_cli.py`)** (#55, part of #49):
   - Wired 11 RBAC-checked RPC ops into `Memd` and `RPC_OPS`: `user_create`, `user_list`, `user_deactivate`, `team_create`, `team_list`, `team_add_member`, `team_remove_member`, `token_issue`, `token_list`, `token_revoke`, and `project_assign`.
   - Non-admin users can list and revoke their own tokens; team `owner`s can manage their own team's membership; `read_only` tokens cannot mutate any resource; `memd_ui` `READ_ONLY_OPS` remains unchanged.

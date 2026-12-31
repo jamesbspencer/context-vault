@@ -225,7 +225,7 @@ class _FakeConn:
             return _FakeCursor(row)
         if "UPDATE documents d SET title=%s, fetched_at = now()" in norm:
             self.updates.append((norm, params))
-            doc_id, title, tags, _, note = params
+            doc_id, title, tags, _, note, *_ = params
             for row in self.store.values():
                 if row["id"] == doc_id:
                     old_status = row["status"]
