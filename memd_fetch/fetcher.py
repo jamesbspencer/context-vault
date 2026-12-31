@@ -115,6 +115,90 @@ def _decode_body(body: bytes, encoding: str | None, limit: int) -> bytes:
     raise FetchError(f"could not decode the {encoding} body: {last}", "bad_encoding")
 
 
+def _fetch_hop(
+    pool: httpcore.ConnectionPool,
+    policy: Policy,
+    url: str,
+    *,
+    etag: str | None,
+    last_modified: str | None,
+    deadline: float,
+) -> Response | str | None:
+    """Execute one guarded GET hop; returns Response, next redirect URL (str), or None (304)."""
+    check_url(policy, url)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise FetchError("timed out", "timeout")
+    headers = [
+        (b"User-Agent", USER_AGENT.encode()),
+        (b"Accept", b"text/html,application/xhtml+xml,application/pdf,text/plain,text/markdown;q=0.9,*/*;q=0.1"),
+        (b"Accept-Encoding", b"gzip, deflate"),
+    ]
+    if etag:
+        headers.append((b"If-None-Match", etag.encode("latin-1", "ignore")))
+    if last_modified:
+        headers.append((b"If-Modified-Since", last_modified.encode("latin-1", "ignore")))
+    timeouts = {
+        "connect": min(policy.connect_timeout, remaining),
+        "read": min(15.0, remaining),
+        "write": min(10.0, remaining),
+        "pool": min(10.0, remaining),
+    }
+    try:
+        with pool.stream("GET", url, headers=headers, extensions={"timeout": timeouts}) as resp:
+            status = resp.status
+            rheaders = resp.headers
+            if status in (301, 302, 303, 307, 308):
+                location = _header(rheaders, "location")
+                if not location:
+                    raise FetchError(f"HTTP {status} without Location", "bad_redirect")
+                next_url, _ = urldefrag(urljoin(url, location))
+                return next_url
+            if status == 304:
+                return None
+            if status >= 400:
+                raise FetchError(f"HTTP {status}", "http_error")
+            ctype, charset = _parse_content_type(_header(rheaders, "content-type"))
+            if ctype not in ALLOWED_TYPES:
+                raise FetchError(f"content type {ctype} is not supported", "unsupported_type")
+            declared = _header(rheaders, "content-length")
+            if declared and declared.isascii() and declared.isdigit() and int(declared) > policy.max_bytes:
+                raise FetchError(f"body is {int(declared):,} bytes (limit {policy.max_bytes:,})", "too_large")
+            buf = bytearray()
+            for part in resp.iter_stream():
+                buf += part
+                if len(buf) > policy.max_bytes:
+                    raise FetchError(f"body exceeds {policy.max_bytes:,} bytes", "too_large")
+                if time.monotonic() > deadline:
+                    raise FetchError("timed out while downloading", "timeout")
+            body = _decode_body(bytes(buf), _header(rheaders, "content-encoding"), policy.max_bytes)
+            return Response(
+                final_url=url,
+                status=status,
+                content_type=ctype,
+                charset=charset,
+                body=body,
+                etag=_header(rheaders, "etag"),
+                last_modified=_header(rheaders, "last-modified"),
+            )
+    except PolicyError:
+        raise
+    except httpcore.TimeoutException as exc:
+        raise FetchError(f"timed out: {exc}", "timeout") from exc
+    except httpcore.ConnectError as exc:
+        # GuardedBackend raises PolicyError, which httpcore may wrap; surface the policy reason.
+        cause = exc.__cause__ or exc.__context__
+        if isinstance(cause, PolicyError):
+            raise cause from None
+        raise FetchError(f"connection failed: {exc}", "connect_error") from exc
+    except httpcore.NetworkError as exc:
+        raise FetchError(f"network error: {exc}", "network_error") from exc
+    except httpcore.ProtocolError as exc:
+        raise FetchError(f"protocol error: {exc}", "protocol_error") from exc
+    except OSError as exc:
+        raise FetchError(f"connection failed: {exc}", "connect_error") from exc
+
+
 def fetch(
     policy: Policy,
     url: str,
@@ -128,80 +212,18 @@ def fetch(
     ctx = ssl.create_default_context()
     with httpcore.ConnectionPool(network_backend=GuardedBackend(policy, resolver), ssl_context=ctx, retries=0) as pool:
         for _hop in range(policy.max_redirects + 1):
-            check_url(policy, url)
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise FetchError("timed out", "timeout")
-            headers = [
-                (b"User-Agent", USER_AGENT.encode()),
-                (b"Accept", b"text/html,application/xhtml+xml,application/pdf,text/plain,text/markdown;q=0.9,*/*;q=0.1"),
-                (b"Accept-Encoding", b"gzip, deflate"),
-            ]
-            if etag:
-                headers.append((b"If-None-Match", etag.encode("latin-1", "ignore")))
-            if last_modified:
-                headers.append((b"If-Modified-Since", last_modified.encode("latin-1", "ignore")))
-            timeouts = {
-                "connect": min(policy.connect_timeout, remaining),
-                "read": min(15.0, remaining),
-                "write": min(10.0, remaining),
-                "pool": min(10.0, remaining),
-            }
-            try:
-                with pool.stream("GET", url, headers=headers, extensions={"timeout": timeouts}) as resp:
-                    status = resp.status
-                    rheaders = resp.headers
-                    if status in (301, 302, 303, 307, 308):
-                        location = _header(rheaders, "location")
-                        if not location:
-                            raise FetchError(f"HTTP {status} without Location", "bad_redirect")
-                        next_url, _ = urldefrag(urljoin(url, location))
-                        if next_url != url:
-                            etag = None
-                            last_modified = None
-                        url = next_url
-                        continue
-                    if status == 304:
-                        return None
-                    if status >= 400:
-                        raise FetchError(f"HTTP {status}", "http_error")
-                    ctype, charset = _parse_content_type(_header(rheaders, "content-type"))
-                    if ctype not in ALLOWED_TYPES:
-                        raise FetchError(f"content type {ctype} is not supported", "unsupported_type")
-                    declared = _header(rheaders, "content-length")
-                    if declared and declared.isascii() and declared.isdigit() and int(declared) > policy.max_bytes:
-                        raise FetchError(f"body is {int(declared):,} bytes (limit {policy.max_bytes:,})", "too_large")
-                    buf = bytearray()
-                    for part in resp.iter_stream():
-                        buf += part
-                        if len(buf) > policy.max_bytes:
-                            raise FetchError(f"body exceeds {policy.max_bytes:,} bytes", "too_large")
-                        if time.monotonic() > deadline:
-                            raise FetchError("timed out while downloading", "timeout")
-                    body = _decode_body(bytes(buf), _header(rheaders, "content-encoding"), policy.max_bytes)
-                    return Response(
-                        final_url=url,
-                        status=status,
-                        content_type=ctype,
-                        charset=charset,
-                        body=body,
-                        etag=_header(rheaders, "etag"),
-                        last_modified=_header(rheaders, "last-modified"),
-                    )
-            except PolicyError:
-                raise
-            except httpcore.TimeoutException as exc:
-                raise FetchError(f"timed out: {exc}", "timeout") from exc
-            except httpcore.ConnectError as exc:
-                # GuardedBackend raises PolicyError, which httpcore may wrap; surface the policy reason.
-                cause = exc.__cause__ or exc.__context__
-                if isinstance(cause, PolicyError):
-                    raise cause from None
-                raise FetchError(f"connection failed: {exc}", "connect_error") from exc
-            except httpcore.NetworkError as exc:
-                raise FetchError(f"network error: {exc}", "network_error") from exc
-            except httpcore.ProtocolError as exc:
-                raise FetchError(f"protocol error: {exc}", "protocol_error") from exc
-            except OSError as exc:
-                raise FetchError(f"connection failed: {exc}", "connect_error") from exc
+            result = _fetch_hop(
+                pool,
+                policy,
+                url,
+                etag=etag,
+                last_modified=last_modified,
+                deadline=deadline,
+            )
+            if not isinstance(result, str):
+                return result
+            if result != url:
+                etag = None
+                last_modified = None
+            url = result
         raise FetchError(f"more than {policy.max_redirects} redirects", "too_many_redirects")

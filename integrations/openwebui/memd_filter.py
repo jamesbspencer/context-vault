@@ -495,23 +495,22 @@ class Filter:
             raise ValueError("unexpected RPC response shape")
         return data["result"]
 
-    async def inlet(
+    def _plan_inlet_ops(
         self,
         body: dict[str, Any],
-        __metadata__: dict[str, Any] | None = None,
-        __user__: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        """Inject <memd-context> / <memd-recall> after existing system messages (fail-open)."""
+        metadata: dict[str, Any] | None,
+    ) -> list[tuple[str, dict[str, Any]]]:
+        """Return RPC ops to run for this request, or [] when gated out."""
         if not self.valves.enabled:
-            return body
+            return []
 
         messages = body.get("messages")
         if not isinstance(messages, list) or not messages:
-            return body
+            return []
 
         user_messages = [m for m in messages if isinstance(m, dict) and m.get("role") == "user"]
         if not user_messages:
-            return body
+            return []
 
         prompt = extract_text(user_messages[-1].get("content")).strip()
         is_first_turn = len(user_messages) == 1
@@ -526,21 +525,9 @@ class Filter:
             and not prompt.startswith("/")
         )
         if not want_start and not want_recall:
-            return body
+            return []
 
-        try:
-            allowed_hosts = parse_allowed_hosts(self.valves.allowed_rpc_hosts)
-            url = validate_rpc_url(self.valves.rpc_url.strip(), allowed_hosts=allowed_hosts)
-        except ValueError as exc:
-            log.warning("memd filter disabled for request: %s", exc)
-            return body
-
-        token = await asyncio.to_thread(self._resolve_token)
-        if not token:
-            log.warning("memd filter: no API token configured; skipping recall")
-            return body
-
-        meta = __metadata__ if isinstance(__metadata__, dict) else {}
+        meta = metadata if isinstance(metadata, dict) else {}
         body_meta = body.get("metadata") if isinstance(body.get("metadata"), dict) else {}
         chat_id = meta.get("chat_id") or body_meta.get("chat_id") or body.get("chat_id")
         session_id = (str(chat_id).strip() or None) if (self.valves.dedup_per_session and chat_id) else None
@@ -571,12 +558,19 @@ class Filter:
                     },
                 )
             )
+        return ops
 
+    async def _dispatch_rpc_ops(
+        self,
+        ops: list[tuple[str, dict[str, Any]]],
+        *,
+        url: str,
+        token: str,
+    ) -> list[str]:
         results = await asyncio.gather(
             *(asyncio.to_thread(self._rpc, op, args, url=url, token=token) for op, args in ops),
             return_exceptions=True,
         )
-
         blocks: list[str] = []
         for (op, _), res in zip(ops, results, strict=True):
             if isinstance(res, urllib.error.HTTPError):
@@ -585,7 +579,33 @@ class Filter:
                 log.warning("memd filter: %s failed (%s)", op, type(res).__name__)
             elif isinstance(res, str) and res.strip():
                 blocks.append(res.strip())
+        return blocks
 
+    async def inlet(
+        self,
+        body: dict[str, Any],
+        __metadata__: dict[str, Any] | None = None,
+        __user__: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Inject <memd-context> / <memd-recall> after existing system messages (fail-open)."""
+        ops = self._plan_inlet_ops(body, __metadata__)
+        if not ops:
+            return body
+
+        try:
+            allowed_hosts = parse_allowed_hosts(self.valves.allowed_rpc_hosts)
+            url = validate_rpc_url(self.valves.rpc_url.strip(), allowed_hosts=allowed_hosts)
+        except ValueError as exc:
+            log.warning("memd filter disabled for request: %s", exc)
+            return body
+
+        token = await asyncio.to_thread(self._resolve_token)
+        if not token:
+            log.warning("memd filter: no API token configured; skipping recall")
+            return body
+
+        blocks = await self._dispatch_rpc_ops(ops, url=url, token=token)
+        messages = body["messages"]
         new_blocks = _filter_new_blocks(messages, blocks)
         if new_blocks:
             _inject_system_block(messages, "\n\n".join(new_blocks))

@@ -356,3 +356,124 @@ def test_postgres_store_document_ingest_helpers(monkeypatch: pytest.MonkeyPatch)
     )
     assert res["status"] == "restored"
     assert res["chunks"] == 2
+
+
+def test_postgres_store_hybrid_search_filters_dedup_and_access_count(monkeypatch: pytest.MonkeyPatch):
+    store_mod, _ = _load_store_module(monkeypatch)
+    now = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    since_dt = datetime(2026, 11, 1, tzinfo=timezone.utc)
+    until_dt = datetime(2026, 12, 31, tzinfo=timezone.utc)
+
+    mem_row = {
+        "id": "00000000-0000-0000-0000-000000000001",
+        "name": "m1",
+        "scope": "project:demo",
+        "type": "project",
+        "description": "parent memory",
+        "body": "full body",
+        "status": "active",
+        "source": "manual",
+        "tags": ["alpha"],
+        "created_at": now,
+        "updated_at": now,
+        "expires_at": None,
+        "access_count": 0,
+        "last_accessed_at": None,
+        "sim": 0.5,
+    }
+    mc_row = {
+        **mem_row,
+        "chunk_id": "00000000-0000-0000-0000-000000000011",
+        "chunk_text": "winning chunk excerpt",
+        "sim": 0.9,
+    }
+    doc_row = {
+        "id": "00000000-0000-0000-0000-000000000021",
+        "document_id": "00000000-0000-0000-0000-000000000099",
+        "ord": 0,
+        "heading_path": "Intro",
+        "text": "doc chunk",
+        "title": "Doc A",
+        "final_url": "https://example.com/a",
+        "scope": "project:demo",
+        "sim": 0.7,
+    }
+
+    def handler(sql: str, _params: Any):
+        if "SELECT id::text AS id FROM memories WHERE" in sql:
+            return _FakeResult(rows=[{"id": mem_row["id"]}])
+        if "SELECT mc.id::text AS id FROM memory_chunks mc" in sql:
+            return _FakeResult(rows=[{"id": mc_row["chunk_id"]}])
+        if "SELECT c.id::text AS id FROM chunks c" in sql:
+            return _FakeResult(rows=[{"id": doc_row["id"]}])
+        if "FROM memories WHERE id = ANY(" in sql:
+            return _FakeResult(rows=[mem_row])
+        if "FROM memory_chunks mc JOIN memories m" in sql:
+            return _FakeResult(rows=[mc_row])
+        if "FROM chunks c JOIN documents d" in sql:
+            return _FakeResult(rows=[doc_row])
+        if sql.startswith("UPDATE memories SET access_count = access_count + 1"):
+            return _FakeResult()
+        raise AssertionError(f"unexpected SQL: {sql}")
+
+    conn = _FakeConn(handler)
+    store = store_mod.PostgresStore(_FakePool(conn))
+    hits = asyncio.run(
+        store.hybrid_search(
+            query="demo query",
+            scope="project:demo",
+            kinds=("memory", "doc"),
+            k=5,
+            type="project",
+            min_sim={"memory": 0.4, "doc": 0.6},
+            exclude=set(),
+            qvec=[0.0],
+            count_access=True,
+            tags=["alpha"],
+            tag_mode="all",
+            include_expired=False,
+            since_dt=since_dt,
+            until_dt=until_dt,
+        )
+    )
+
+    assert len(hits) == 2
+    mem_hit = next(h for h in hits if h.kind == "memory")
+    doc_hit = next(h for h in hits if h.kind == "doc")
+    assert mem_hit.excerpt == "winning chunk excerpt"
+    assert mem_hit.similarity == pytest.approx(0.9)
+    assert doc_hit.id == doc_row["id"]
+
+    # Verify alias prefixing for memories (unprefixed), memory_chunks (m.), and chunks (d.)
+    sqls = [sql for sql, _ in conn.executed]
+    mem_cand_sql = next(s for s in sqls if "SELECT id::text AS id FROM memories WHERE" in s)
+    mc_cand_sql = next(s for s in sqls if "SELECT mc.id::text AS id FROM memory_chunks mc" in s)
+    doc_cand_sql = next(s for s in sqls if "SELECT c.id::text AS id FROM chunks c" in s)
+    assert "AND type = %s::memory_type" in mem_cand_sql and "AND tags @>" in mem_cand_sql
+    assert "AND m.type = %s::memory_type" in mc_cand_sql and "AND m.tags @>" in mc_cand_sql
+    assert "AND d.tags @>" in doc_cand_sql and "AND d.fetched_at >=" in doc_cand_sql
+    assert any(s.startswith("UPDATE memories SET access_count = access_count + 1") for s in sqls)
+
+    # Verify min_sim, exclude, and count_access=False suppress the UPDATE
+    conn2 = _FakeConn(handler)
+    store2 = store_mod.PostgresStore(_FakePool(conn2))
+    filtered = asyncio.run(
+        store2.hybrid_search(
+            query="demo query",
+            scope="project:demo",
+            kinds=("memory", "doc"),
+            k=5,
+            type=None,
+            min_sim={"memory": 0.95, "doc": 0.5},
+            exclude={doc_row["id"]},
+            qvec=[0.0],
+            count_access=False,
+            tags=None,
+            tag_mode="any",
+            include_expired=True,
+            since_dt=None,
+            until_dt=None,
+        )
+    )
+    assert filtered == []
+    assert not any(s.startswith("UPDATE memories SET access_count") for s, _ in conn2.executed)
