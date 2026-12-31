@@ -78,6 +78,7 @@ def _load_fetch_app(monkeypatch: pytest.MonkeyPatch):
         monkeypatch.setitem(sys.modules, "httpcore", httpcore_mod)
 
     extract_mod = types.ModuleType("memd_fetch.extract")
+    extract_mod._decode = lambda body, charset=None: body.decode(charset or "utf-8", errors="replace")
     extract_mod.extract = lambda *a, **kw: ("Title", "Body")
     extract_mod.extract_links = lambda *a, **kw: []
     monkeypatch.setitem(sys.modules, "memd_fetch.extract", extract_mod)

@@ -118,7 +118,7 @@ def test_inbox_review_parks_unreadable_retries_and_dismisses(monkeypatch: pytest
         {"session_id": "s-bad", "transcript_path": "/missing.jsonl", "project_key": "demo", "scope_unknown": False, "queued_at": now, "unreadable_at": None, "reviewed_at": None, "last_error": None},
     ]
 
-    def fake_read(settings, path, max_chars):
+    def fake_read(settings, path, max_chars, *, user_slug=None):
         raise FileNotFoundError(f"missing {path}")
 
     monkeypatch.setattr(hi, "read_transcript", fake_read)

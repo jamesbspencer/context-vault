@@ -30,7 +30,7 @@ curl -s http://127.0.0.1:7811/healthz
   should print `384`.
 - To exercise the API or check stack health/auth quickly, run
   `python3 cli/memd_cli.py doctor` (or `stats`, `list`, `get`, `search`, `history`, `restore`,
-  `export`, `rpc`). Raw requests can also POST to `/api/rpc` (`{"op": "...", "args": {...}}`)
+  `export`, `rpc`, `whoami`, `user`, `team`, `token`, `project`). Raw requests can also POST to `/api/rpc` (`{"op": "...", "args": {...}}`)
   or `/mcp` with `Authorization: Bearer $(cat /opt/memd/secrets/api_token)`.
   Read the token into a variable; never echo or log it.
 - **Lint & unit tests**: `ruff check .` (configured in `pyproject.toml`) and
@@ -138,7 +138,7 @@ identifiers and workstation details out of code, docs, and commits.
 - **Host CLI** (`cli/memd_cli.py`): keep it standard-library only, loopback-only
   (bypassing `http_proxy`, with redirects and non-HTTP handlers disabled), and
   never echo or log the token. It calls `/healthz` and RPC ops (`stats`, `list`,
-  `search`, `get`, `history`, `restore`). Keep `export` path-traversal/symlink
+  `search`, `get`, `history`, `restore`, `whoami`, and `user_*`/`team_*`/`token_*`/`project_assign`). Keep `export` path-traversal/symlink
   guarded (`_safe_segment` + `is_relative_to(out_root)`), atomic, and its YAML
   frontmatter serialization standard-library only.
 - **Optional web UI** (`memd_ui/`): keep it standard-library only, offline (no

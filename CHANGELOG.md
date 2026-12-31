@@ -4,6 +4,12 @@ Notable changes to `memd` (`context-vault`).
 
 ## Unreleased
 
+- **Multi-skill audit fixes (`memd/`, `memd_fetch/`, `cli/`, docs)** (`feature/audit-fixes`):
+  - **Security & RBAC**: filtered `move_memory` `affected_backlinks` through `scope_allow_sql` (preventing `user:<other>` name leaks) and resolved each referrer's `link_scopes` (preserving `team:<slug>` links); narrowed `get_restore_snapshot` `supersedes_ref` lookup to the memory's `link_scopes`; enforced per-user transcript subdirectory containment in `inbox_add` when `user_id` and `MEMD_HOST_TRANSCRIPTS_DIR` are set; added `allow_register=not read_only` to `resolve_key` so read-only tokens cannot mutate `project_keys`; added RFC 6052/8215 NAT64 prefixes (`64:ff9b::/96`, `64:ff9b:1::/48`) to `memd_fetch/policy.py` `_ALWAYS_BLOCKED`.
+  - **Correctness & Scale**: added migration `012_inbox_user_pk.sql` keying `inbox` uniqueness on `(session_id, COALESCE(user_id, nil UUID))`; resolved `team_projects` for `BOOTSTRAP_ADMIN` in `Memd._effective_link_scopes` and `dream_report`; passed `link_scopes_fn` to `dream.find_broken_links`; intersected `scope_filter` and `scope_allow_sql` in `PostgresStore` read queries; converted `lookup_token` to read-first with conditional `last_used_at` updates (60s throttle); batched `_relink` lookups/inserts; cached `_OP_PARAMS` in `memd/server.py`; reused one `httpx.AsyncClient` across `ingest_url` crawls; bounded `inbox.excerpt` memory usage with a tail `deque`; avoided double HTML decode in `memd_fetch/app.py`; extracted shared `Memd._index_document` post-read ingest pipeline.
+  - **CLI & Docs**: added `user:<slug>` (`users/<slug>/`) and `team:<slug>` (`teams/<slug>/`) export support in `cli/memd_cli.py`; synchronized `INSTRUCTIONS`, docstrings, `--scope` help text, `docs/reference.md`, `README.md` (including `/docs:ro` shared-mount note), `AGENTS.md`, and `Dockerfile` label.
+  - **Tests**: added `tests/test_db.py` and targeted regression tests for all fixes.
+
 - **Docs, glossary, ADR, and reverse-proxy setup guide (`GLOSSARY.md`, `docs/adr/0005-single-instance-rbac-and-access-policy.md`, `docs/reference.md`, `docs/clients.md`, `README.md`)** (#56, part of #49):
   - Added **User** and **Team** definitions to `GLOSSARY.md` alongside **Scope**, **Scope Visibility**, and **Principal**.
   - Added `docs/adr/0005-single-instance-rbac-and-access-policy.md` documenting single-instance RBAC, strict `user:<slug>` privacy, normalized `project_owners`, and pure zero-I/O `AccessPolicy`.

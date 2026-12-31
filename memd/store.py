@@ -22,6 +22,7 @@ from .policy import (
     generate_token,
     hash_token,
     is_uuid,
+    resolve_link_scopes,
 )
 from .search import CANDIDATES, SIM_WEIGHT, Hit, boost, rrf, scope_allow_sql, scope_filter, tsquery_from
 from .validation import (
@@ -433,6 +434,40 @@ class MemdStore(MemoryStore, HooksInboxStore, DocumentStore, Protocol):
         ...
 
 
+def _scope_where(
+    scope: str | None,
+    col: str,
+    allowed_scopes: frozenset[str] | None,
+    owner_user_slug: str | None,
+) -> tuple[str, list[Any]]:
+    """Intersect an optional requested scope with caller RBAC visibility.
+
+    For a ``project:<key>`` query where ``allowed_scopes`` includes owning
+    ``team:<slug>`` scope(s) (as supplied by ``Memd._effective_link_scopes``),
+    preserve those team scopes while still excluding other projects and users.
+    """
+    parts: list[str] = []
+    args: list[Any] = []
+    if scope is not None:
+        team_in_allowed = (
+            sorted(s for s in allowed_scopes if s.startswith("team:"))
+            if (allowed_scopes is not None and scope.startswith("project:"))
+            else []
+        )
+        if team_in_allowed:
+            parts.append(f"{col} = ANY(%s::text[])")
+            args.append(["global", scope, *team_in_allowed])
+        else:
+            p, pa = scope_filter(scope, col)
+            parts.append(p)
+            args += pa
+    if allowed_scopes is not None or scope is None:
+        p, pa = scope_allow_sql(allowed_scopes, col, owner_user_slug=owner_user_slug)
+        parts.append(p)
+        args += pa
+    return " AND ".join(parts), args
+
+
 class PostgresStore:
     """Postgres/pgvector adapter implementing MemdStore."""
 
@@ -498,18 +533,24 @@ class PostgresStore:
         link_scopes: tuple[str, ...] | None = None,
     ) -> None:
         await conn.execute("DELETE FROM links WHERE src_id = %s", (mem_id,))
-        targets = {slug for raw in dream.LINK_RE.findall(body) if (slug := dream.link_slug(raw))}
+        targets = sorted({slug for raw in dream.LINK_RE.findall(body) if (slug := dream.link_slug(raw))})
+        if not targets:
+            return
         allowed = list(link_scopes) if link_scopes is not None else [scope, "global"]
-        for target in targets:
-            cur = await conn.execute(
-                "SELECT id FROM memories WHERE name = %s AND scope = ANY(%s::text[]) "
-                "ORDER BY array_position(%s::text[], scope) LIMIT 1",
-                (target, allowed, allowed),
+        rows = await (
+            await conn.execute(
+                "SELECT DISTINCT ON (name) id FROM memories "
+                "WHERE name = ANY(%s::text[]) AND scope = ANY(%s::text[]) "
+                "ORDER BY name, array_position(%s::text[], scope)",
+                (targets, allowed, allowed),
             )
-            row = await cur.fetchone()
-            if row and row["id"] != mem_id:
-                await conn.execute(
-                    "INSERT INTO links (src_id, dst_id) VALUES (%s, %s) ON CONFLICT DO NOTHING", (mem_id, row["id"])
+        ).fetchall()
+        edges = [(mem_id, r["id"]) for r in rows if r["id"] != mem_id]
+        if edges:
+            async with conn.cursor() as cur:
+                await cur.executemany(
+                    "INSERT INTO links (src_id, dst_id) VALUES (%s, %s) ON CONFLICT DO NOTHING",
+                    edges,
                 )
 
     async def _resolve_supersedes(
@@ -850,15 +891,39 @@ class PostgresStore:
                     (updated["id"],),
                 )
             ).fetchall()
+            owner_teams: dict[str, str] = {}
+            proj_keys = sorted({
+                src["scope"].removeprefix("project:")
+                for src in incoming
+                if src["scope"].startswith("project:")
+            })
+            if proj_keys:
+                po_rows = await (
+                    await conn.execute(
+                        "SELECT po.key, tm.slug AS team_slug "
+                        "FROM project_owners po JOIN teams tm ON tm.id = po.team_id "
+                        "WHERE po.key = ANY(%s::text[])",
+                        (proj_keys,),
+                    )
+                ).fetchall()
+                owner_teams = {r["key"]: r["team_slug"] for r in po_rows}
+
+            def _backlink_visible(s: str) -> bool:
+                if allowed_scopes is not None:
+                    return s in allowed_scopes
+                return not s.startswith("user:") or (owner_user_slug is not None and s == f"user:{owner_user_slug}")
+
             affected_backlinks: list[str] = []
             scope_changed = final_scope != row["scope"]
             name_changed = final_name != row["name"]
             for src in incoming:
-                lost_visibility = scope_changed and final_scope != "global" and src["scope"] != final_scope
+                src_scope = src["scope"]
+                src_link_scopes = resolve_link_scopes(src_scope, owner_teams)
+                lost_visibility = scope_changed and final_scope not in src_link_scopes
                 if lost_visibility:
-                    await self._relink(conn, src["id"], src["scope"], src["body"])
-                if lost_visibility or name_changed:
-                    affected_backlinks.append(f"{src['scope']}/{src['name']}")
+                    await self._relink(conn, src["id"], src_scope, src["body"], link_scopes=src_link_scopes)
+                if (lost_visibility or name_changed) and _backlink_visible(src_scope):
+                    affected_backlinks.append(f"{src_scope}/{src['name']}")
         return {
             "from": {"scope": row["scope"], "name": row["name"]},
             "memory": updated,
@@ -888,12 +953,12 @@ class PostgresStore:
             if exact_scope:
                 conds.append("scope = %s")
                 args.append(scope)
-            elif allowed_scopes is not None:
-                sf, sargs = scope_allow_sql(allowed_scopes, "scope", owner_user_slug=owner_user_slug)
-                conds.append(sf)
-                args += sargs
+                if allowed_scopes is not None:
+                    sf, sargs = scope_allow_sql(allowed_scopes, "scope", owner_user_slug=owner_user_slug)
+                    conds.append(sf)
+                    args += sargs
             else:
-                sf, sargs = scope_filter(scope)
+                sf, sargs = _scope_where(scope, "scope", allowed_scopes, owner_user_slug)
                 conds.append(sf)
                 args += sargs
         else:
@@ -972,8 +1037,28 @@ class PostgresStore:
             snap = h["snapshot"]
             if "supersedes" in snap:
                 if snap["supersedes"]:
+                    row_scope = row["scope"]
+                    row_teams: dict[str, str] = {}
+                    if row_scope.startswith("project:"):
+                        proj_key = row_scope.removeprefix("project:")
+                        po = await (
+                            await conn.execute(
+                                "SELECT tm.slug AS team_slug "
+                                "FROM project_owners po JOIN teams tm ON tm.id = po.team_id "
+                                "WHERE po.key = %s",
+                                (proj_key,),
+                            )
+                        ).fetchone()
+                        if po:
+                            row_teams[proj_key] = po["team_slug"]
+                    sup_scopes = resolve_link_scopes(row_scope, row_teams)
+                    eff_allowed = (
+                        frozenset(sup_scopes) & allowed_scopes
+                        if allowed_scopes is not None
+                        else frozenset(sup_scopes)
+                    )
                     sup_allow, sup_args = scope_allow_sql(
-                        allowed_scopes, "scope", owner_user_slug=owner_user_slug
+                        eff_allowed, "scope", owner_user_slug=owner_user_slug
                     )
                     srow = await (
                         await conn.execute(
@@ -1016,17 +1101,14 @@ class PostgresStore:
         allowed_scopes: frozenset[str] | None = None,
         owner_user_slug: str | None = None,
     ) -> list[dict[str, Any]]:
-        if allowed_scopes is not None or scope is None:
-            sf, sargs = scope_allow_sql(allowed_scopes, "m.scope", owner_user_slug=owner_user_slug)
-        else:
-            sf, sargs = scope_filter(scope, "m.scope")
+        where_scope, args = _scope_where(scope, "m.scope", allowed_scopes, owner_user_slug)
         async with self.pool.connection() as conn:
             return await (
                 await conn.execute(
                     "SELECT m.id, m.name, m.scope, m.description, m.body, m.updated_at, "
                     "(SELECT count(*) FROM memory_chunks mc WHERE mc.memory_id = m.id) AS nchunks "
-                    f"FROM memories m WHERE m.status = 'active' AND {sf} ORDER BY m.scope, m.name",
-                    sargs,
+                    f"FROM memories m WHERE m.status = 'active' AND {where_scope} ORDER BY m.scope, m.name",
+                    args,
                 )
             ).fetchall()
 
@@ -1059,16 +1141,10 @@ class PostgresStore:
         allowed_scopes: frozenset[str] | None = None,
         owner_user_slug: str | None = None,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
-        if allowed_scopes is not None or scope is None:
-            sf, sargs = scope_allow_sql(allowed_scopes, "scope", owner_user_slug=owner_user_slug)
-            sfm, sm_args = scope_allow_sql(allowed_scopes, "m.scope", owner_user_slug=owner_user_slug)
-            sfa, sa_args = scope_allow_sql(allowed_scopes, "a.scope", owner_user_slug=owner_user_slug)
-            sfb, sb_args = scope_allow_sql(allowed_scopes, "b.scope", owner_user_slug=owner_user_slug)
-        else:
-            sf, sargs = scope_filter(scope)
-            sfm, sm_args = scope_filter(scope, "m.scope")
-            sfa, sa_args = scope_filter(scope, "a.scope")
-            sfb, sb_args = scope_filter(scope, "b.scope")
+        sf, sargs = _scope_where(scope, "scope", allowed_scopes, owner_user_slug)
+        sfm, sm_args = _scope_where(scope, "m.scope", allowed_scopes, owner_user_slug)
+        sfa, sa_args = _scope_where(scope, "a.scope", allowed_scopes, owner_user_slug)
+        sfb, sb_args = _scope_where(scope, "b.scope", allowed_scopes, owner_user_slug)
         async with self.pool.connection() as conn, conn.transaction():
             await conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             await conn.execute("SET LOCAL statement_timeout = '10s'")
@@ -1125,10 +1201,7 @@ class PostgresStore:
     ) -> tuple[list[str], list[str]]:
         """Vector and FTS rankings (ID lists) for one table."""
         scope_col = "d.scope" if table == "chunks" else ("m.scope" if table == "memory_chunks" else "scope")
-        if allowed_scopes is not None or scope is None:
-            sf, sargs = scope_allow_sql(allowed_scopes, scope_col, owner_user_slug=owner_user_slug)
-        else:
-            sf, sargs = scope_filter(scope, scope_col)
+        sf, sargs = _scope_where(scope, scope_col, allowed_scopes, owner_user_slug)
         if table == "memories":
             base = f"FROM memories WHERE status = 'active' AND {sf} {extra}"
             id_col = "id"
@@ -1480,6 +1553,8 @@ class PostgresStore:
         repo_ids: list[str] | None = None,
         scope_unknown: bool = False,
         user_id: str | None = None,
+        user_slug: str | None = None,
+        host_transcripts_dir: str = "",
     ) -> dict[str, Any]:
         return await hooks_inbox.inbox_add(
             self.pool,
@@ -1490,6 +1565,8 @@ class PostgresStore:
             repo_ids=repo_ids,
             scope_unknown=scope_unknown,
             user_id=user_id,
+            user_slug=user_slug,
+            host_transcripts_dir=host_transcripts_dir,
         )
 
     async def inbox_review(
@@ -1502,6 +1579,7 @@ class PostgresStore:
         retry_unreadable: bool = False,
         dismiss_unreadable: bool = False,
         user_id: str | None = None,
+        user_slug: str | None = None,
     ) -> dict[str, Any]:
         return await hooks_inbox.inbox_review(
             self.pool,
@@ -1512,6 +1590,7 @@ class PostgresStore:
             retry_unreadable=retry_unreadable,
             dismiss_unreadable=dismiss_unreadable,
             user_id=user_id,
+            user_slug=user_slug,
         )
 
     async def inbox_done(self, session_ids: list[str], *, user_id: str | None = None) -> dict[str, Any]:
@@ -1618,14 +1697,9 @@ class PostgresStore:
         owner_user_slug: str | None = None,
     ) -> list[dict[str, Any]]:
         conds, args = ["d.status = %s::doc_status"], [status]
-        if allowed_scopes is not None or scope is None:
-            sf, sargs = scope_allow_sql(allowed_scopes, "d.scope", owner_user_slug=owner_user_slug)
-            conds.append(sf)
-            args += sargs
-        elif scope:
-            sf, sargs = scope_filter(scope, "d.scope")
-            conds.append(sf)
-            args += sargs
+        sf, sargs = _scope_where(scope, "d.scope", allowed_scopes, owner_user_slug)
+        conds.append(sf)
+        args += sargs
         if tag:
             conds.append("%s = ANY(d.tags)")
             args.append(tag)
@@ -1848,21 +1922,30 @@ class PostgresStore:
         async with self.pool.connection() as conn, conn.transaction():
             row = await (
                 await conn.execute(
-                    "UPDATE api_tokens t SET last_used_at = now() "
-                    "FROM users u "
-                    "WHERE t.user_id = u.id "
-                    "  AND t.token_hash = %s "
+                    "SELECT t.id::text AS token_id, u.id::text AS user_id, u.slug, u.display_name, "
+                    "  u.role AS instance_role, t.read_only, t.token_prefix, t.label, "
+                    "  t.expires_at, t.last_used_at "
+                    "FROM api_tokens t JOIN users u ON t.user_id = u.id "
+                    "WHERE t.token_hash = %s "
                     "  AND u.active = true "
                     "  AND t.revoked_at IS NULL "
-                    "  AND (t.expires_at IS NULL OR t.expires_at > now()) "
-                    "RETURNING t.id::text AS token_id, u.id::text AS user_id, u.slug, u.display_name, "
-                    "  u.role AS instance_role, t.read_only, t.token_prefix, t.label, "
-                    "  t.expires_at, t.last_used_at",
+                    "  AND (t.expires_at IS NULL OR t.expires_at > now())",
                     (digest,),
                 )
             ).fetchone()
             if not row:
                 return None
+            updated_row = await (
+                await conn.execute(
+                    "UPDATE api_tokens SET last_used_at = now() "
+                    "WHERE id = %s::uuid "
+                    "  AND (last_used_at IS NULL OR last_used_at < now() - interval '60 seconds') "
+                    "RETURNING last_used_at",
+                    (row["token_id"],),
+                )
+            ).fetchone()
+            if updated_row is not None:
+                row = {**row, "last_used_at": updated_row["last_used_at"]}
             user_id = row["user_id"]
             team_rows = await (
                 await conn.execute(
@@ -1996,3 +2079,13 @@ class PostgresStore:
                 (project_key, team["id"]),
             )
             return {"project_key": project_key, "owner_user_slug": None, "team_slug": team_slug}
+
+    async def get_team_projects(self) -> dict[str, str]:
+        async with self.pool.connection() as conn:
+            rows = await (
+                await conn.execute(
+                    "SELECT po.key, tm.slug AS team_slug "
+                    "FROM project_owners po JOIN teams tm ON tm.id = po.team_id"
+                )
+            ).fetchall()
+        return {r["key"]: r["team_slug"] for r in rows}

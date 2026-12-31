@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 import time
 from typing import Any
@@ -46,6 +47,8 @@ async def resolve_key(
     memo_cache: dict[tuple[str, tuple[str, ...]], tuple[float, str]],
     project_key: str | None,
     repo_ids: list[str] | None,
+    *,
+    allow_register: bool = True,
 ) -> str | None:
     """Map the hook's directory-name key to a key unique to the repository.
 
@@ -55,6 +58,7 @@ async def resolve_key(
     repository registered under a name keeps the plain name, and another repository with
     the same name gets `<name>-<first 8 chars of its first id>` (hook_session_start tells
     the user). Without repo_ids (`git config memd.key`), the key is used as given.
+    When ``allow_register`` is False (read-only tokens), only existing mappings are read.
     """
     if not project_key:
         return None
@@ -68,6 +72,13 @@ async def resolve_key(
     memo = memo_cache.get(memo_key)
     if memo and time.monotonic() - memo[0] < KEY_MEMO_TTL:  # saves the registry round trip per prompt
         return memo[1]
+    if not allow_register:
+        known = await (
+            await conn.execute("SELECT repo_id, key FROM project_keys WHERE repo_id = ANY(%s)", (repo_ids,))
+        ).fetchall()
+        by_id = {r["repo_id"]: r["key"] for r in known}
+        key = next((by_id[r] for r in repo_ids if r in by_id), None)
+        return key if key is not None else project_key
     async with conn.transaction():
         # Serialise registrations of one name, so two new repositories can't both take it.
         await conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (project_key,))
@@ -143,7 +154,7 @@ async def hook_session_start(
 ) -> str:
     async with pool.connection() as conn:
         requested = project_key
-        project_key = await resolve_key(conn, memo_cache, project_key, repo_ids)
+        project_key = await resolve_key(conn, memo_cache, project_key, repo_ids, allow_register=not read_only)
         scope = f"project:{project_key}" if project_key else None
         scope_allowed = scope is not None and (allowed_scopes is None or scope in allowed_scopes)
         note = await key_note(conn, requested, project_key) if (repo_ids and scope_allowed) else None
@@ -247,7 +258,7 @@ async def hook_prompt(
     prompt = prompt[:PROMPT_MAX_CHARS]
     qvec = await embed_query(prompt)
     async with pool.connection() as conn:
-        project_key = await resolve_key(conn, memo_cache, project_key, repo_ids)
+        project_key = await resolve_key(conn, memo_cache, project_key, repo_ids, allow_register=not read_only)
         exclude: set[str] = set()
         own_sql, own_args = _owner_sql(user_id)
         if session_id:
@@ -323,31 +334,40 @@ async def inbox_add(
     scope_unknown: bool = False,
     *,
     user_id: str | None = None,
+    user_slug: str | None = None,
+    host_transcripts_dir: str = "",
 ) -> dict[str, Any]:
     if not session_id or not transcript_path:
         raise MemdError("session_id and transcript_path are required")
     if not transcript_path.startswith("/"):
         raise MemdError("transcript_path must be an absolute path")
+    if user_id is not None and host_transcripts_dir:
+        if not user_slug:
+            raise MemdError("forbidden: user_slug required for multi-user transcript access")
+        if not os.path.isabs(host_transcripts_dir):
+            raise MemdError("MEMD_HOST_TRANSCRIPTS_DIR must be an absolute path")
+        user_root = os.path.normpath(os.path.join(host_transcripts_dir, user_slug))
+        norm = os.path.normpath(transcript_path)
+        if os.path.commonpath([norm, user_root]) != user_root:
+            raise MemdError(f"forbidden: transcript_path must be inside {user_root}")
     async with pool.connection() as conn:
         project_key = await resolve_key(conn, memo_cache, project_key, repo_ids)
-        cur = await conn.execute(
+        await conn.execute(
             "INSERT INTO inbox (session_id, transcript_path, project_key, scope_unknown, user_id) "
             "VALUES (%s, %s, %s, %s, %s::uuid) "
-            "ON CONFLICT (session_id) DO UPDATE SET transcript_path = EXCLUDED.transcript_path, "
+            "ON CONFLICT (session_id, COALESCE(user_id, '00000000-0000-0000-0000-000000000000'::uuid)) "
+            "DO UPDATE SET transcript_path = EXCLUDED.transcript_path, "
             "project_key = COALESCE(EXCLUDED.project_key, inbox.project_key), "
             "scope_unknown = (EXCLUDED.project_key IS NULL AND (EXCLUDED.scope_unknown OR inbox.scope_unknown)), "
-            "queued_at = now(), reviewed_at = NULL, unreadable_at = NULL, last_error = NULL "
-            "WHERE inbox.user_id IS NOT DISTINCT FROM EXCLUDED.user_id",
+            "queued_at = now(), reviewed_at = NULL, unreadable_at = NULL, last_error = NULL",
             (session_id, transcript_path, project_key, bool(scope_unknown and not project_key), user_id),
         )
-        if cur.rowcount == 0:
-            raise MemdError("forbidden: session_id belongs to another user")
     return {"status": "queued", "session_id": session_id}
 
 
-def read_transcript(settings, transcript_path: str, max_chars: int) -> str:
+def read_transcript(settings, transcript_path: str, max_chars: int, *, user_slug: str | None = None) -> str:
     """Blocking (path resolution and file reads): call through a worker thread."""
-    path = inbox.map_path(transcript_path, settings.host_transcripts_dir, settings.transcripts_dir)
+    path = inbox.map_path(transcript_path, settings.host_transcripts_dir, settings.transcripts_dir, user_slug=user_slug)
     return inbox.excerpt(path, max_chars)
 
 
@@ -361,6 +381,7 @@ async def inbox_review(
     dismiss_unreadable: bool = False,
     *,
     user_id: str | None = None,
+    user_slug: str | None = None,
 ) -> dict[str, Any]:
     limit = clamp_int(limit, "limit", 1, 5)
     max_chars = clamp_int(max_chars, "max_chars", 1, 500_000)
@@ -398,7 +419,11 @@ async def inbox_review(
                 if len(items) >= limit:
                     break
                 try:
-                    text = await anyio.to_thread.run_sync(read_transcript, settings, r["transcript_path"], max_chars)
+                    text = await anyio.to_thread.run_sync(
+                        lambda tp=r["transcript_path"]: read_transcript(
+                            settings, tp, max_chars, user_slug=user_slug if user_id is not None else None
+                        )
+                    )
                 except (OSError, ValueError) as exc:  # inbox.TranscriptPathError is a ValueError
                     # Never drop a session on a guess: a missing file may be pruned or may be a
                     # wrong mount or MEMD_HOST_TRANSCRIPTS_DIR. Park it with the reason; the

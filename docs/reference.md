@@ -23,7 +23,7 @@ so all four hint booleans remain `false`).
 
 `MemoryType` is one of `user`, `feedback`, `project`, or `reference`.
 `scope` is `global`, `project:<key>` (matching `^project:[A-Za-z0-9._-]{1,200}$`),
-`user:<slug>`, or `team:<slug>` (matching `^[a-z0-9][a-z0-9-]{0,63}$`).
+`user:<slug>`, or `team:<slug>` (with `<slug>` matching `^[a-z0-9][a-z0-9-]{0,63}$`).
 Multi-user/team RBAC is enforced via `memd/auth.py` (`Authenticator`) and
 `memd/policy.py` (`AccessPolicy`) across all MCP tools, RPC ops, hooks,
 **Transcript Inbox**, **Session Injections**, documents, stats, backfill, and
@@ -35,7 +35,7 @@ Multi-user/team RBAC is enforced via `memd/auth.py` (`Authenticator`) and
 
 | Tool | Parameters | Description |
 |------|------------|-------------|
-| `memd_search` | `query: str`, `scope?: str`, `type?: MemoryType`, `k: int = 5` (clamped `1..25`), `tags?: list[str]`, `tag_mode: "any" \| "all" = "any"`, `since?: str`, `until?: str`, `include_expired: bool = False` | Hybrid full-text + semantic search (RRF) over memories and ingested document chunks (`type`, `tags`, `since`, or `until` restricts search to memories only; `tag_mode="any"` is OR, `"all"` is AND). `tags` filters and stored memory/document tags are normalized to lowercase kebab-case. `scope`: `project:<key>` searches global + that project; `global` searches global only; omitted searches all scopes. `since`/`until` accept ISO-8601 timestamps with timezone and filter `updated_at` on memories. Active memories past `expires_at` are hidden unless `include_expired=true`; memory results include `expires_at` when set (omitted when unset). |
+| `memd_search` | `query: str`, `scope?: str`, `type?: MemoryType`, `k: int = 5` (clamped `1..25`), `tags?: list[str]`, `tag_mode: "any" \| "all" = "any"`, `since?: str`, `until?: str`, `include_expired: bool = False` | Hybrid full-text + semantic search (RRF) over memories and ingested document chunks (`type`, `tags`, `since`, or `until` restricts search to memories only; `tag_mode="any"` is OR, `"all"` is AND). `tags` filters and stored memory/document tags are normalized to lowercase kebab-case. `scope`: `project:<key>` searches global + that project; `global` searches global only; omitted searches all authorized scopes (excluding other users' `user:<slug>` scopes). `since`/`until` accept ISO-8601 timestamps with timezone and filter `updated_at` on memories. Active memories past `expires_at` are hidden unless `include_expired=true`; memory results include `expires_at` when set (omitted when unset). |
 | `memd_get` | `name: str`, `scope?: str` | Return full memory body, metadata (including `expires_at` when set), `[[name]]` links, and lineage (`supersedes` / `superseded_by` when present). Pass `scope` if the name exists in multiple scopes. |
 | `memd_save` | `name: str`, `type: MemoryType`, `description: str`, `body: str`, `scope: str`, `tags?: list[str]`, `expires_at?: str`, `supersedes?: str`, `force: bool = False` | Create a memory (`name` is slugified to kebab-case `^[a-z0-9][a-z0-9-]{0,99}$`; `tags` are normalized to unique lowercase kebab-case slugs, max 32). Optional `expires_at` (ISO-8601 with timezone; past timestamps are allowed with a non-blocking `warning`) hides the memory from default search/recall after expiry; optional `supersedes` accepts a memory name (same scope or `global`) or `scope/name`. Records advisory `source` from `X-Memd-Client` header → MCP `clientInfo.name` → `"mcp"` (normalized to a lowercase slug, max 64 chars). Refuses text matching `memd/guard.py` and near-duplicates above `MEMD_DEDUP_THRESHOLD` unless `force=true`. Memories over `480` estimated tokens are split into child chunks in `memory_chunks` for full search recall and return `chunks` plus a non-blocking `warning`. |
 | `memd_update` | `name: str`, `reason: str`, `scope?: str`, `description?: str`, `body?: str`, `type?: MemoryType`, `status?: "active"`, `tags?: list[str]`, `expires_at?: str`, `supersedes?: str` | Update given fields and snapshot the previous version in `memory_history`. `tags` replaces the list when provided (pass `[]` to clear); omit to keep existing tags. `expires_at` and `supersedes` accept `""` to clear (omit to keep existing); past `expires_at` emits a non-blocking `warning`, and self-supersede is refused. `status="active"` revives an archived memory; use `memd_forget` to archive. Memories over `480` estimated tokens are re-chunked in `memory_chunks` and return `chunks` plus a non-blocking `warning`. |
@@ -89,7 +89,10 @@ Every endpoint except `GET /healthz` requires `Authorization: Bearer <token>`.
 `team_remove_member`, `token_issue`, `token_list`, `token_revoke`,
 `project_assign`.
 
-Note that `history`, `restore`, `hook_session_start`, `hook_prompt`, `inbox_add`,
+Note that `history`, `restore`, `hook_session_start`, `hook_prompt`, `inbox_add`
+(for multi-user tokens, `transcript_path` must remain under
+`<MEMD_HOST_TRANSCRIPTS_DIR>/<user_slug>/`, verified both at queue time and after
+symlink resolution at review time),
 `backfill_memory_chunks` (optional `scope` arg; chunks pre-existing oversized
 active memories that have no `memory_chunks` rows yet), `stats`, `whoami`
 (returns the authenticated caller's non-secret `Principal` summary), and the
@@ -237,3 +240,4 @@ advisory lock and are recorded in `schema_migrations`.
 | `009_memory_expires_at.sql` | Adds nullable `expires_at timestamptz` and partial index `memories_expires_at` (`WHERE expires_at IS NOT NULL`) for expiration sweeps/reports, plus partial index `memories_supersedes` (`WHERE supersedes IS NOT NULL`) for `superseded_by` lookups. |
 | `010_multi_user.sql` | Adds `users`, `teams`, `team_members`, `api_tokens` (SHA-256 `token_hash` hex CHECK + `token_prefix`), and normalized `project_owners` (keyed by canonical project `key`); expands `scope` CHECK constraints on `memories` and `documents` for `user:<slug>` and `team:<slug>`; adds nullable `created_by`/`updated_by` and `inbox`/`session_injections` `user_id` columns. |
 | `011_session_injections_user_pk.sql` | Replaces `session_injections_pkey` with unique expression index `session_injections_user_session_item` on `(session_id, item_id, COALESCE(user_id, '00000000-0000-0000-0000-000000000000'::uuid))` so concurrent users sharing a `session_id` (including bootstrap admin `NULL` rows) stay isolated. |
+| `012_inbox_user_pk.sql` | Replaces `inbox_pkey` with unique expression index `inbox_user_session` on `(session_id, COALESCE(user_id, '00000000-0000-0000-0000-000000000000'::uuid))` so concurrent users sharing a `session_id` cannot collide or leak ownership. |

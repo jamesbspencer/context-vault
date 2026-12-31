@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -38,11 +38,14 @@ def find_broken_links(
     rows: Iterable[Mapping[str, Any]],
     active_keys: set[tuple[str, str]],
     limit: int = 50,
+    *,
+    link_scopes_fn: Callable[[str], tuple[str, ...]] | None = None,
 ) -> tuple[list[dict[str, str]], int]:
     """Find [[wikilink]] references in active memory bodies that have no active target.
 
     Mirrors `_relink` scope resolution: a target resolves if an active memory with
-    that slug exists in the memory's own scope or in `global`.
+    that slug exists in any scope returned by ``link_scopes_fn(scope)`` (defaulting
+    to the memory's own scope and ``global``).
     """
     broken: list[dict[str, str]] = []
     total = 0
@@ -50,11 +53,12 @@ def find_broken_links(
         name = row["name"]
         scope = row["scope"]
         body = row.get("body") or ""
+        scopes = link_scopes_fn(scope) if link_scopes_fn is not None else (scope, "global")
         targets = sorted({slug for raw in LINK_RE.findall(body) if (slug := link_slug(raw))})
         for target in targets:
             if target == name:
                 continue
-            if (scope, target) in active_keys or ("global", target) in active_keys:
+            if any((s, target) in active_keys for s in scopes):
                 continue
             total += 1
             if len(broken) < limit:

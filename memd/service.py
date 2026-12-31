@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import anyio
+import httpx
 import numpy as np
 import psycopg
 from psycopg_pool import AsyncConnectionPool
@@ -18,7 +19,7 @@ from .client import sanitize_source
 from .config import Settings
 from .embed import Embedder
 from .errors import MemdError
-from .policy import BOOTSTRAP_ADMIN, AccessPolicy, Principal
+from .policy import BOOTSTRAP_ADMIN, AccessPolicy, Principal, resolve_link_scopes
 from .search import Hit
 from .store import MemdStore, PostgresStore
 from .validation import (
@@ -94,6 +95,18 @@ class Memd:
             "owned_projects": sorted(p.owned_projects),
             "team_projects": dict(p.team_projects),
         }
+
+    async def _effective_link_scopes(self, scope: str) -> tuple[str, ...]:
+        """Resolve link visibility scopes, loading team ownership for BOOTSTRAP_ADMIN."""
+        if (
+            self.principal.is_bootstrap
+            and scope.startswith("project:")
+            and not self.principal.team_projects
+            and hasattr(self.store, "get_team_projects")
+        ):
+            team_projects = await self.store.get_team_projects()
+            return resolve_link_scopes(scope, team_projects)
+        return self.policy.link_scopes(scope)
 
     # ── embeddings (CPU-bound: off the event loop) ─────────────────────────
     async def _embed_query(self, text: str) -> np.ndarray:
@@ -184,7 +197,7 @@ class Memd:
             force=force,
             dedup_threshold=self.s.dedup_threshold,
             created_by=self.principal.user_id,
-            link_scopes=self.policy.link_scopes(scope),
+            link_scopes=await self._effective_link_scopes(scope),
         )
         if "duplicate" in saved:
             dup = saved["duplicate"]
@@ -305,7 +318,7 @@ class Memd:
                 chunk_pairs=chunk_pairs,
                 reason=reason,
                 updated_by=self.principal.user_id,
-                link_scopes=self.policy.link_scopes(row["scope"]),
+                link_scopes=await self._effective_link_scopes(row["scope"]),
             )
             if updated is None:
                 continue
@@ -393,7 +406,7 @@ class Memd:
             to_scope=to_scope,
             target_name=target_name,
             updated_by=self.principal.user_id,
-            link_scopes=self.policy.link_scopes(dst_scope),
+            link_scopes=await self._effective_link_scopes(dst_scope),
             allowed_scopes=self.policy.visible_scopes(None),
             owner_user_slug=self.principal.slug,
         )
@@ -432,7 +445,7 @@ class Memd:
         allowed = (
             frozenset({scope})
             if (scope and exact_scope)
-            else (frozenset(self.policy.link_scopes(scope)) if scope else self.policy.visible_scopes(None))
+            else (frozenset(await self._effective_link_scopes(scope)) if scope else self.policy.visible_scopes(None))
         )
         rows = await self.store.list_memories(
             scope=scope,
@@ -524,7 +537,7 @@ class Memd:
         _tag_filter(tags, tag_mode, "tags")
         if qvec is None:
             qvec = await self._embed_query(query)
-        allowed = frozenset(self.policy.link_scopes(scope)) if scope else self.policy.visible_scopes(None)
+        allowed = frozenset(await self._effective_link_scopes(scope)) if scope else self.policy.visible_scopes(None)
         return await self.store.hybrid_search(
             query=query,
             scope=scope,
@@ -678,6 +691,8 @@ class Memd:
             repo_ids=repo_ids,
             scope_unknown=scope_unknown,
             user_id=self.principal.user_id,
+            user_slug=self.principal.slug,
+            host_transcripts_dir=getattr(self.s, "host_transcripts_dir", ""),
         )
 
     async def inbox_review(
@@ -698,6 +713,7 @@ class Memd:
             retry_unreadable=retry_unreadable,
             dismiss_unreadable=dismiss_unreadable,
             user_id=self.principal.user_id,
+            user_slug=self.principal.slug,
         )
 
     async def inbox_done(self, session_ids: list[str]) -> dict[str, Any]:
@@ -747,87 +763,97 @@ class Memd:
         if follow:
             max_pages = _clamp_int(self.s.crawl_max_pages if max_pages is None else max_pages, "max_pages", 0, 500)
             depth = _clamp_int(self.s.crawl_depth if depth is None else depth, "depth", 0, 3)
-        root, links = await self._ingest_one(url, scope, tags, note, refresh, want_links=follow)
-        if not follow:
-            return root
-        try:
-            root_url = ingest.normalize_url(root["url"])
-        except ingest.IngestError:
-            root_url = root["url"]
-        seen = {ingest.normalize_url(url), root_url}
-        # Links are compared after normalize_url (lower-cased host), so derive the base from the
-        # normalized URL too, or a mixed-case or explicit-port redirect target matches nothing.
-        base = ingest.subpage_base(root_url)
-        # A section's landing page (e.g. /v2.15/rancher-manager) often links only to its
-        # siblings (/v2.15/getting-started/...). With nothing below it, look one level up.
-        if not any(self._is_candidate(link, base, seen) for link in links):
-            up = ingest.parent_base(base)
-            if up and any(self._is_candidate(link, up, seen) for link in links):
-                base = up
-        counts: Counter[str] = Counter()
-        pages: list[dict[str, Any]] = []
-        failed: list[dict[str, str]] = []
-        over_limit = 0
-        # Breadth-first, one level at a time; pages within a level are fetched and embedded
-        # concurrently (bounded), since one slow host would otherwise serialise the whole crawl.
-        limiter = anyio.CapacityLimiter(CRAWL_CONCURRENCY)
-        reported: dict[str, int | None] = {root["url"]: None}  # final URL -> index in pages
-        level_links = list(links) if depth else []
-        for level in range(1, depth + 1):
-            batch: list[str] = []
-            for link in level_links:
-                try:
-                    link = ingest.normalize_url(link)
-                except ingest.IngestError:
-                    continue
-                if link in seen or link in reported or not ingest.is_subpage(link, base):
-                    continue
-                seen.add(link)
-                if len(pages) + len(failed) + len(batch) >= max_pages:
-                    over_limit += 1
-                    continue
-                batch.append(link)
-            results: list[Any] = [None] * len(batch)
-
-            async def one(i: int, link: str, want_links: bool, out: list[Any]) -> None:
-                async with limiter:
+        async with httpx.AsyncClient(timeout=60.0) as http_client:
+            root, links = await self._ingest_one(
+                url, scope, tags, note, refresh, want_links=follow, http_client=http_client
+            )
+            if not follow:
+                return root
+            try:
+                root_url = ingest.normalize_url(root["url"])
+            except ingest.IngestError:
+                root_url = root["url"]
+            seen = {ingest.normalize_url(url), root_url}
+            # Links are compared after normalize_url (lower-cased host), so derive the base from the
+            # normalized URL too, or a mixed-case or explicit-port redirect target matches nothing.
+            base = ingest.subpage_base(root_url)
+            # A section's landing page (e.g. /v2.15/rancher-manager) often links only to its
+            # siblings (/v2.15/getting-started/...). With nothing below it, look one level up.
+            if not any(self._is_candidate(link, base, seen) for link in links):
+                up = ingest.parent_base(base)
+                if up and any(self._is_candidate(link, up, seen) for link in links):
+                    base = up
+            counts: Counter[str] = Counter()
+            pages: list[dict[str, Any]] = []
+            failed: list[dict[str, str]] = []
+            over_limit = 0
+            # Breadth-first, one level at a time; pages within a level are fetched and embedded
+            # concurrently (bounded), since one slow host would otherwise serialise the whole crawl.
+            limiter = anyio.CapacityLimiter(CRAWL_CONCURRENCY)
+            reported: dict[str, int | None] = {root["url"]: None}  # final URL -> index in pages
+            level_links = list(links) if depth else []
+            for level in range(1, depth + 1):
+                batch: list[str] = []
+                for link in level_links:
                     try:
-                        out[i] = await self._ingest_one(
-                            link, scope, tags, None, refresh, parent_id=root["document_id"], want_links=want_links
-                        )
-                    except MemdError as exc:
-                        out[i] = exc
-                    except Exception as exc:  # one bad page must not abort the others
-                        log.exception("sub-page %s failed", link)
-                        out[i] = exc
+                        link = ingest.normalize_url(link)
+                    except ingest.IngestError:
+                        continue
+                    if link in seen or link in reported or not ingest.is_subpage(link, base):
+                        continue
+                    seen.add(link)
+                    if len(pages) + len(failed) + len(batch) >= max_pages:
+                        over_limit += 1
+                        continue
+                    batch.append(link)
+                results: list[Any] = [None] * len(batch)
 
-            async with anyio.create_task_group() as tg:
-                for i, link in enumerate(batch):
-                    tg.start_soon(one, i, link, level < depth, results)
-            level_links = []
-            for link, res in zip(batch, results, strict=True):
-                if isinstance(res, BaseException):
-                    failed.append({"url": link, "error": f"{str(res) or type(res).__name__}"[:300]})
-                    continue
-                page, sub = res
-                entry = {"title": page["title"], "url": page["url"], "status": page["status"], "chunks": page["chunks"]}
-                if page["url"] in reported:
-                    # Another link in this crawl redirected to the same page. Report it once,
-                    # with the status of the run that stored it.
-                    idx = reported[page["url"]]
-                    if idx is not None and pages[idx]["status"] == "unchanged" and page["status"] != "unchanged":
-                        counts[pages[idx]["status"]] -= 1
-                        counts[page["status"]] += 1
-                        pages[idx] = entry
-                    continue
-                reported[page["url"]] = len(pages)
-                counts[page["status"]] += 1
-                pages.append(entry)
-                if level < depth:
-                    for s in sub:
-                        norm = self._candidate_url(s, base, seen)
-                        if norm is not None and norm not in reported:
-                            level_links.append(norm)
+                async def one(i: int, link: str, want_links: bool, out: list[Any]) -> None:
+                    async with limiter:
+                        try:
+                            out[i] = await self._ingest_one(
+                                link,
+                                scope,
+                                tags,
+                                None,
+                                refresh,
+                                parent_id=root["document_id"],
+                                want_links=want_links,
+                                http_client=http_client,
+                            )
+                        except MemdError as exc:
+                            out[i] = exc
+                        except Exception as exc:  # one bad page must not abort the others
+                            log.exception("sub-page %s failed", link)
+                            out[i] = exc
+
+                async with anyio.create_task_group() as tg:
+                    for i, link in enumerate(batch):
+                        tg.start_soon(one, i, link, level < depth, results)
+                level_links = []
+                for link, res in zip(batch, results, strict=True):
+                    if isinstance(res, BaseException):
+                        failed.append({"url": link, "error": f"{str(res) or type(res).__name__}"[:300]})
+                        continue
+                    page, sub = res
+                    entry = {"title": page["title"], "url": page["url"], "status": page["status"], "chunks": page["chunks"]}
+                    if page["url"] in reported:
+                        # Another link in this crawl redirected to the same page. Report it once,
+                        # with the status of the run that stored it.
+                        idx = reported[page["url"]]
+                        if idx is not None and pages[idx]["status"] == "unchanged" and page["status"] != "unchanged":
+                            counts[pages[idx]["status"]] -= 1
+                            counts[page["status"]] += 1
+                            pages[idx] = entry
+                        continue
+                    reported[page["url"]] = len(pages)
+                    counts[page["status"]] += 1
+                    pages.append(entry)
+                    if level < depth:
+                        for s in sub:
+                            norm = self._candidate_url(s, base, seen)
+                            if norm is not None and norm not in reported:
+                                level_links.append(norm)
         root["subpages"] = {
             "under": base,
             "depth": depth,
@@ -854,6 +880,79 @@ class Memd:
     def _is_candidate(cls, link: str, base: str, seen: set[str]) -> bool:
         return cls._candidate_url(link, base, seen) is not None
 
+    async def _index_document(
+        self,
+        *,
+        existing: dict[str, Any] | None,
+        url: str,
+        final_url: str,
+        raw_title: str,
+        raw_text: str,
+        content_type: str | None,
+        scope: str,
+        tags: list[str] | None,
+        note: str | None,
+        parent_id: str | None = None,
+        etag: str | None = None,
+        last_modified: str | None = None,
+        links: list[str] | None = None,
+        update_http_meta: bool = False,
+        lookup_final_url: bool = False,
+        empty_text_msg: str,
+        empty_chunks_msg: str,
+        chunk_limit_label: str,
+        suggestion: str | None = None,
+    ) -> dict[str, Any]:
+        """Shared post-read ingest pipeline for web and local documents."""
+        text, title, redactions, content_hash = await documents.prepare_and_hash(
+            raw_title,
+            raw_text,
+            max_text_bytes=self.s.max_text_bytes,
+            empty_text_msg=empty_text_msg,
+        )
+        if not existing and lookup_final_url:
+            existing = await self.store.lookup_document_by_final_url(final_url, scope)
+        if existing and existing["content_hash"] == content_hash:
+            return await self.store.mark_document_unchanged(
+                existing,
+                title=title,
+                final_url=final_url,
+                tags=tags,
+                note=note,
+                etag=etag,
+                last_modified=last_modified,
+                links=links,
+                update_http_meta=update_http_meta,
+                updated_by=self.principal.user_id,
+            )
+        chunks = await documents.chunk_off_loop(
+            text,
+            max_chunks=self.s.max_chunks,
+            empty_chunks_msg=empty_chunks_msg,
+            chunk_limit_label=chunk_limit_label,
+        )
+        embs = await self._embed_passages([f"{c.heading_path}\n{c.text}" if c.heading_path else c.text for c in chunks])
+        meta = (final_url, title, content_type or "", content_hash, etag, last_modified, text, redactions, links)
+        try:
+            doc_id, status = await self._store_document(
+                existing, meta, url, scope, tags, note, parent_id, chunks, embs
+            )
+        except psycopg.errors.UniqueViolation:
+            out = await self.store.handle_document_unique_violation(existing, final_url, title, scope, url)
+            if out is None:
+                raise
+            return out
+        return documents.build_ingested_response(
+            status=status,
+            doc_id=doc_id,
+            title=title,
+            final_url=final_url,
+            content_type=content_type,
+            chunks=chunks,
+            redactions=redactions,
+            suggestion=suggestion,
+        )
+
     async def _ingest_one(
         self,
         url: str,
@@ -863,6 +962,7 @@ class Memd:
         refresh: bool,
         parent_id: str | None = None,
         want_links: bool = False,
+        http_client: httpx.AsyncClient | None = None,
     ) -> tuple[dict[str, Any], list[str]]:
         """Ingest a single page. Returns its result and the links found on it."""
         try:
@@ -888,6 +988,7 @@ class Memd:
                 url,
                 etag=existing["etag"] if conditional else None,
                 last_modified=existing["last_modified"] if conditional else None,
+                client=http_client,
             )
         except ingest.IngestError as exc:
             raise MemdError(f"could not ingest {url}: {exc}") from exc
@@ -905,56 +1006,28 @@ class Memd:
 
         links = [str(x) for x in (fetched.get("links") or [])][:1000]
         final_url = fetched["final_url"]
-        text, title, redactions, content_hash = await documents.prepare_and_hash(
-            fetched.get("title") or final_url,
-            fetched["text"],
-            max_text_bytes=self.s.max_text_bytes,
+        out = await self._index_document(
+            existing=existing,
+            url=url,
+            final_url=final_url,
+            raw_title=fetched.get("title") or final_url,
+            raw_text=fetched["text"],
+            content_type=fetched.get("content_type"),
+            scope=scope,
+            tags=tags,
+            note=note,
+            parent_id=parent_id,
+            etag=fetched.get("etag"),
+            last_modified=fetched.get("last_modified"),
+            links=links,
+            update_http_meta=True,
+            lookup_final_url=True,
             empty_text_msg="refused: no readable text was extracted from the page",
-        )
-
-        if not existing:
-            existing = await self.store.lookup_document_by_final_url(final_url, scope)
-        if existing and existing["content_hash"] == content_hash:
-            out = await self.store.mark_document_unchanged(
-                existing,
-                title=title,
-                final_url=final_url,
-                tags=tags,
-                note=note,
-                etag=fetched.get("etag"),
-                last_modified=fetched.get("last_modified"),
-                links=links,
-                update_http_meta=True,
-                updated_by=self.principal.user_id,
-            )
-            return out, links
-
-        chunks = await documents.chunk_off_loop(
-            text,
-            max_chunks=self.s.max_chunks,
             empty_chunks_msg="refused: the page produced no indexable text",
             chunk_limit_label="page",
-        )
-        embs = await self._embed_passages([f"{c.heading_path}\n{c.text}" if c.heading_path else c.text for c in chunks])
-
-        meta = (final_url, title, fetched.get("content_type", ""), content_hash, fetched.get("etag"), fetched.get("last_modified"), text, redactions, links)
-        try:
-            doc_id, status = await self._store_document(existing, meta, url, scope, tags, note, parent_id, chunks, embs)
-        except psycopg.errors.UniqueViolation:
-            out = await self.store.handle_document_unique_violation(existing, final_url, title, scope, url)
-            if out is None:
-                raise
-            return out, links
-        return documents.build_ingested_response(
-            status=status,
-            doc_id=doc_id,
-            title=title,
-            final_url=final_url,
-            content_type=fetched.get("content_type"),
-            chunks=chunks,
-            redactions=redactions,
             suggestion="Offer to save a short `reference` memory (what the page covers and why it matters) that names this URL.",
-        ), links
+        )
+        return out, links
 
     async def _store_document(self, existing, meta, url, scope, tags, note, parent_id, chunks, embs):
         return await self.store.store_document(
@@ -1066,47 +1139,19 @@ class Memd:
         except local_docs.LocalDocError as exc:
             raise MemdError(str(exc)) from None
 
-        text, title, redactions, content_hash = await documents.prepare_and_hash(
-            raw_title,
-            raw_text,
-            max_text_bytes=self.s.max_text_bytes,
+        return await self._index_document(
+            existing=existing,
+            url=local_uri,
+            final_url=local_uri,
+            raw_title=raw_title,
+            raw_text=raw_text,
+            content_type=content_type,
+            scope=scope,
+            tags=tags,
+            note=note,
             empty_text_msg="refused: no readable text was found in the file",
-        )
-
-        if existing and existing["content_hash"] == content_hash:
-            return await self.store.mark_document_unchanged(
-                existing,
-                title=title,
-                final_url=local_uri,
-                tags=tags,
-                note=note,
-                updated_by=self.principal.user_id,
-            )
-
-        chunks = await documents.chunk_off_loop(
-            text,
-            max_chunks=self.s.max_chunks,
             empty_chunks_msg="refused: the file produced no indexable text",
             chunk_limit_label="file",
-        )
-        embs = await self._embed_passages([f"{c.heading_path}\n{c.text}" if c.heading_path else c.text for c in chunks])
-
-        meta = (local_uri, title, content_type, content_hash, None, None, text, redactions, None)
-        try:
-            doc_id, status = await self._store_document(existing, meta, local_uri, scope, tags, note, None, chunks, embs)
-        except psycopg.errors.UniqueViolation:
-            out = await self.store.handle_document_unique_violation(existing, local_uri, title, scope, local_uri)
-            if out is None:
-                raise
-            return out
-        return documents.build_ingested_response(
-            status=status,
-            doc_id=doc_id,
-            title=title,
-            final_url=local_uri,
-            content_type=content_type,
-            chunks=chunks,
-            redactions=redactions,
         )
 
     async def doc_search(self, query: str, scope: str | None = None, k: int = 5) -> list[dict[str, Any]]:
@@ -1151,7 +1196,7 @@ class Memd:
                 raise MemdError("tag must be a string")
             if tag.strip():
                 norm_tag = normalize_tags([tag])[0]
-        allowed = frozenset(self.policy.link_scopes(scope)) if scope else self.policy.visible_scopes(None)
+        allowed = frozenset(await self._effective_link_scopes(scope)) if scope else self.policy.visible_scopes(None)
         rows = await self.store.list_documents(
             scope=scope,
             tag=norm_tag,
@@ -1255,7 +1300,7 @@ class Memd:
         expiring_soon_days = _clamp_int(expiring_soon_days, "expiring_soon_days", 1, 365)
 
         max_dist = max(0.0, 1.0 - threshold)
-        allowed = frozenset(self.policy.link_scopes(scope)) if scope else self.policy.visible_scopes(None)
+        allowed = frozenset(await self._effective_link_scopes(scope)) if scope else self.policy.visible_scopes(None)
         active_rows, pair_rows, stale_rows = await self.store.fetch_dream_snapshot(
             scope=scope,
             max_dist=max_dist,
@@ -1266,7 +1311,14 @@ class Memd:
         )
 
         active_keys = {(r["scope"], r["name"]) for r in active_rows}
-        broken_links, broken_total = dream.find_broken_links(active_rows, active_keys, limit=max_pairs)
+        link_scopes_fn = self.policy.link_scopes
+        if self.principal.is_bootstrap and not self.principal.team_projects and hasattr(self.store, "get_team_projects"):
+            tp = await self.store.get_team_projects()
+            if tp:
+                link_scopes_fn = lambda s: resolve_link_scopes(s, tp)  # noqa: E731
+        broken_links, broken_total = dream.find_broken_links(
+            active_rows, active_keys, limit=max_pairs, link_scopes_fn=link_scopes_fn
+        )
         oversized_memories, oversized_total = dream.find_oversized_memories(active_rows, limit=max_pairs)
         expired_memories, expired_total, expiring_memories, expiring_total = dream.find_expiring_memories(
             active_rows, expiring_soon_days=expiring_soon_days, limit=max_pairs

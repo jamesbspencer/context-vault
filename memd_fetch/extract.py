@@ -28,10 +28,11 @@ def _decode(body: bytes, charset: str | None) -> str:
     return body.decode("utf-8", errors="replace")
 
 
-def extract_html(body: bytes, url: str, charset: str | None = None) -> tuple[str, str]:
+def extract_html(body: bytes, url: str, charset: str | None = None, *, html: str | None = None) -> tuple[str, str]:
     import trafilatura
 
-    html = _decode(body, charset)
+    if html is None:
+        html = _decode(body, charset)
     text = trafilatura.extract(
         html,
         url=url,
@@ -68,11 +69,11 @@ class _LinkParser(HTMLParser):
             self.hrefs.append(a["href"])
 
 
-def extract_links(body: bytes, url: str, charset: str | None = None) -> list[str]:
+def extract_links(body: bytes, url: str, charset: str | None = None, *, html: str | None = None) -> list[str]:
     """Absolute http(s) links in an HTML page, without fragments, in page order, de-duplicated."""
     parser = _LinkParser(url)
     try:
-        parser.feed(_decode(body, charset))
+        parser.feed(html if html is not None else _decode(body, charset))
         parser.close()
     except Exception:  # noqa: BLE001 - malformed HTML: keep what was parsed
         pass
@@ -139,9 +140,10 @@ def extract(
     charset: str | None = None,
     *,
     max_text_bytes: int = 1_000_000,
+    html: str | None = None,
 ) -> tuple[str, str]:
     if content_type in ("text/html", "application/xhtml+xml"):
-        return extract_html(body, url, charset)
+        return extract_html(body, url, charset, html=html)
     if content_type == "application/pdf":
         return extract_pdf(body, url, max_text_bytes=max_text_bytes)
     if content_type in ("text/plain", "text/markdown", "text/x-markdown"):

@@ -23,7 +23,7 @@ FROM ${PYTHON_IMAGE}
 # Re-declared (no default) so the runtime loads the model that was baked in.
 ARG MEMD_MODEL
 LABEL org.opencontainers.image.title=memd \
-      org.opencontainers.image.description="Local-only memory service for Claude Code"
+      org.opencontainers.image.description="Local-only memory service for AI coding assistants"
 COPY --from=build /venv /venv
 COPY --from=build /models /models
 COPY --from=build /app /app

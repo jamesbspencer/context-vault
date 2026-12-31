@@ -7,6 +7,7 @@ import json
 import os
 import re
 import stat
+from collections import deque
 from pathlib import Path
 
 _REMINDER = re.compile(r"<system-reminder>.*?</system-reminder>", re.S)
@@ -17,8 +18,13 @@ class TranscriptPathError(ValueError):
     pass
 
 
-def map_path(host_path: str, host_root: str, container_root: str) -> Path:
-    """Map a host transcript path into the read-only mount, refusing anything outside it."""
+def map_path(host_path: str, host_root: str, container_root: str, *, user_slug: str | None = None) -> Path:
+    """Map a host transcript path into the read-only mount, refusing anything outside it.
+
+    When ``user_slug`` is provided (multi-user token), the resolved path must remain
+    strictly inside ``<container_root>/<user_slug>/`` so directory symlinks cannot
+    escape into another user's transcripts.
+    """
     if not host_root:
         raise TranscriptPathError("MEMD_HOST_TRANSCRIPTS_DIR is not configured")
     host_root = os.path.normpath(host_root)
@@ -32,6 +38,12 @@ def map_path(host_path: str, host_root: str, container_root: str) -> Path:
     root = Path(container_root).resolve()
     if mapped != root and root not in mapped.parents:
         raise TranscriptPathError("transcript path escapes the transcripts mount")
+    if user_slug is not None:
+        user_root = Path(container_root, user_slug).resolve()
+        if user_root != root and root not in user_root.parents:
+            raise TranscriptPathError("user transcript directory escapes the transcripts mount")
+        if mapped == user_root or user_root not in mapped.parents:
+            raise TranscriptPathError(f"transcript escapes user directory {user_slug!r}")
     return mapped
 
 
@@ -63,8 +75,13 @@ def excerpt(path: Path, max_chars: int = 30_000, max_file_bytes: int = MAX_TRANS
             raise TranscriptPathError(f"transcript is not a regular file: {path.name}")
         if st.st_size > max_file_bytes:
             raise TranscriptPathError(f"transcript exceeds {max_file_bytes:,} bytes: {path.name}")
-        turns: list[str] = []
         bytes_read = 0
+        head_limit = max_chars // 4
+        tail_limit = max_chars - head_limit
+        head_buf = ""
+        tail_chunks: deque[str] = deque()
+        tail_len = 0
+        total_len = 0
         with os.fdopen(fd, "rb", closefd=False) as fh:
             for raw_line in fh:
                 bytes_read += len(raw_line)
@@ -80,12 +97,21 @@ def excerpt(path: Path, max_chars: int = 30_000, max_file_bytes: int = MAX_TRANS
                     continue
                 msg = rec.get("message") or {}
                 text = _REMINDER.sub("", _text_of(msg.get("content"))).strip()
-                if text:
-                    turns.append(f"[{role}] {text}")
+                if not text:
+                    continue
+                turn = f"[{role}] {text}"
+                piece = turn if total_len == 0 else "\n\n" + turn
+                total_len += len(piece)
+                if len(head_buf) < max_chars + 1:
+                    head_buf += piece[: max_chars + 1 - len(head_buf)]
+                tail_chunks.append(piece)
+                tail_len += len(piece)
+                # Drop leading chunks once we have safely more than tail_limit characters.
+                while tail_chunks and tail_len - len(tail_chunks[0]) >= tail_limit:
+                    tail_len -= len(tail_chunks.popleft())
     finally:
         os.close(fd)
-    full = "\n\n".join(turns)
-    if len(full) <= max_chars:
-        return full
-    head = max_chars // 4
-    return full[:head] + "\n\n[… middle of session omitted …]\n\n" + full[-(max_chars - head):]
+    if total_len <= max_chars:
+        return head_buf
+    tail = "" if tail_limit == 0 else "".join(tail_chunks)[-tail_limit:]
+    return head_buf[:head_limit] + "\n\n[… middle of session omitted …]\n\n" + tail

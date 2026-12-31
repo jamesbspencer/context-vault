@@ -164,7 +164,7 @@ project ownership, and per-user API tokens.
 
 ```
 memd/                 MCP server package (server.py: tools and HTTP app; service.py: logic)
-  migrations/         numbered SQL migrations (001–011), applied in order at startup
+  migrations/         numbered SQL migrations (001–012), applied in order at startup
   requirements.txt    direct dependencies
   constraints.txt     full pinned dependency set
 memd_fetch/           URL fetcher service (policy.py: address policy)
@@ -273,7 +273,7 @@ curl -s http://127.0.0.1:7811/healthz    # {"status":"ok","version":"0.1.3"}
 ```
 
 On first start, the memd logs show migrations `001_init.sql` through
-`011_session_injections_user_pk.sql` being applied, then `memd 0.1.3 ready`.
+`012_inbox_user_pk.sql` being applied, then `memd 0.1.3 ready`.
 
 ### 4. Connect your AI client
 
@@ -371,7 +371,10 @@ configured token's `AccessPolicy` scope, and a read-only op allowlist
 `user:<slug>` scopes are strictly private (even from admins), team roles
 (`owner`, `editor`, `viewer`) govern `team:<slug>` and assigned `project:<key>`
 scopes, and transcript inbox items and session-injection tracking are isolated
-per user. For setup steps, see [Team quick start](#team-quick-start),
+per user. Note that the optional `/docs:ro` mount used by `memd_ingest_local` is
+shared across users when enabled (any writable member can ingest files mounted
+there), so only mount shared reference docs in multi-user deployments. For setup
+steps, see [Team quick start](#team-quick-start),
 [GLOSSARY.md](GLOSSARY.md), and
 [ADR-0005](docs/adr/0005-single-instance-rbac-and-access-policy.md).
 
@@ -443,7 +446,7 @@ memd reads its settings from the environment (`memd/config.py`):
 | `MEMD_MODEL_DIR` | none (`/models` in image) | Local cache directory for the baked-in model |
 | `MEMD_EMBEDDER` | `fastembed` | `fake` gives deterministic vectors for tests |
 | `MEMD_TRANSCRIPTS_DIR` | `/transcripts` | Container path where Claude Code transcripts are mounted |
-| `MEMD_HOST_TRANSCRIPTS_DIR` | none (`$HOME/.claude/projects` in compose) | Host path prefix rewritten to `MEMD_TRANSCRIPTS_DIR` when reading queued transcripts |
+| `MEMD_HOST_TRANSCRIPTS_DIR` | none (`$HOME/.claude/projects` in compose) | Host path prefix rewritten to `MEMD_TRANSCRIPTS_DIR` when reading queued transcripts (multi-user tokens must stay under `<MEMD_HOST_TRANSCRIPTS_DIR>/<user_slug>/`) |
 | `MEMD_DOCS_DIR`, `MEMD_LOCAL_MAX_FILES` | `/docs`, `100` | Read-only local documents mount path for `memd_ingest_local` and default directory scan limit (max `500`) |
 | `MEMD_HOOK_MIN_SIM_MEMORY` / `_DOC` | `0.65` / `0.70` (`0.68` / `0.78` in compose) | Similarity thresholds for prompt-hook recall |
 | `MEMD_DEDUP_THRESHOLD` | `0.95` | Similarity above which `memd_save` refuses a near-duplicate |
