@@ -4,6 +4,13 @@ Notable changes to `memd` (`context-vault`).
 
 ## Unreleased
 
+- **Typed `[[link]]` relationships, 1–2 hop traversal, and bi-temporal `as_of` queries (`memd/migrations/013_link_relations.sql`, `memd/temporal.py`, `memd/dream.py`, `memd/store.py`, `memd/service.py`, `memd/server.py`, docs)** (`feature/graph-and-temporal`):
+  - Added migration `013_link_relations.sql` adding `links.relation` (default `related`; allowed: `related`, `causes`, `fixes`, `contradicts`, `depends_on`, `supersedes`) plus `links_dst_id`, `links_src_relation`, `links_dst_relation`, and `memory_history_memory_changed_at` indexes.
+  - Added `dream.parse_links(body)` supporting `[[relation:target]]` alongside untyped `[[target]]` (specific relation wins over `related`, deterministic tie-breaking).
+  - Updated `get_memory` to return `link_edges` alongside unchanged `links_to`/`linked_from`, and added read-only `memd_neighbors` MCP tool + `neighbors` RPC op (bounded set-based 1–2 hop Postgres queries, depth `1..2`, direction `out|in|both`, optional `relations` filter, orphan-free edge assembly on `limit` truncation, strict scope RBAC).
+  - Added `memd/temporal.py` and bi-temporal `as_of` support on `memd_get` / `get` and `memd_search` / `search`, reconstructing point-in-time memory states from `memory_history`, `expires_at`, and `supersedes` without mutating `access_count` or adding new schema migrations (handles updates, archives, renames/moves, expiry, and `explain=true`).
+  - Added unit tests in `tests/test_graph_and_temporal.py` and updated `tests/test_documents.py` and `tests/test_mcp_annotations.py` (18 MCP tools).
+
 - **Repository & git-history ingestion (`memd/repo_ingest.py`, `memd/service.py`, `memd/server.py`, docs)** (`feature/repo-ingestion`):
   - Added `memd_ingest_repo` MCP tool and `ingest_repo` RPC op operating strictly inside `MEMD_DOCS_DIR` (`/docs:ro`) with `local_docs` containment and `O_NOFOLLOW | O_NONBLOCK` reads.
   - Prioritizes high-signal docs (`README`, `AGENTS`, `GLOSSARY`, ADRs, `docs/*`), excludes dotfiles/dotdirs, symlinks, binaries, lockfiles, secret-like filenames, and `.gitignore` entries (`git ls-files` with root `.gitignore` fallback), and optionally includes common source/config extensions (`include_code=true`).

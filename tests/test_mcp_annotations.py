@@ -56,13 +56,14 @@ def test_ann_helper_sets_all_tool_annotations_explicitly():
 
 def test_all_mcp_tools_have_explicit_annotations():
     tools = _mcp_tool_annotations()
-    assert len(tools) == 17
+    assert len(tools) == 18
     assert all(name.startswith("memd_") for name in tools)
 
     allowed_keys = {"title", "read_only", "destructive", "idempotent", "open_world"}
     read_only = {
         "memd_search",
         "memd_get",
+        "memd_neighbors",
         "memd_list",
         "memd_dream_report",
         "memd_doc_search",

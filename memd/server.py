@@ -32,6 +32,7 @@ log = logging.getLogger("memd")
 
 MemoryType = Literal["user", "feedback", "project", "reference"]
 TagMode = Literal["any", "all"]
+LinkDirection = Literal["out", "in", "both"]
 
 
 class _State:
@@ -121,6 +122,7 @@ async def memd_search(
     until: str | None = None,
     include_expired: bool = False,
     explain: bool = False,
+    as_of: str | None = None,
     ctx: Context | None = None,
 ) -> dict:
     """Hybrid (keyword + semantic) search over memories and ingested document chunks.
@@ -130,6 +132,7 @@ async def memd_search(
     since/until: optional ISO-8601 timestamps with timezone (e.g. '2027-01-01T00:00:00Z'); filters updated_at (and restricts default search to memories).
     include_expired: include active memories whose expires_at timestamp has passed (default false).
     explain: include per-hit score breakdown (ranks, similarity, RRF, boost factors, and optional rerank score). When an optional reranker is enabled, `score` reflects the reranker score (comparable within a single query response) rather than the fused RRF+boost score.
+    as_of: optional ISO-8601 timestamp with timezone; reconstructs what memories were active and valid at that point in time (memories only).
     """
     return {
         "results": await _call_tool(
@@ -145,14 +148,51 @@ async def memd_search(
             since=since,
             until=until,
             explain=explain,
+            as_of=as_of,
         )
     }
 
 
 @mcp.tool(annotations=_ann("Get Memory", read_only=True, idempotent=True))
-async def memd_get(name: str, scope: str | None = None, ctx: Context | None = None) -> dict:
-    """Full memory (body, links). Pass scope when the name exists in more than one scope."""
-    return await _call_tool("get", name, scope, _ctx=ctx)
+async def memd_get(
+    name: str,
+    scope: str | None = None,
+    as_of: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Full memory (body, links, typed link_edges). Pass scope when the name exists in more than one scope.
+
+    as_of: optional ISO-8601 timestamp with timezone to retrieve the memory's state at that point in time.
+    """
+    kwargs = {"as_of": as_of} if as_of is not None else {}
+    return await _call_tool("get", name, scope, _ctx=ctx, **kwargs)
+
+
+@mcp.tool(annotations=_ann("Memory Neighbors", read_only=True, idempotent=True))
+async def memd_neighbors(
+    name: str,
+    scope: str | None = None,
+    depth: int = 1,
+    relations: list[str] | None = None,
+    direction: LinkDirection = "both",
+    limit: int = 50,
+    ctx: Context | None = None,
+) -> dict:
+    """Traverse 1-2 hops of typed [[link]] relationships from a memory.
+
+    relations: optional filter from ('related', 'causes', 'fixes', 'contradicts', 'depends_on', 'supersedes').
+    direction: 'out', 'in', or 'both' (default).
+    """
+    return await _call_tool(
+        "neighbors",
+        name,
+        scope=scope,
+        depth=depth,
+        relations=relations,
+        direction=direction,
+        limit=limit,
+        _ctx=ctx,
+    )
 
 
 @mcp.tool(annotations=_ann("Save Memory"))
@@ -547,6 +587,7 @@ async def daydream(
 RPC_OPS = {
     "save": "save",
     "get": "get",
+    "neighbors": "neighbors",
     "update": "update",
     "forget": "forget",
     "move": "move",

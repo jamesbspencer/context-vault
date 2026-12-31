@@ -16,14 +16,14 @@ import numpy as np
 import psycopg
 from psycopg_pool import AsyncConnectionPool
 
-from . import chunker, documents, dream, guard, ingest, local_docs, repo_ingest
+from . import chunker, documents, dream, guard, ingest, local_docs, repo_ingest, temporal
 from .client import sanitize_source
 from .config import Settings
 from .embed import Embedder
 from .errors import MemdError
 from .policy import BOOTSTRAP_ADMIN, AccessPolicy, Principal, resolve_link_scopes
 from .rerank import MAX_PASSAGE_CHARS, MAX_QUERY_CHARS, Reranker
-from .search import Hit
+from .search import SIM_WEIGHT, Hit, boost_detail, build_explain, rrf
 from .store import MemdStore, PostgresStore
 from .validation import (
     DOC_STATUSES,
@@ -32,7 +32,9 @@ from .validation import (
     MEMORY_STATUSES,
     TAG_MODES,
     TYPES,
+    check_direction,
     check_scope,
+    normalize_relations,
     normalize_tags,
     parse_timestamptz,
     slugify,
@@ -225,9 +227,40 @@ class Memd:
             out["warning"] = warn
         return out
 
-    async def get(self, name: str, scope: str | None = None, count_access: bool = True) -> dict[str, Any]:
+    async def get(
+        self,
+        name: str,
+        scope: str | None = None,
+        count_access: bool = True,
+        as_of: str | None = None,
+    ) -> dict[str, Any]:
         if scope is not None:
             self.policy.require_read(scope)
+        if as_of is not None:
+            as_of_dt = parse_timestamptz(as_of, "as_of")
+            res = await self.store.get_memory_as_of(
+                name,
+                scope,
+                as_of_dt,
+                allowed_scopes=self.policy.visible_scopes(None),
+                owner_user_slug=self.principal.slug,
+            )
+            out = _memory_out(res["memory"])
+            out["links_to"] = []
+            out["linked_from"] = []
+            out["link_edges"] = []
+            if res["supersedes"]:
+                out["supersedes"] = res["supersedes"]
+            if res["superseded_by"]:
+                out["superseded_by"] = res["superseded_by"]
+            out["as_of"] = res["as_of"]
+            out["from_history"] = bool(res.get("from_history"))
+            if res.get("version_id") is not None:
+                out["version_id"] = res["version_id"]
+                out["version_changed_at"] = res.get("version_changed_at")
+            if res.get("expired_as_of"):
+                out["expired_as_of"] = True
+            return out
         res = await self.store.get_memory(
             name,
             scope,
@@ -238,11 +271,41 @@ class Memd:
         out = _memory_out(res["memory"])
         out["links_to"] = res["links_to"]
         out["linked_from"] = res["linked_from"]
+        out["link_edges"] = res.get("link_edges", [])
         if res["supersedes"]:
             out["supersedes"] = res["supersedes"]
         if res["superseded_by"]:
             out["superseded_by"] = res["superseded_by"]
         return out
+
+    async def neighbors(
+        self,
+        name: str,
+        scope: str | None = None,
+        depth: int = 1,
+        relations: list[str] | None = None,
+        direction: str = "both",
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        """Traverse 1-2 hops of typed [[link]] relationships from a memory."""
+        if scope is not None:
+            check_scope(scope)
+            self.policy.require_read(scope)
+        if isinstance(depth, bool) or not isinstance(depth, int) or depth not in (1, 2):
+            raise MemdError("depth must be 1 or 2")
+        dir_val = check_direction(direction)
+        norm_rels = normalize_relations(relations)
+        lim = _clamp_int(limit, "limit", 1, 200)
+        return await self.store.get_neighbors(
+            name,
+            scope,
+            depth=depth,
+            relations=norm_rels,
+            direction=dir_val,
+            limit=lim,
+            allowed_scopes=self.policy.visible_scopes(None),
+            owner_user_slug=self.principal.slug,
+        )
 
     async def update(
         self,
@@ -632,6 +695,11 @@ class Memd:
             }
             if r.get("expires_at") is not None:
                 out["expires_at"] = _iso(r["expires_at"])
+            if r.get("as_of") is not None:
+                out["as_of"] = r["as_of"]
+                out["from_history"] = bool(r.get("from_history"))
+            if r.get("superseded_by_as_of"):
+                out["superseded_by_as_of"] = list(r["superseded_by_as_of"])
             if explain and h.explain is not None:
                 out["explain"] = h.explain
             return out
@@ -650,6 +718,110 @@ class Memd:
             out["explain"] = h.explain
         return out
 
+    async def _search_as_of(
+        self,
+        *,
+        query: str,
+        as_of_dt: datetime,
+        scope: str | None,
+        k: int,
+        type: str | None,
+        tags: list[str] | None,
+        tag_mode: str,
+        include_expired: bool,
+        since: str | None,
+        until: str | None,
+        rerank: bool = True,
+    ) -> list[Hit]:
+        if scope:
+            check_scope(scope)
+            self.policy.require_read(scope)
+        if type is not None and type not in TYPES:
+            raise MemdError(f"type must be one of {', '.join(TYPES)}")
+        since_dt, until_dt = _parse_date_range(since, until)
+        allowed = frozenset(await self._effective_link_scopes(scope)) if scope else self.policy.visible_scopes(None)
+        rows = await self.store.list_memories_as_of(
+            as_of=as_of_dt,
+            scope=scope,
+            type=type,
+            tags=tags,
+            tag_mode=tag_mode,
+            include_expired=include_expired,
+            since_dt=since_dt,
+            until_dt=until_dt,
+            allowed_scopes=allowed,
+            owner_user_slug=self.principal.slug,
+        )
+        if not rows:
+            return []
+
+        qvec = await self._embed_query(query)
+        q_list = [float(x) for x in qvec]
+        q_norm = math.sqrt(sum(x * x for x in q_list))
+        need_embed_idx: list[int] = []
+        need_embed_texts: list[str] = []
+        for idx, r in enumerate(rows):
+            if r.get("embedding") is None:
+                need_embed_idx.append(idx)
+                need_embed_texts.append(f"{r['description']}\n\n{r['body']}")
+        if need_embed_texts:
+            embs = await self._embed_passages(need_embed_texts)
+            for idx, emb in zip(need_embed_idx, embs, strict=True):
+                rows[idx]["embedding"] = emb
+
+        sims: dict[str, float] = {}
+        lex_scores: dict[str, float] = {}
+        by_id: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            mid = str(r["id"])
+            by_id[mid] = r
+            ev_list = [float(x) for x in r["embedding"]]
+            e_norm = math.sqrt(sum(x * x for x in ev_list))
+            denom = q_norm * e_norm
+            sims[mid] = sum(a * b for a, b in zip(q_list, ev_list, strict=True)) / denom if denom > 0 else 0.0
+            lex_scores[mid] = temporal.keyword_score(query, r["name"], r["description"], r["body"])
+
+        vec_ids = [mid for mid, _ in sorted(sims.items(), key=lambda x: (-x[1], x[0]))]
+        fts_ids = [mid for mid, sc in sorted(lex_scores.items(), key=lambda x: (-x[1], x[0])) if sc > 0]
+        vec_rank = {mid: idx for idx, mid in enumerate(vec_ids, start=1)}
+        fts_rank = {mid: idx for idx, mid in enumerate(fts_ids, start=1)}
+        fused = rrf([vec_ids, fts_ids]) if fts_ids else rrf([vec_ids])
+
+        project_scope = scope if (scope and scope.startswith("project:")) else None
+        as_of_iso = as_of_dt.isoformat()
+        hits: list[Hit] = []
+        for mid, rrf_score in fused.items():
+            r = by_id[mid]
+            sim = sims[mid]
+            base = rrf_score + SIM_WEIGHT * max(sim, 0.0)
+            score, boost_factor, breakdown = boost_detail(
+                "memory",
+                base,
+                r,
+                project_scope,
+                now=as_of_dt,
+            )
+            r_out = dict(r)
+            r_out["as_of"] = as_of_iso
+            explain = build_explain(
+                source="memory_as_of",
+                vec_rank=vec_rank.get(mid),
+                fts_rank=fts_rank.get(mid),
+                rrf_score=rrf_score,
+                similarity=sim,
+                boost_factor=boost_factor,
+                boosts=breakdown,
+                fused_score=score,
+            )
+            hits.append(Hit("memory", mid, score, sim, r_out, excerpt=r["body"], explain=explain))
+
+        hits.sort(key=lambda h: (-h.score, h.id))
+        use_rerank = rerank and self.reranker is not None
+        if use_rerank:
+            search_k = max(k, min(max(int(self.s.reranker_top_k), 1), 100))
+            return await self._rerank_hits(query, hits[:search_k], k)
+        return hits[:k]
+
     async def search(
         self,
         query: str,
@@ -664,6 +836,7 @@ class Memd:
         until: str | None = None,
         count_access: bool = True,
         explain: bool = False,
+        as_of: str | None = None,
     ) -> list[dict[str, Any]]:
         norm_tags = normalize_tags(tags)
         _check_bool(include_expired, "include_expired")
@@ -671,6 +844,26 @@ class Memd:
         _check_bool(explain, "explain")
         if tag_mode not in TAG_MODES:
             raise MemdError(f"tag_mode must be one of {', '.join(TAG_MODES)}")
+        if as_of is not None:
+            as_of_dt = parse_timestamptz(as_of, "as_of")
+            if kinds is not None:
+                if not isinstance(kinds, (list, tuple)) or not kinds or not all(isinstance(x, str) for x in kinds):
+                    raise MemdError("kinds must be a non-empty list of 'memory' and/or 'doc'")
+                if "doc" in kinds or not (set(kinds) <= {"memory"}):
+                    raise MemdError("as_of is only supported for memories")
+            hits = await self._search_as_of(
+                query=query,
+                as_of_dt=as_of_dt,
+                scope=scope,
+                k=_clamp_int(k, "k", 1, 25),
+                type=type,
+                tags=norm_tags,
+                tag_mode=tag_mode,
+                include_expired=include_expired,
+                since=since,
+                until=until,
+            )
+            return [self._hit_out(h, explain=explain) for h in hits]
         if kinds is not None:
             if not isinstance(kinds, (list, tuple)) or not kinds or not all(isinstance(x, str) for x in kinds) or not (set(kinds) <= {"memory", "doc"}):
                 raise MemdError("kinds must be a non-empty list of 'memory' and/or 'doc'")

@@ -10,9 +10,30 @@ from typing import Any
 
 from . import chunker
 from .errors import MemdError
-from .validation import slugify
+from .validation import LINK_DIRECTIONS, LINK_RELATIONS, slugify
 
-LINK_RE = re.compile(r"\[\[([A-Za-z0-9_ -]{1,100})\]\]")
+LINK_RE = re.compile(
+    rf"\[\[(?:({'|'.join(LINK_RELATIONS)}):)?([A-Za-z0-9_ -]{{1,100}})\]\]",
+    re.IGNORECASE,
+)
+
+__all__ = [
+    "LINK_DIRECTIONS",
+    "LINK_RELATIONS",
+    "LINK_RE",
+    "EMBED_TOKEN_LIMIT",
+    "OVERSIZED_TOKENS",
+    "link_slug",
+    "parse_links",
+    "build_link_edges",
+    "assemble_neighbors",
+    "validate_similarity_threshold",
+    "find_broken_links",
+    "memory_token_count",
+    "oversized_warning",
+    "find_oversized_memories",
+    "find_expiring_memories",
+]
 EMBED_TOKEN_LIMIT = 512  # bge-small-en-v1.5 context window
 OVERSIZED_TOKENS = 480  # headroom for [CLS]/[SEP] and tokenizer variance
 
@@ -23,6 +44,108 @@ def link_slug(raw: str) -> str:
         return slugify(raw)
     except MemdError:
         return ""
+
+
+def parse_links(body: str) -> dict[str, str]:
+    """Extract ``{target_slug: relation}`` from ``[[target]]`` and ``[[relation:target]]`` wikilinks.
+
+    When the same target appears multiple times, a specific relation (anything
+    other than ``related``) takes precedence over ``related``; ties break by
+    sorted relation name for determinism.
+    """
+    found: dict[str, str] = {}
+    for rel_raw, target_raw in LINK_RE.findall(body):
+        slug = link_slug(target_raw)
+        if not slug:
+            continue
+        rel = rel_raw.lower() if rel_raw else "related"
+        prev = found.get(slug)
+        if prev is None:
+            found[slug] = rel
+        elif prev == "related" and rel != "related":
+            found[slug] = rel
+        elif prev != "related" and rel != "related" and rel < prev:
+            found[slug] = rel
+    return dict(sorted(found.items()))
+
+
+def build_link_edges(
+    root_ref: str,
+    out_items: Iterable[tuple[str, str]],
+    in_items: Iterable[tuple[str, str]],
+) -> list[dict[str, str]]:
+    """Build typed directional edge dicts for ``get_memory``."""
+    return [
+        {"source": root_ref, "target": ref, "relation": rel or "related", "direction": "out"}
+        for ref, rel in out_items
+    ] + [
+        {"source": ref, "target": root_ref, "relation": rel or "related", "direction": "in"}
+        for ref, rel in in_items
+    ]
+
+
+def assemble_neighbors(
+    root: Mapping[str, Any],
+    node_edges: Iterable[tuple[int, Mapping[str, Any], str, str, str]],
+    *,
+    depth: int,
+    direction: str,
+    relations: list[str] | None,
+    limit: int,
+) -> dict[str, Any]:
+    """Assemble deduplicated neighbor nodes and orphan-free edges from walk results.
+
+    Each item in ``node_edges`` is ``(hop_depth, node_row, src_ref, dst_ref, relation)``.
+    """
+    ordered = sorted(
+        node_edges,
+        key=lambda item: (item[0], item[1]["scope"], item[1]["name"], item[4]),
+    )
+    root_ref = f"{root['scope']}/{root['name']}"
+    nodes_by_ref: dict[str, dict[str, Any]] = {}
+    candidate_edges: list[tuple[str, str, str]] = []
+    for hop_depth, r, src_ref, dst_ref, rel in ordered:
+        ref = f"{r['scope']}/{r['name']}"
+        if ref != root_ref and ref not in nodes_by_ref:
+            if len(nodes_by_ref) < limit:
+                nodes_by_ref[ref] = {
+                    "ref": ref,
+                    "name": r["name"],
+                    "scope": r["scope"],
+                    "type": r["type"],
+                    "description": r["description"],
+                    "status": r["status"],
+                    "depth": int(hop_depth),
+                }
+        if src_ref and dst_ref and rel:
+            candidate_edges.append((src_ref, dst_ref, rel))
+
+    included = {root_ref, *nodes_by_ref}
+    edges_seen: set[tuple[str, str, str]] = set()
+    edges: list[dict[str, str]] = []
+    for src_ref, dst_ref, rel in candidate_edges:
+        if src_ref not in included or dst_ref not in included:
+            continue
+        key = (src_ref, dst_ref, rel)
+        if key not in edges_seen:
+            edges_seen.add(key)
+            edges.append({"source": src_ref, "target": dst_ref, "relation": rel})
+
+    return {
+        "root": {
+            "ref": root_ref,
+            "name": root["name"],
+            "scope": root["scope"],
+            "type": root["type"],
+            "description": root["description"],
+            "status": root["status"],
+        },
+        "depth": depth,
+        "direction": direction,
+        "relations": relations,
+        "nodes": list(nodes_by_ref.values()),
+        "edges": edges,
+    }
 
 
 def validate_similarity_threshold(value: Any, lo: float = 0.5, hi: float = 1.0) -> float:
@@ -54,7 +177,7 @@ def find_broken_links(
         scope = row["scope"]
         body = row.get("body") or ""
         scopes = link_scopes_fn(scope) if link_scopes_fn is not None else (scope, "global")
-        targets = sorted({slug for raw in LINK_RE.findall(body) if (slug := link_slug(raw))})
+        targets = sorted(parse_links(body))
         for target in targets:
             if target == name:
                 continue
