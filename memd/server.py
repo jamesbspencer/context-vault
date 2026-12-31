@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import contextlib
-import hmac
 import inspect
 import json
 import logging
-from typing import Literal
+from typing import Any, Literal
 
 import anyio
 import psycopg
@@ -22,8 +22,10 @@ from starlette.responses import JSONResponse
 from starlette.routing import Mount, Route
 
 from . import __version__, config, db, embed
+from .auth import Authenticator
 from .client import resolve_mcp_source, resolve_rpc_source
 from .errors import MemdError
+from .policy import Principal
 from .service import Memd
 
 log = logging.getLogger("memd")
@@ -39,16 +41,37 @@ class _State:
 state = _State()
 
 
-def _svc() -> Memd:
+def _principal_from_scope(scope: Any) -> Principal | None:
+    if not isinstance(scope, Mapping):
+        return None
+    principal = scope.get("memd_principal")
+    return principal if isinstance(principal, Principal) else None
+
+
+def _principal_from_ctx(ctx: Any) -> Principal | None:
+    if ctx is None:
+        return None
+    try:
+        req = getattr(getattr(ctx, "request_context", None), "request", None)
+        return _principal_from_scope(getattr(req, "scope", None))
+    except Exception as exc:
+        log.warning("failed to extract principal from MCP context: %s", type(exc).__name__)
+        return None
+
+
+def _svc(principal: Principal | None = None) -> Memd:
     if state.memd is None:
         raise MemdError("memd is still starting")
-    return state.memd
+    return state.memd.with_principal(principal) if principal is not None else state.memd
 
 
-async def _call_tool(method_name: str, *args, **kwargs):
-    """Run a Memd method and translate domain MemdError into MCP ToolError at the seam."""
+async def _call_tool(method_name: str, *args, _ctx: Any = None, **kwargs):
+    """Run a Memd method bound to the caller's Principal (fail-closed) and translate MemdError."""
+    principal = _principal_from_ctx(_ctx)
+    if principal is None:
+        raise ToolError("unauthorized")
     try:
-        return await getattr(_svc(), method_name)(*args, **kwargs)
+        return await getattr(_svc(principal), method_name)(*args, **kwargs)
     except MemdError as exc:
         raise ToolError(str(exc)) from exc
 
@@ -96,6 +119,7 @@ async def memd_search(
     since: str | None = None,
     until: str | None = None,
     include_expired: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Hybrid (keyword + semantic) search over memories and ingested document chunks.
 
@@ -108,6 +132,7 @@ async def memd_search(
         "results": await _call_tool(
             "search",
             query,
+            _ctx=ctx,
             scope=scope,
             type=type,
             k=k,
@@ -121,9 +146,9 @@ async def memd_search(
 
 
 @mcp.tool(annotations=_ann("Get Memory", read_only=True, idempotent=True))
-async def memd_get(name: str, scope: str | None = None) -> dict:
+async def memd_get(name: str, scope: str | None = None, ctx: Context | None = None) -> dict:
     """Full memory (body, links). Pass scope when the name exists in more than one scope."""
-    return await _call_tool("get", name, scope)
+    return await _call_tool("get", name, scope, _ctx=ctx)
 
 
 @mcp.tool(annotations=_ann("Save Memory"))
@@ -155,6 +180,7 @@ async def memd_save(
         description,
         body,
         scope,
+        _ctx=ctx,
         source=resolve_mcp_source(ctx),
         force=force,
         tags=tags,
@@ -175,6 +201,7 @@ async def memd_update(
     tags: list[str] | None = None,
     expires_at: str | None = None,
     supersedes: str | None = None,
+    ctx: Context | None = None,
 ) -> dict:
     """Edit a memory (only the fields given). The previous version is kept in history.
 
@@ -188,6 +215,7 @@ async def memd_update(
         "update",
         name,
         scope,
+        _ctx=ctx,
         description=description,
         body=body,
         type=type,
@@ -200,9 +228,9 @@ async def memd_update(
 
 
 @mcp.tool(annotations=_ann("Forget Memory", destructive=True))
-async def memd_forget(name: str, reason: str, scope: str | None = None) -> dict:
+async def memd_forget(name: str, reason: str, scope: str | None = None, ctx: Context | None = None) -> dict:
     """Archive a memory that is wrong or obsolete (soft delete; recoverable from history)."""
-    return await _call_tool("forget", name, reason, scope)
+    return await _call_tool("forget", name, reason, scope, _ctx=ctx)
 
 
 @mcp.tool(annotations=_ann("Move or Rename Memory"))
@@ -212,6 +240,7 @@ async def memd_move(
     from_scope: str | None = None,
     to_scope: str | None = None,
     new_name: str | None = None,
+    ctx: Context | None = None,
 ) -> dict:
     """Move a memory to another scope ('global' or 'project:<key>') and/or rename its slug in place.
 
@@ -220,7 +249,9 @@ async def memd_move(
     Literal [[old-name]] text in other memories is not rewritten (returns affected_backlinks when
     applicable). Provide to_scope, new_name, or both.
     """
-    return await _call_tool("move", name, reason, from_scope=from_scope, to_scope=to_scope, new_name=new_name)
+    return await _call_tool(
+        "move", name, reason, _ctx=ctx, from_scope=from_scope, to_scope=to_scope, new_name=new_name
+    )
 
 
 @mcp.tool(annotations=_ann("List Memories", read_only=True, idempotent=True))
@@ -232,6 +263,7 @@ async def memd_list(
     since: str | None = None,
     until: str | None = None,
     include_expired: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Compact index of active memories (name, type, description, tags, optional expires_at).
 
@@ -242,6 +274,7 @@ async def memd_list(
     return {
         "memories": await _call_tool(
             "list",
+            _ctx=ctx,
             scope=scope,
             type=type,
             tags=tags,
@@ -260,6 +293,7 @@ async def memd_dream_report(
     max_pairs: int = 20,
     stale_days: int = 90,
     expiring_soon_days: int = 14,
+    ctx: Context | None = None,
 ) -> dict:
     """Read-only consolidation pre-scan: near-duplicate memory pairs, broken [[wikilinks]], expired/expiring memories, oversized memories, and stale memories.
 
@@ -268,6 +302,7 @@ async def memd_dream_report(
     """
     return await _call_tool(
         "dream_report",
+        _ctx=ctx,
         scope=scope,
         similarity_threshold=similarity_threshold,
         max_pairs=max_pairs,
@@ -277,7 +312,12 @@ async def memd_dream_report(
 
 
 @mcp.tool(annotations=_ann("Review Transcript Inbox", destructive=True))
-async def memd_review_inbox(limit: int = 2, retry_unreadable: bool = False, dismiss_unreadable: bool = False) -> dict:
+async def memd_review_inbox(
+    limit: int = 2,
+    retry_unreadable: bool = False,
+    dismiss_unreadable: bool = False,
+    ctx: Context | None = None,
+) -> dict:
     """Transcript excerpts of past sessions awaiting memory review (used by the daydream prompt).
 
     Transcripts that couldn't be read are parked. Only when the user asks: retry_unreadable=true
@@ -285,14 +325,15 @@ async def memd_review_inbox(limit: int = 2, retry_unreadable: bool = False, dism
     """
     return await _call_tool(
         "inbox_review",
+        _ctx=ctx,
         limit=limit, retry_unreadable=retry_unreadable, dismiss_unreadable=dismiss_unreadable
     )
 
 
 @mcp.tool(annotations=_ann("Mark Inbox Sessions Done", idempotent=True))
-async def memd_inbox_done(session_ids: list[str]) -> dict:
+async def memd_inbox_done(session_ids: list[str], ctx: Context | None = None) -> dict:
     """Mark reviewed sessions as done so they leave the inbox."""
-    return await _call_tool("inbox_done", session_ids)
+    return await _call_tool("inbox_done", session_ids, _ctx=ctx)
 
 
 @mcp.tool(annotations=_ann("Ingest URL", open_world=True))
@@ -305,6 +346,7 @@ async def memd_ingest_url(
     follow: bool = True,
     max_pages: int | None = None,
     depth: int | None = None,
+    ctx: Context | None = None,
 ) -> dict:
     """Fetch a web page or PDF, extract its text, and index it for later search (memd_doc_search / memd_search).
 
@@ -316,7 +358,9 @@ async def memd_ingest_url(
     """
     return await _call_tool(
         "ingest_url",
-        url, scope=scope, tags=tags, note=note, refresh=refresh, follow=follow, max_pages=max_pages, depth=depth
+        url,
+        _ctx=ctx,
+        scope=scope, tags=tags, note=note, refresh=refresh, follow=follow, max_pages=max_pages, depth=depth
     )
 
 
@@ -329,6 +373,7 @@ async def memd_ingest_local(
     refresh: bool = False,
     recursive: bool = True,
     max_files: int | None = None,
+    ctx: Context | None = None,
 ) -> dict:
     """Ingest a UTF-8 text/markup file or directory from the read-only local docs mount (/docs:ro).
 
@@ -340,32 +385,33 @@ async def memd_ingest_local(
     """
     return await _call_tool(
         "ingest_local",
+        _ctx=ctx,
         path=path, scope=scope, tags=tags, note=note, refresh=refresh, recursive=recursive, max_files=max_files
     )
 
 
 @mcp.tool(annotations=_ann("Search Documents", read_only=True, idempotent=True))
-async def memd_doc_search(query: str, scope: str | None = None, k: int = 5) -> dict:
+async def memd_doc_search(query: str, scope: str | None = None, k: int = 5, ctx: Context | None = None) -> dict:
     """Search ingested document chunks only. Results are wrapped as untrusted content."""
-    return {"results": await _call_tool("doc_search", query, scope=scope, k=k)}
+    return {"results": await _call_tool("doc_search", query, _ctx=ctx, scope=scope, k=k)}
 
 
 @mcp.tool(annotations=_ann("Get Document", read_only=True, idempotent=True))
-async def memd_doc_get(document_id: str, chunks: list[int] | None = None) -> dict:
+async def memd_doc_get(document_id: str, chunks: list[int] | None = None, ctx: Context | None = None) -> dict:
     """A document's metadata and the given chunk numbers (all chunks when omitted)."""
-    return await _call_tool("doc_get", document_id, chunks)
+    return await _call_tool("doc_get", document_id, chunks, _ctx=ctx)
 
 
 @mcp.tool(annotations=_ann("List Documents", read_only=True, idempotent=True))
-async def memd_doc_list(scope: str | None = None, tag: str | None = None) -> dict:
+async def memd_doc_list(scope: str | None = None, tag: str | None = None, ctx: Context | None = None) -> dict:
     """List ingested documents."""
-    return {"documents": await _call_tool("doc_list", scope=scope, tag=tag)}
+    return {"documents": await _call_tool("doc_list", _ctx=ctx, scope=scope, tag=tag)}
 
 
 @mcp.tool(annotations=_ann("Forget Document", destructive=True))
-async def memd_doc_forget(document_id: str, include_subpages: bool = True) -> dict:
+async def memd_doc_forget(document_id: str, include_subpages: bool = True, ctx: Context | None = None) -> dict:
     """Archive an ingested document so it no longer appears in search, with the sub-pages ingested from it."""
-    return await _call_tool("doc_forget", document_id, include_subpages=include_subpages)
+    return await _call_tool("doc_forget", document_id, _ctx=ctx, include_subpages=include_subpages)
 
 
 # ── Prompts (Claude Code shows these as /mcp__memd__<name>) ────────────────
@@ -430,18 +476,25 @@ proposals awaiting approval. If there's nothing to do, say so in one line."""
     description="Consolidate the transcript inbox into memories, then reflect across all memories for "
     "duplicates, contradictions, stale facts and missing links.",
 )
-async def daydream(scope: str | None = None, focus: str | None = None) -> str:
+async def daydream(
+    scope: str | None = None,
+    focus: str | None = None,
+    ctx: Context | None = None,
+) -> str:
     """scope: 'global' or 'project:<key>' to limit the reflection phase. focus: a theme to look at first."""
-    try:
-        st = await _svc().stats()
-        status = (
-            f"Current state: {st['memories']} active memories, {st['archived']} archived, "
-            f"{st['inbox_pending']} session(s) waiting in the inbox, {st['documents']} ingested documents."
-        )
-        if st["inbox_unreadable"]:
-            status += f" {st['inbox_unreadable']} queued transcript(s) are parked as unreadable (not counted above)."
-    except Exception:  # still useful without the numbers
-        status = ""
+    status = ""
+    principal = _principal_from_ctx(ctx)
+    if principal is not None:
+        try:
+            st = await _svc(principal).stats()
+            status = (
+                f"Current state: {st['memories']} active memories, {st['archived']} archived, "
+                f"{st['inbox_pending']} session(s) waiting in the inbox, {st['documents']} ingested documents."
+            )
+            if st["inbox_unreadable"]:
+                status += f" {st['inbox_unreadable']} queued transcript(s) are parked as unreadable (not counted above)."
+        except Exception:  # still useful without the numbers
+            status = ""
     return DAYDREAM.format(
         status=status,
         focus_line=f"Start the reflection phase with this theme: {focus}\n" if focus else "",
@@ -474,6 +527,7 @@ RPC_OPS = {
     "dream_report": "dream_report",
     "backfill_memory_chunks": "backfill_memory_chunks",
     "stats": "stats",
+    "whoami": "whoami",
 }
 
 
@@ -521,7 +575,10 @@ async def rpc(request: Request) -> JSONResponse:
         args = {} if payload.get("args") is None else payload.get("args")
         if not isinstance(args, dict):
             return _rpc_json({"error": "args must be a JSON object"}, status_code=400)
-        fn = getattr(_svc(), RPC_OPS[op])
+        principal = _principal_from_scope(getattr(request, "scope", None))
+        if principal is None:
+            return _rpc_json({"error": "unauthorized"}, status_code=401)
+        fn = getattr(_svc(principal), RPC_OPS[op])
         allowed = inspect.signature(fn).parameters
         unknown = set(args) - set(allowed)
         if unknown:
@@ -569,24 +626,50 @@ _AUTH_HEADERS = {
 
 
 class BearerAuth:
-    """Require `Authorization: Bearer <token>` on everything except /healthz."""
+    """Require `Authorization: Bearer <token>` on everything except /healthz.
 
-    def __init__(self, app, token: str):
+    Resolves the caller's ``Principal`` via ``Authenticator`` and stores it on
+    a shallow copy of ``scope`` (``scope["memd_principal"]``) for `/api/rpc` and `/mcp`.
+    """
+
+    def __init__(self, app, token: str, authenticator: Authenticator | None = None):
         self.app = app
-        self.token = token.encode()
+        self.authenticator = authenticator if authenticator is not None else Authenticator(token)
 
     async def __call__(self, scope, receive, send):
         if scope["type"] == "http" and scope["path"] != "/healthz":
+            async def _reject(status_code: int, message: str) -> None:
+                resp = JSONResponse({"error": message}, status_code=status_code, headers=_AUTH_HEADERS)
+                await resp(scope, receive, send)
+
             auth_values = [v for k, v in (scope.get("headers") or []) if k.lower() == b"authorization"]
             if len(auth_values) > 1:
-                resp = JSONResponse({"error": "duplicate Authorization header"}, status_code=400, headers=_AUTH_HEADERS)
-                await resp(scope, receive, send)
+                await _reject(400, "duplicate Authorization header")
                 return
             got = auth_values[0] if auth_values else b""
-            if not (self.token and hmac.compare_digest(got, b"Bearer " + self.token)):
-                resp = JSONResponse({"error": "unauthorized"}, status_code=401, headers=_AUTH_HEADERS)
-                await resp(scope, receive, send)
+            raw_token: str | None = None
+            if got.startswith(b"Bearer "):
+                try:
+                    raw_token = got[7:].decode("utf-8")
+                except UnicodeDecodeError:
+                    raw_token = None
+            if not raw_token:
+                await _reject(401, "unauthorized")
                 return
+            try:
+                principal = await self.authenticator.resolve(raw_token)
+            except psycopg.Error as exc:
+                log.warning("auth token lookup failed: %s", type(exc).__name__)
+                await _reject(503, "service unavailable")
+                return
+            except (MemdError, KeyError, TypeError) as exc:
+                log.warning("auth token record invalid: %s", type(exc).__name__)
+                await _reject(401, "unauthorized")
+                return
+            if principal is None:
+                await _reject(401, "unauthorized")
+                return
+            scope = {**scope, "memd_principal": principal}
         await self.app(scope, receive, send)
 
 
@@ -640,7 +723,11 @@ def build_app(settings: config.Settings):
         ],
         lifespan=lifespan,
     )
-    return BearerAuth(app, settings.api_token)
+    authenticator = Authenticator(
+        settings.api_token,
+        store_getter=lambda: state.memd.store if state.memd is not None else None,
+    )
+    return BearerAuth(app, settings.api_token, authenticator=authenticator)
 
 
 def main() -> None:

@@ -4,6 +4,12 @@ Notable changes to `memd` (`context-vault`).
 
 ## Unreleased
 
+- **`Authenticator`, `Memd.with_principal`, and `whoami` RPC (`memd/auth.py`, `memd/service.py`, `memd/server.py`)** (#52, part of #49):
+  - Added `Authenticator` (`memd/auth.py`) invoked at `BearerAuth`: constant-time match against `MEMD_API_TOKEN` → `BOOTSTRAP_ADMIN`, otherwise SHA-256 lookup via `MemdStore.lookup_token` rejecting revoked/expired/inactive-user tokens (returning `503` on transient `psycopg.Error` and `401` on invalid token records with `_AUTH_HEADERS`).
+  - Stored the resolved `Principal` on a shallow copy of ASGI `scope["memd_principal"]` (no hidden `ContextVar`) and propagated it fail-closed to `/api/rpc`, every `@mcp.tool` (`_ctx=ctx`), and the `daydream` prompt via `Memd.with_principal(principal)`.
+  - Added `Memd.whoami()` and `"whoami"` in `RPC_OPS` returning the caller's non-secret `Principal` summary.
+  - Added tests in `tests/test_server.py` and updated `docs/reference.md` and `tests/test_move.py`.
+
 - **Store seam extensions for users, teams, tokens, and project ownership (`memd/store.py`, `memd/policy.py`, `memd/validation.py`, `tests/fake_store.py`)** (#51, part of #49):
   - Extended `MemdStore`, `PostgresStore`, and `FakeMemoryStore` (no separate `AuthStore` seam) with `create_user`, `list_users`, `get_user`, `deactivate_user` (atomically revokes active tokens), `create_team`, `list_teams`, `add_team_member`, `remove_team_member`, `issue_token` (SHA-256 hash + 12-char prefix only, raw token returned once, `FOR SHARE` user check), `lookup_token` (fails fast on non-`memd_` tokens/surrogates, bumps `last_used_at`, loads preloaded grants), `list_tokens`, `revoke_token`, and `assign_project_owner` against `project_owners`.
   - Added shared pure token & validation helpers in `memd/policy.py` (`generate_token`, `hash_token`, `check_entity_slug`, `check_role`, `check_display_text`, `check_expires_at`, `is_uuid`), optional `label` on `validation.check_uuid`, and `::text` UUID casts in new `PostgresStore` queries for `str` parity with `FakeMemoryStore` and `Principal`.

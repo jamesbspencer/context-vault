@@ -18,6 +18,7 @@ from .client import sanitize_source
 from .config import Settings
 from .embed import Embedder
 from .errors import MemdError
+from .policy import BOOTSTRAP_ADMIN, AccessPolicy, Principal
 from .search import Hit
 from .store import MemdStore, PostgresStore
 from .validation import (
@@ -58,12 +59,41 @@ class Memd:
         pool: AsyncConnectionPool,
         embedder: Embedder,
         store: MemdStore | None = None,
+        principal: Principal | None = None,
     ):
         self.s = settings
         self.pool = pool
         self.embedder = embedder
         self.store: MemdStore = store if store is not None else PostgresStore(pool)
         self._key_memo: dict[tuple[str, tuple[str, ...]], tuple[float, str]] = {}
+        self.principal: Principal = principal if principal is not None else BOOTSTRAP_ADMIN
+        self.policy: AccessPolicy = AccessPolicy(self.principal)
+
+    def with_principal(self, principal: Principal) -> Memd:
+        """Return a lightweight bound view sharing pool/embedder/settings/store for one caller."""
+        bound = object.__new__(Memd)
+        bound.s = self.s
+        bound.pool = self.pool
+        bound.embedder = self.embedder
+        bound.store = self.store
+        bound._key_memo = self._key_memo
+        bound.principal = principal
+        bound.policy = AccessPolicy(principal)
+        return bound
+
+    async def whoami(self) -> dict[str, Any]:
+        """Return the authenticated caller's non-secret Principal summary."""
+        p = self.principal
+        return {
+            "user_id": p.user_id,
+            "slug": p.slug,
+            "instance_role": p.instance_role,
+            "is_bootstrap": p.is_bootstrap,
+            "read_only": p.read_only,
+            "team_roles": dict(p.team_roles),
+            "owned_projects": sorted(p.owned_projects),
+            "team_projects": dict(p.team_projects),
+        }
 
     # ── embeddings (CPU-bound: off the event loop) ─────────────────────────
     async def _embed_query(self, text: str) -> np.ndarray:

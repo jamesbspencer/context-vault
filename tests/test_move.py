@@ -198,7 +198,7 @@ def test_server_wires_memd_move_tool_and_rpc_op():
         n for n in ast.walk(tree) if isinstance(n, ast.AsyncFunctionDef) and n.name == "memd_move"
     )
     params = [a.arg for a in move_fn.args.args]
-    assert params == ["name", "reason", "from_scope", "to_scope", "new_name"]
+    assert params == ["name", "reason", "from_scope", "to_scope", "new_name", "ctx"]
 
     rpc_ops_node = next(
         n.value
