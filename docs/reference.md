@@ -18,7 +18,7 @@ with unset flags explicitly `false`): read-only lookup tools (`memd_search`, `me
 `idempotentHint=true`; `memd_forget`, `memd_doc_forget`, and `memd_review_inbox`
 (which can irreversibly drop parked sessions via `dismiss_unreadable=true`) set
 `destructiveHint=true`; `memd_update` and `memd_move` keep `destructiveHint=false` because
-prior versions are preserved in `memory_history` (content changes are reversible via `restore`, and moves/renames are reversible via `memd_move`); and `memd_ingest_url` sets `openWorldHint=true` (`memd_ingest_local` and `memd_ingest_repo` are local-only,
+prior versions are preserved in `memory_history` (content changes are reversible via `restore`, and moves/renames are reversible via `memd_move`); and `memd_ingest_url` sets `openWorldHint=true` (`memd_ingest_local`, `memd_ingest_repo`, and `memd_ingest_wiki` are local-only,
 so all four hint booleans remain `false`).
 
 `MemoryType` is one of `user`, `feedback`, `project`, or `reference`.
@@ -43,7 +43,7 @@ Multi-user/team RBAC is enforced via `memd/auth.py` (`Authenticator`) and
 | `memd_move` | `name: str`, `reason: str`, `from_scope?: str`, `to_scope?: str`, `new_name?: str` | Atomically re-scope (`global`, `project:<key>`, `user:<slug>`, or `team:<slug>`) and/or rename a memory's slug in place, preserving its `id`, `memory_history`, and in-scope `links`-table backlink edges while re-resolving outgoing links in the target scope and re-linking cross-scope referrers that lose visibility. Enforces `AccessPolicy.require_move` on both source and target scopes. Literal `[[old-name]]` text in other memories is not rewritten (`affected_backlinks` lists referrers to update). Snapshots prior `(scope, name)` in `memory_history` (revert a move/rename with `memd_move`; `restore` only restores content fields). Requires `to_scope`, `new_name`, or both. |
 | `memd_forget` | `name: str`, `reason: str`, `scope?: str` | Soft-delete (archive) a memory. Snapshot is kept in `memory_history`. |
 | `memd_list` | `scope?: str`, `type?: MemoryType`, `tags?: list[str]`, `tag_mode: "any" \| "all" = "any"`, `since?: str`, `until?: str`, `include_expired: bool = False` | Compact index of active memories (`name`, `type`, `description`, `tags`, optional `expires_at`). Filter by `tags` (`"any"` OR / `"all"` AND), `since`/`until` (`updated_at`), and `include_expired`. |
-| `memd_dream_report` | `scope?: str`, `similarity_threshold: float = 0.82` (`0.5..1.0`, validated), `max_pairs: int = 20` (clamped `1..100`), `stale_days: int = 90` (clamped `1..3650`), `expiring_soon_days: int = 14` (clamped `1..365`) | Read-only consolidation pre-scan: `pgvector` HNSW near-duplicate pairs, broken `[[wikilinks]]`, expired/expiring memories (`expired_memories`, `expired_memory_count`, `expiring_memories`, `expiring_memory_count`), oversized memories (> `480` estimated tokens; returns `oversized_token_limit`, `oversized_memories`, `oversized_memory_count`), and stale memories (`max_pairs` caps each returned list; `scope` matches `memd_search` semantics). Used at the start of `daydream` Phase 2. |
+| `memd_dream_report` | `scope?: str`, `similarity_threshold: float = 0.82` (`0.5..1.0`, validated), `max_pairs: int = 20` (clamped `1..100`), `stale_days: int = 90` (clamped `1..3650`), `expiring_soon_days: int = 14` (clamped `1..365`) | Read-only consolidation pre-scan: `pgvector` HNSW near-duplicate pairs (`LATERAL ... LIMIT 25`), candidate `[[links]]` for unlinked pairs with similarity `0.75–0.90` (`suggested_links`, `suggested_link_count`), broken `[[wikilinks]]`, expired/expiring memories (`expired_memories`, `expired_memory_count`, `expiring_memories`, `expiring_memory_count`), oversized memories (> `480` estimated tokens; returns `oversized_token_limit`, `oversized_memories`, `oversized_memory_count`), high-`access_count` stale memories (`stale_high_access_memories`, `stale_high_access_count`), and stale memories (`max_pairs` caps each returned list; `scope` matches `memd_search` semantics). Used at the start of `daydream` Phase 2. |
 
 ### Transcript Inbox
 
@@ -62,6 +62,7 @@ All returned document text is redacted via `memd/guard.py` and wrapped in
 | `memd_ingest_url` | `url: str`, `scope: str = "global"`, `tags?: list[str]`, `note?: str`, `refresh: bool = False`, `follow: bool = True`, `max_pages?: int`, `depth?: int` | Fetch a web page or PDF via `memd-fetch`, chunk and embed it. With `follow=true`, crawls same-host sub-pages (default `depth=1`, `max_pages=25`; max `depth=3`, `max_pages=500`). |
 | `memd_ingest_local` | `path: str = ""`, `scope: str = "global"`, `tags?: list[str]`, `note?: str`, `refresh: bool = False`, `recursive: bool = True`, `max_files?: int` | Ingest UTF-8 text/markup files (`.md`, `.markdown`, `.txt`, `.rst`, `.adoc`) from `MEMD_DOCS_DIR` (default `/docs`, read-only mount), stored under `local://<rel_posix_path>`. Refuses traversal, hidden dotfiles/dotdirs, and symlinks; `max_files` defaults to `MEMD_LOCAL_MAX_FILES` (`100`, clamped `1..500`). |
 | `memd_ingest_repo` | `path: str = ""`, `scope: str = "global"`, `tags?: list[str]`, `note?: str`, `refresh: bool = False`, `include_code: bool = False`, `include_history: bool = True`, `history_commits: int = 50` (clamped `1..500`), `max_files?: int` | Ingest a repository directory and optional git history from `MEMD_DOCS_DIR` (`/docs:ro`), stored as `repo://<repo_rel>/<file_rel>` and `repo://<repo_rel>/git-history` (never exposes host paths or author emails). Prioritizes high-signal docs (`README`, `AGENTS`, `GLOSSARY`, ADRs, `docs/*`), skips dotfiles/dotdirs, symlinks (`O_NOFOLLOW`), binaries, lockfiles, secret-like filenames, and `.gitignore` entries (`git ls-files` with root `.gitignore` fallback). `include_code=true` adds common source/config extensions; `include_history=true` degrades gracefully via `history_warning` if `git` is unavailable or the directory is not a git repo. |
+| `memd_ingest_wiki` | `path: str = ""`, `scope: str = "global"`, `tags?: list[str]`, `note?: str`, `refresh: bool = False`, `max_files?: int` | Ingest a local wiki export directory (Markdown or HTML: Outline, GitHub Wiki, Obsidian, Notion, Confluence, MediaWiki) from `MEMD_DOCS_DIR` (`/docs:ro`), stored as `wiki://<space>/<page>` (never exposes host paths). Preserves space/hierarchy/frontmatter metadata (`title`, `tags`, `parent`, `updated_at`), skips dotfiles/dotdirs, symlinks (`O_NOFOLLOW`), and asset directories, and runs through `guard.redact` + `ingest.wrap_untrusted`. |
 | `memd_doc_search` | `query: str`, `scope?: str`, `k: int = 5` (clamped `1..25`) | Search ingested document chunks only. |
 | `memd_doc_get` | `document_id: str`, `chunks?: list[int]` | Return document metadata and requested chunk indices (pass `chunks=[]` for metadata only, or omit for all chunks). |
 | `memd_doc_list` | `scope?: str`, `tag?: str` | List active ingested documents (`tag` is normalized to lowercase kebab-case when non-empty). |
@@ -85,7 +86,7 @@ Every endpoint except `GET /healthz` requires `Authorization: Bearer <token>`.
 
 `save`, `get`, `neighbors`, `update`, `move`, `forget`, `list`, `history`, `restore`, `search`,
 `hook_session_start`, `hook_prompt`, `inbox_add`, `inbox_review`, `inbox_done`,
-`ingest_url`, `ingest_local`, `ingest_repo`, `doc_search`, `doc_get`, `doc_list`, `doc_forget`, `dream_report`,
+`ingest_url`, `ingest_local`, `ingest_repo`, `ingest_wiki`, `doc_search`, `doc_get`, `doc_list`, `doc_forget`, `dream_report`,
 `backfill_memory_chunks`, `stats`, `whoami`, `user_create`, `user_list`,
 `user_deactivate`, `team_create`, `team_list`, `team_add_member`,
 `team_remove_member`, `token_issue`, `token_list`, `token_revoke`,
@@ -116,7 +117,7 @@ existing values when restoring pre-migration snapshots that omit those keys, and
 clears `supersedes` if the referenced target was hard-deleted.
 
 Host CLI (`cli/memd_cli.py`): `list` and `search` accept `--since`, `--until`,
-and `--include-expired`; `get` displays `Expires at:`, `Supersedes:`, and
+and `--include-expired`; `import <dir>` is the dry-run-by-default companion to `export` (`--scope`, `--default-type`, `--reason`, `--apply`, `--force`, `--json`), enforcing symlink/traversal/size/UTF-8 checks and server-side `guard.py` / `slugify` / RBAC; `get` displays `Expires at:`, `Supersedes:`, and
 `Superseded by:` when present; `export` passes `include_expired=true` for
 active memories (with an `"unknown arguments"` fallback for older servers) and
 writes `expires_at`, `supersedes`, and `superseded_by` to YAML frontmatter when

@@ -4,6 +4,12 @@ Notable changes to `memd` (`context-vault`).
 
 ## Unreleased
 
+- **Phase C — CLI Markdown import, enhanced `dream_report`, and local wiki ingestion (`cli/memd_cli.py`, `memd/dream.py`, `memd/wiki_ingest.py`, `memd/store.py`, `memd/service.py`, `memd/server.py`, docs)** (`feature/workflow-and-ingestion`):
+  - Added stdlib-only `cli/memd_cli.py import` companion to `export`: dry-run by default (`--apply` to write), parses YAML frontmatter matching `render_markdown`, rejects symlink files/dirs and traversal (`O_NOFOLLOW | O_NONBLOCK`), and upserts by `(name, scope)` through server-side `save`/`update` (enforcing `guard.py`, `slugify`, RBAC, and `memory_history`).
+  - Enhanced `memd_dream_report`: raised `fetch_dream_snapshot` HNSW `LATERAL` neighbor window from `LIMIT 10` to `LIMIT 25` (reducing dense-cluster blindspots), added `dream.find_suggested_links` (`suggested_links` / `suggested_link_count` for unlinked pairs with similarity `0.75–0.90`), and added `dream.find_stale_high_access` (`stale_high_access_memories` / `stale_high_access_count` for frequently accessed stale memories).
+  - Added `memd/wiki_ingest.py`, `Memd.ingest_wiki`, RPC op `ingest_wiki`, and MCP tool `memd_ingest_wiki` for local Markdown/HTML wiki exports (Outline, GitHub Wiki, Obsidian, Notion, Confluence, MediaWiki) strictly inside `MEMD_DOCS_DIR`, preserving space/hierarchy/frontmatter metadata under `wiki://<space>/<page>` with `O_NOFOLLOW | O_NONBLOCK`, `guard.redact`, content-hash incremental refresh, and `ingest.wrap_untrusted`.
+  - Added unit tests in `tests/test_phase_c.py` and updated `tests/test_documents.py` and `tests/test_mcp_annotations.py` (19 MCP tools).
+
 - **Typed `[[link]]` relationships, 1–2 hop traversal, and bi-temporal `as_of` queries (`memd/migrations/013_link_relations.sql`, `memd/temporal.py`, `memd/dream.py`, `memd/store.py`, `memd/service.py`, `memd/server.py`, docs)** (`feature/graph-and-temporal`):
   - Added migration `013_link_relations.sql` adding `links.relation` (default `related`; allowed: `related`, `causes`, `fixes`, `contradicts`, `depends_on`, `supersedes`) plus `links_dst_id`, `links_src_relation`, `links_dst_relation`, and `memory_history_memory_changed_at` indexes.
   - Added `dream.parse_links(body)` supporting `[[relation:target]]` alongside untyped `[[target]]` (specific relation wins over `related`, deterministic tie-breaking).

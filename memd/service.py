@@ -16,7 +16,7 @@ import numpy as np
 import psycopg
 from psycopg_pool import AsyncConnectionPool
 
-from . import chunker, documents, dream, guard, ingest, local_docs, repo_ingest, temporal
+from . import chunker, documents, dream, guard, ingest, local_docs, repo_ingest, temporal, wiki_ingest
 from .client import sanitize_source
 from .config import Settings
 from .embed import Embedder
@@ -1604,6 +1604,123 @@ class Memd:
             chunk_limit_label="file",
         )
 
+    async def ingest_wiki(
+        self,
+        path: str = "",
+        scope: str = "global",
+        tags: list[str] | None = None,
+        note: str | None = None,
+        refresh: bool = False,
+        max_files: int | None = None,
+    ) -> dict[str, Any]:
+        """Ingest a local wiki export directory (Markdown or HTML) from MEMD_DOCS_DIR."""
+        check_scope(scope)
+        self.policy.require_write(scope)
+        _check_bool(refresh, "refresh")
+        if not isinstance(path, str):
+            raise MemdError("path must be a string")
+        norm_tags, norm_note = self._validate_doc_metadata(tags, note)
+        lim = (
+            _clamp_int(max_files, "max_files", 1, 500)
+            if max_files is not None
+            else _clamp_int(getattr(self.s, "local_max_files", 100), "local_max_files", 1, 500)
+        )
+        try:
+            def _discover():
+                t, _r = local_docs.resolve_doc_path(path, self.s.docs_dir)
+                dr = local_docs._validated_root(self.s.docs_dir)
+                pgs, sk = wiki_ingest.discover_wiki_pages(dr, t, max_files=lim)
+                return dr, pgs, sk
+
+            docs_root, pages, skipped_count = await anyio.to_thread.run_sync(_discover)
+        except (local_docs.LocalDocError, wiki_ingest.WikiIngestError) as exc:
+            raise MemdError(str(exc)) from None
+
+        if not pages:
+            return {
+                "scope": scope,
+                "pages_found": 0,
+                "ingested": 0,
+                "unchanged": 0,
+                "skipped_existing": 0,
+                "skipped_limit_or_symlink": skipped_count,
+                "results": [],
+            }
+
+        results: list[dict[str, Any]] = []
+        ingested = 0
+        unchanged = 0
+        skipped_existing = 0
+        for file_path, wiki_rel, page_rel in pages:
+            try:
+                uri = wiki_ingest.wiki_uri(wiki_rel, page_rel)
+                existing = await self.store.lookup_existing_document(uri, scope)
+                if existing and not refresh and existing["status"] == "active":
+                    skipped_existing += 1
+                    results.append(
+                        documents.build_exists_response(
+                            existing, refresh_hint="Already ingested. Pass refresh=true to re-read."
+                        )
+                    )
+                    continue
+                parsed = await anyio.to_thread.run_sync(
+                    lambda fp=file_path, wr=wiki_rel, pr=page_rel: wiki_ingest.read_wiki_file(
+                        fp, docs_root, self.s.max_text_bytes, wiki_rel=wr, page_rel=pr
+                    )
+                )
+                # Filter untrusted frontmatter tags through guard.find and best-effort slugify.
+                safe_page_tags: list[str] = []
+                for raw_tag in parsed["page_tags"]:
+                    if not isinstance(raw_tag, str) or guard.find(raw_tag):
+                        continue
+                    try:
+                        norm_t = normalize_tags([raw_tag])
+                    except MemdError:
+                        continue
+                    if norm_t:
+                        safe_page_tags.extend(norm_t)
+                combined_tags: list[str] = []
+                seen_tags: set[str] = set()
+                for t in [*(norm_tags or []), *safe_page_tags]:
+                    if t not in seen_tags:
+                        seen_tags.add(t)
+                        combined_tags.append(t)
+                    if len(combined_tags) >= MAX_TAGS:
+                        break
+                res = await self._index_document(
+                    existing=existing,
+                    url=parsed["uri"],
+                    final_url=parsed["uri"],
+                    raw_title=parsed["title"],
+                    raw_text=parsed["text"],
+                    content_type=parsed["content_type"],
+                    scope=scope,
+                    tags=combined_tags,
+                    note=norm_note,
+                    empty_text_msg="refused: no readable text was found in the wiki page",
+                    empty_chunks_msg="refused: the wiki page produced no indexable text",
+                    chunk_limit_label="wiki page",
+                )
+                safe_hierarchy, _ = guard.redact(chunker.clean(parsed["hierarchy"]))
+                res["hierarchy"] = safe_hierarchy[:500]
+                results.append(res)
+                if res.get("status") in ("ingested", "updated"):
+                    ingested += 1
+                elif res.get("status") == "unchanged":
+                    unchanged += 1
+            except (wiki_ingest.WikiIngestError, MemdError) as exc:
+                results.append({"uri": wiki_ingest.wiki_uri(wiki_rel, page_rel), "status": "error", "error": str(exc)})
+
+        return {
+            "scope": scope,
+            "pages_found": len(pages),
+            "ingested": ingested,
+            "unchanged": unchanged,
+            "skipped_existing": skipped_existing,
+            "skipped_limit_or_symlink": skipped_count,
+            "results": results,
+        }
+
     async def doc_search(self, query: str, scope: str | None = None, k: int = 5) -> list[dict[str, Any]]:
         hits = await self._search(query, scope, ("doc",), _clamp_int(k, "k", 1, 25))
         return [self._hit_out(h, 0) for h in hits]
@@ -1750,11 +1867,14 @@ class Memd:
         expiring_soon_days = _clamp_int(expiring_soon_days, "expiring_soon_days", 1, 365)
 
         max_dist = max(0.0, 1.0 - threshold)
+        # Widen fetch window so one query serves both duplicate_pairs and suggested_links (0.75-0.90).
+        pair_max_dist = max(max_dist, 1.0 - dream.SUGGEST_LINK_MIN)
+        pair_fetch_limit = max(max_pairs * 4, 100)
         allowed = frozenset(await self._effective_link_scopes(scope)) if scope else self.policy.visible_scopes(None)
         active_rows, pair_rows, stale_rows = await self.store.fetch_dream_snapshot(
             scope=scope,
-            max_dist=max_dist,
-            max_pairs=max_pairs,
+            max_dist=pair_max_dist,
+            max_pairs=pair_fetch_limit,
             stale_days=stale_days,
             allowed_scopes=allowed,
             owner_user_slug=self.principal.slug,
@@ -1772,6 +1892,17 @@ class Memd:
         oversized_memories, oversized_total = dream.find_oversized_memories(active_rows, limit=max_pairs)
         expired_memories, expired_total, expiring_memories, expiring_total = dream.find_expiring_memories(
             active_rows, expiring_soon_days=expiring_soon_days, limit=max_pairs
+        )
+        dup_rows = [r for r in pair_rows if float(r["sim"]) >= threshold][:max_pairs]
+        suggested_links, suggested_link_total = dream.find_suggested_links(
+            pair_rows,
+            active_rows,
+            max_sim=min(dream.SUGGEST_LINK_MAX, threshold),
+            link_scopes_fn=link_scopes_fn,
+            limit=max_pairs,
+        )
+        stale_high_access, stale_high_access_total = dream.find_stale_high_access(
+            active_rows, stale_days=stale_days, limit=max_pairs
         )
         return {
             "scope": scope or "all",
@@ -1796,8 +1927,10 @@ class Memd:
                     },
                     "similarity": round(float(r["sim"]), 3),
                 }
-                for r in pair_rows
+                for r in dup_rows
             ],
+            "suggested_links": suggested_links,
+            "suggested_link_count": suggested_link_total,
             "broken_links": broken_links,
             "broken_link_count": broken_total,
             "oversized_memories": oversized_memories,
@@ -1806,6 +1939,8 @@ class Memd:
             "expired_memory_count": expired_total,
             "expiring_memories": expiring_memories,
             "expiring_memory_count": expiring_total,
+            "stale_high_access_memories": stale_high_access,
+            "stale_high_access_count": stale_high_access_total,
             "stale_memories": [
                 {
                     "name": r["name"],
@@ -1816,7 +1951,7 @@ class Memd:
                     "last_accessed_at": _iso(r["last_accessed_at"]),
                     "access_count": r["access_count"],
                 }
-                for r in stale_rows
+                for r in stale_rows[:max_pairs]
             ],
         }
 

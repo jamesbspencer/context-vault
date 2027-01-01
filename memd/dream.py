@@ -23,6 +23,9 @@ __all__ = [
     "LINK_RE",
     "EMBED_TOKEN_LIMIT",
     "OVERSIZED_TOKENS",
+    "SUGGEST_LINK_MIN",
+    "SUGGEST_LINK_MAX",
+    "STALE_HIGH_ACCESS_MIN",
     "link_slug",
     "parse_links",
     "build_link_edges",
@@ -33,9 +36,14 @@ __all__ = [
     "oversized_warning",
     "find_oversized_memories",
     "find_expiring_memories",
+    "find_suggested_links",
+    "find_stale_high_access",
 ]
 EMBED_TOKEN_LIMIT = 512  # bge-small-en-v1.5 context window
 OVERSIZED_TOKENS = 480  # headroom for [CLS]/[SEP] and tokenizer variance
+SUGGEST_LINK_MIN = 0.75
+SUGGEST_LINK_MAX = 0.90
+STALE_HIGH_ACCESS_MIN = 5
 
 
 def link_slug(raw: str) -> str:
@@ -293,3 +301,110 @@ def find_expiring_memories(
         [t[3] for t in expiring[:limit]],
         len(expiring),
     )
+
+
+def find_suggested_links(
+    pair_rows: Iterable[Mapping[str, Any]],
+    active_rows: Iterable[Mapping[str, Any]],
+    *,
+    min_sim: float = SUGGEST_LINK_MIN,
+    max_sim: float = SUGGEST_LINK_MAX,
+    limit: int = 50,
+    link_scopes_fn: Callable[[str], tuple[str, ...]] | None = None,
+) -> tuple[list[dict[str, Any]], int]:
+    """Suggest candidate ``[[links]]`` for unlinked pairs with ``min_sim <= sim < max_sim``."""
+    active_list = list(active_rows)
+    active_keys = {(r["scope"], r["name"]) for r in active_list}
+    linked_pairs: set[frozenset[tuple[str, str]]] = set()
+    for row in active_list:
+        src = (row["scope"], row["name"])
+        scopes = link_scopes_fn(row["scope"]) if link_scopes_fn is not None else (row["scope"], "global")
+        for target_slug in parse_links(row.get("body") or ""):
+            for sc in scopes:
+                dst = (sc, target_slug)
+                if dst in active_keys and dst != src:
+                    linked_pairs.add(frozenset((src, dst)))
+                    break
+
+    suggestions: list[dict[str, Any]] = []
+    seen: set[frozenset[tuple[str, str]]] = set()
+    for r in pair_rows:
+        sim = float(r.get("sim") or 0.0)
+        if sim < min_sim or sim >= max_sim:
+            continue
+        a_scope, b_scope = r["a_scope"], r["b_scope"]
+        a_scopes = link_scopes_fn(a_scope) if link_scopes_fn is not None else (a_scope, "global")
+        b_scopes = link_scopes_fn(b_scope) if link_scopes_fn is not None else (b_scope, "global")
+        # Skip cross-scope pairs where neither memory can resolve a [[wikilink]] to the other.
+        if b_scope not in a_scopes and a_scope not in b_scopes:
+            continue
+        a_key = (a_scope, r["a_name"])
+        b_key = (b_scope, r["b_name"])
+        pair_key = frozenset((a_key, b_key))
+        if pair_key in linked_pairs or pair_key in seen:
+            continue
+        seen.add(pair_key)
+        suggestions.append(
+            {
+                "a": {
+                    "name": r["a_name"],
+                    "scope": r["a_scope"],
+                    "type": r["a_type"],
+                    "description": r["a_description"],
+                },
+                "b": {
+                    "name": r["b_name"],
+                    "scope": r["b_scope"],
+                    "type": r["b_type"],
+                    "description": r["b_description"],
+                },
+                "similarity": round(sim, 3),
+            }
+        )
+    suggestions.sort(
+        key=lambda item: (-item["similarity"], item["a"]["scope"], item["a"]["name"], item["b"]["scope"], item["b"]["name"])
+    )
+    return suggestions[:limit], len(suggestions)
+
+
+def find_stale_high_access(
+    rows: Iterable[Mapping[str, Any]],
+    *,
+    stale_days: int = 90,
+    min_access_count: int = STALE_HIGH_ACCESS_MIN,
+    limit: int = 50,
+    now: datetime | None = None,
+) -> tuple[list[dict[str, Any]], int]:
+    """Flag active memories that are frequently accessed yet have not been updated recently."""
+    ref_raw = now or datetime.now(timezone.utc)
+    ref = (ref_raw if ref_raw.tzinfo is not None else ref_raw.replace(tzinfo=timezone.utc)).astimezone(timezone.utc)
+    cutoff = ref - timedelta(days=stale_days)
+    flagged: list[tuple[int, datetime, str, str, dict[str, Any]]] = []
+    for row in rows:
+        acc = int(row.get("access_count") or 0)
+        if acc < min_access_count:
+            continue
+        upd = row.get("updated_at")
+        if not isinstance(upd, datetime):
+            continue
+        upd_dt = (upd if upd.tzinfo is not None else upd.replace(tzinfo=timezone.utc)).astimezone(timezone.utc)
+        if upd_dt >= cutoff:
+            continue
+        last_acc = row.get("last_accessed_at")
+        if isinstance(last_acc, datetime):
+            la_dt = (last_acc if last_acc.tzinfo is not None else last_acc.replace(tzinfo=timezone.utc)).astimezone(timezone.utc)
+            last_acc_iso = la_dt.isoformat()
+        else:
+            last_acc_iso = None
+        entry = {
+            "name": row["name"],
+            "scope": row["scope"],
+            "type": row.get("type"),
+            "description": row.get("description") or "",
+            "updated_at": upd_dt.isoformat(),
+            "last_accessed_at": last_acc_iso,
+            "access_count": acc,
+        }
+        flagged.append((-acc, upd_dt, row["scope"], row["name"], entry))
+    flagged.sort(key=lambda t: (t[0], t[1], t[2], t[3]))
+    return [t[4] for t in flagged[:limit]], len(flagged)

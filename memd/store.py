@@ -1426,26 +1426,33 @@ class PostgresStore:
             active_rows = await (
                 await conn.execute(
                     "SELECT m.name, m.scope, m.type::text AS type, m.description, m.body, m.expires_at, "
+                    "m.updated_at, m.last_accessed_at, m.access_count, "
                     "(SELECT count(*) FROM memory_chunks mc WHERE mc.memory_id = m.id) AS nchunks "
                     f"FROM memories m WHERE m.status = 'active' AND {sfm} ORDER BY m.scope, m.name",
                     sm_args,
                 )
             ).fetchall()
-            # Use a LATERAL top-10 HNSW neighbor lookup per active memory (O(N log N)) and
-            # deduplicate unordered pairs with a.id < b.id outside the LATERAL.
+            # Use a LATERAL top-25 HNSW neighbor lookup per active memory (O(N log N)) to
+            # reduce dense-cluster blindspots, and partition by band (dist <= 0.10 vs > 0.10)
+            # so dense duplicate clusters cannot starve suggested_links (0.75-0.90).
             pair_rows = await (
                 await conn.execute(
-                    "SELECT a.name AS a_name, a.scope AS a_scope, a.type::text AS a_type, a.description AS a_description, "
-                    "b.name AS b_name, b.scope AS b_scope, b.type::text AS b_type, b.description AS b_description, "
-                    "1 - b.dist AS sim "
-                    "FROM memories a "
-                    "CROSS JOIN LATERAL ("
-                    "  SELECT b.id, b.name, b.scope, b.type, b.description, (b.embedding <=> a.embedding) AS dist "
-                    f"  FROM memories b WHERE b.status = 'active' AND {sfb} AND b.id <> a.id "
-                    "  ORDER BY b.embedding <=> a.embedding ASC LIMIT 10"
-                    ") b "
-                    f"WHERE a.status = 'active' AND {sfa} AND a.id < b.id AND b.dist <= %s "
-                    "ORDER BY b.dist ASC, a.scope, a.name, b.scope, b.name LIMIT %s",
+                    "WITH candidates AS ("
+                    "  SELECT a.name AS a_name, a.scope AS a_scope, a.type::text AS a_type, a.description AS a_description, "
+                    "         b.name AS b_name, b.scope AS b_scope, b.type::text AS b_type, b.description AS b_description, "
+                    "         b.dist, 1 - b.dist AS sim, "
+                    "         ROW_NUMBER() OVER (PARTITION BY (b.dist <= 0.10) ORDER BY b.dist ASC, a.scope, a.name, b.scope, b.name) AS rn "
+                    "  FROM memories a "
+                    "  CROSS JOIN LATERAL ("
+                    "    SELECT b.id, b.name, b.scope, b.type, b.description, (b.embedding <=> a.embedding) AS dist "
+                    f"    FROM memories b WHERE b.status = 'active' AND {sfb} AND b.id <> a.id "
+                    "    ORDER BY b.embedding <=> a.embedding ASC LIMIT 25"
+                    "  ) b "
+                    f"  WHERE a.status = 'active' AND {sfa} AND a.id < b.id AND b.dist <= %s"
+                    ") "
+                    "SELECT a_name, a_scope, a_type, a_description, b_name, b_scope, b_type, b_description, sim "
+                    "FROM candidates WHERE rn <= %s "
+                    "ORDER BY dist ASC, a_scope, a_name, b_scope, b_name",
                     [*sb_args, *sa_args, max_dist, max_pairs],
                 )
             ).fetchall()
