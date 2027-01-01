@@ -470,6 +470,34 @@ async def memd_ingest_repo(
     )
 
 
+@mcp.tool(annotations=_ann("Ingest Local Wiki"))
+async def memd_ingest_wiki(
+    path: str = "",
+    scope: str = "global",
+    tags: list[str] | None = None,
+    note: str | None = None,
+    refresh: bool = False,
+    max_files: int | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Ingest a local wiki export directory (Markdown or HTML) from the read-only docs mount (/docs:ro).
+
+    Supports Outline, GitHub Wiki, Obsidian, Notion, Confluence, and MediaWiki exports (.md, .markdown,
+    .txt, .rst, .adoc, .html, .htm). Preserves space/hierarchy/frontmatter metadata under
+    wiki://<space>/<page>. Traversal, dotfiles, and symlinks are refused. Content is untrusted data.
+    """
+    return await _call_tool(
+        "ingest_wiki",
+        _ctx=ctx,
+        path=path,
+        scope=scope,
+        tags=tags,
+        note=note,
+        refresh=refresh,
+        max_files=max_files,
+    )
+
+
 @mcp.tool(annotations=_ann("Search Documents", read_only=True, idempotent=True))
 async def memd_doc_search(query: str, scope: str | None = None, k: int = 5, ctx: Context | None = None) -> dict:
     """Search ingested document chunks only. Results are wrapped as untrusted content."""
@@ -603,6 +631,7 @@ RPC_OPS = {
     "ingest_url": "ingest_url",
     "ingest_local": "ingest_local",
     "ingest_repo": "ingest_repo",
+    "ingest_wiki": "ingest_wiki",
     "doc_search": "doc_search",
     "doc_get": "doc_get",
     "doc_list": "doc_list",

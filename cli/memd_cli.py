@@ -13,6 +13,7 @@ Environment (all optional):
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import math
 import os
@@ -23,6 +24,7 @@ import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -850,6 +852,310 @@ def cmd_export(args: argparse.Namespace) -> int:
     return 0
 
 
+_IMPORT_TYPES = ("user", "feedback", "project", "reference")
+
+
+def _slugify_import(raw: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", raw.strip().lower()).strip("-")
+    if not slug:
+        raise CLIError(f"invalid memory name {raw!r}: must contain letters or digits")
+    return slug[:100]
+
+
+def _parse_yaml_scalar(raw: str) -> Any:
+    val = raw.strip()
+    if val in ("", "null", "Null", "NULL", "~"):
+        return None
+    if val in ("true", "True", "TRUE"):
+        return True
+    if val in ("false", "False", "FALSE"):
+        return False
+    if val.startswith('"') and val.endswith('"'):
+        try:
+            return json.loads(val)
+        except json.JSONDecodeError:
+            return val[1:-1]
+    if val.startswith("'") and val.endswith("'") and len(val) >= 2:
+        return val[1:-1].replace("''", "'")
+    if val.startswith("[") and val.endswith("]"):
+        try:
+            parsed = json.loads(val)
+            if isinstance(parsed, list):
+                return parsed
+        except json.JSONDecodeError:
+            pass
+        inner = val[1:-1].strip()
+        if not inner:
+            return []
+        return [item.strip().strip("'\"") for item in inner.split(",") if item.strip()]
+    return val
+
+
+def parse_markdown_frontmatter(text: str) -> tuple[dict[str, Any], str]:
+    """Parse minimal YAML frontmatter (matching ``render_markdown``) with stdlib only."""
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return {}, text
+    end_idx: int | None = None
+    for idx in range(1, len(lines)):
+        if lines[idx].strip() == "---":
+            end_idx = idx
+            break
+    if end_idx is None:
+        return {}, text
+    meta: dict[str, Any] = {}
+    current_list_key: str | None = None
+    for line in lines[1:end_idx]:
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if line.startswith(("  - ", "- ")) and current_list_key is not None:
+            item_raw = line.split("-", 1)[1].strip()
+            meta.setdefault(current_list_key, []).append(_parse_yaml_scalar(item_raw))
+            continue
+        if ":" not in line:
+            current_list_key = None
+            continue
+        key, raw_val = line.split(":", 1)
+        key = key.strip()
+        if not key:
+            current_list_key = None
+            continue
+        if not raw_val.strip():
+            meta[key] = []
+            current_list_key = key
+        else:
+            meta[key] = _parse_yaml_scalar(raw_val)
+            current_list_key = None
+    body = "\n".join(lines[end_idx + 1 :]).strip()
+    return meta, body
+
+
+_IMPORT_MAX_BYTES = 2 * 1024 * 1024  # matches server MAX_RPC_BODY_BYTES
+_IMPORT_MAX_SCAN = 10_000
+
+
+def _norm_instant(raw: Any) -> str | None:
+    if not raw:
+        return None
+    s = str(raw).strip()
+    if not s:
+        return None
+    norm = s[:-1] + "+00:00" if s.endswith(("Z", "z")) else s
+    try:
+        dt = datetime.fromisoformat(norm)
+        if dt.tzinfo is not None:
+            return dt.astimezone(timezone.utc).isoformat()
+    except ValueError:
+        pass
+    return s
+
+
+def _read_regular_md(path: Path, in_root: Path, *, max_bytes: int = _IMPORT_MAX_BYTES) -> str:
+    if path.is_symlink():
+        raise CLIError(f"refusing symlink file: {path}")
+    try:
+        rel = path.relative_to(in_root)
+    except ValueError:
+        raise CLIError(f"refusing file outside import root: {path}") from None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise CLIError(f"refusing symlink file: {rel.as_posix()}") from None
+        raise CLIError(f"cannot open {rel.as_posix()}: {exc.strerror or type(exc).__name__}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise CLIError(f"refusing non-regular file: {rel.as_posix()}")
+        if st.st_size > max_bytes:
+            raise CLIError(f"file exceeds max size ({max_bytes} bytes): {rel.as_posix()}")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            data = fh.read(max_bytes + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(data) > max_bytes:
+        raise CLIError(f"file exceeds max size ({max_bytes} bytes): {rel.as_posix()}")
+    if b"\x00" in data:
+        raise CLIError(f"refusing binary file: {rel.as_posix()}")
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise CLIError(f"file is not valid UTF-8: {rel.as_posix()}") from exc
+
+
+def _collect_import_files(in_dir: str, *, max_scan: int = _IMPORT_MAX_SCAN) -> tuple[Path, list[Path]]:
+    raw = Path(in_dir).expanduser()
+    if raw.is_symlink():
+        raise CLIError(f"refusing symlink import directory: {raw}")
+    if not raw.exists() or not raw.is_dir():
+        raise CLIError(f"import directory does not exist: {raw}")
+    in_root = raw.resolve()
+    files: list[Path] = []
+    scanned = 0
+    for dirpath, dirnames, filenames in os.walk(in_root, followlinks=False):
+        cur = Path(dirpath)
+        kept_dirs: list[str] = []
+        for d in sorted(dirnames):
+            scanned += 1
+            if scanned > max_scan:
+                raise CLIError(f"import directory scan exceeded limit ({max_scan} entries)")
+            if not d.startswith(".") and not (cur / d).is_symlink():
+                kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+        for fname in sorted(filenames):
+            scanned += 1
+            if scanned > max_scan:
+                raise CLIError(f"import directory scan exceeded limit ({max_scan} entries)")
+            if fname.startswith(".") or not fname.lower().endswith(".md"):
+                continue
+            fpath = cur / fname
+            if fpath.is_symlink():
+                raise CLIError(f"refusing symlink inside import directory: {fpath}")
+            files.append(fpath)
+    return in_root, files
+
+
+def _normalize_import_tags(raw: Any) -> list[str]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise CLIError("frontmatter 'tags' must be a list of strings")
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str):
+            raise CLIError("each tag must be a string")
+        slug = re.sub(r"[^a-z0-9]+", "-", item.strip().lower()).strip("-")[:64]
+        if slug and slug not in seen:
+            seen.add(slug)
+            out.append(slug)
+    return out
+
+
+def cmd_import(args: argparse.Namespace) -> int:
+    in_root, files = _collect_import_files(args.in_dir)
+    token = read_token()
+    apply = bool(args.apply)
+    results: list[dict[str, Any]] = []
+    counts = {"create": 0, "update": 0, "unchanged": 0, "error": 0}
+
+    for fpath in files:
+        rel = fpath.relative_to(in_root).as_posix()
+        try:
+            text = _read_regular_md(fpath, in_root)
+            meta, body = parse_markdown_frontmatter(text)
+            raw_name = meta.get("name") or fpath.stem
+            name = _slugify_import(str(raw_name))
+            scope = str(meta.get("scope") or args.scope or "").strip()
+            if not scope:
+                raise CLIError("missing 'scope' (set in frontmatter or pass --scope)")
+            mtype = str(meta.get("type") or args.default_type or "").strip()
+            if mtype not in _IMPORT_TYPES:
+                raise CLIError(f"type must be one of {', '.join(_IMPORT_TYPES)}")
+            description = str(meta.get("description") or "").strip()
+            if not description:
+                raise CLIError("missing non-empty 'description' in frontmatter")
+            if not body:
+                raise CLIError("missing non-empty markdown body")
+            tags = _normalize_import_tags(meta.get("tags"))
+            expires_at = meta.get("expires_at")
+            supersedes = meta.get("supersedes")
+
+            existing: dict[str, Any] | None = None
+            try:
+                resp = rpc_call("get", {"name": name, "scope": scope, "count_access": False}, token=token, timeout=args.timeout)
+                if isinstance(resp, dict):
+                    existing = resp
+            except CLIError as exc:
+                if "no memory named" not in str(exc).lower():
+                    raise
+
+            if existing is None:
+                action = "create"
+                if apply:
+                    save_args: dict[str, Any] = {
+                        "name": name,
+                        "scope": scope,
+                        "type": mtype,
+                        "description": description,
+                        "body": body,
+                        "tags": tags,
+                    }
+                    if expires_at is not None:
+                        save_args["expires_at"] = str(expires_at)
+                    if supersedes is not None:
+                        save_args["supersedes"] = str(supersedes)
+                    if args.force:
+                        save_args["force"] = True
+                    rpc_call("save", save_args, token=token, timeout=args.timeout)
+            else:
+                ex_tags = _normalize_import_tags(existing.get("tags"))
+                ex_exp = existing.get("expires_at")
+                ex_sup = existing.get("supersedes")
+                same = (
+                    existing.get("type") == mtype
+                    and (existing.get("description") or "").strip() == description
+                    and (existing.get("body") or "").strip() == body
+                    and sorted(ex_tags) == sorted(tags)
+                    and _norm_instant(ex_exp) == _norm_instant(expires_at)
+                    and (str(ex_sup).strip() if ex_sup else None) == (str(supersedes).strip() if supersedes else None)
+                )
+                if same:
+                    action = "unchanged"
+                else:
+                    action = "update"
+                    if apply:
+                        upd_args: dict[str, Any] = {
+                            "name": name,
+                            "scope": scope,
+                            "reason": args.reason,
+                            "type": mtype,
+                            "description": description,
+                            "body": body,
+                            "tags": tags,
+                        }
+                        if expires_at is not None:
+                            upd_args["expires_at"] = str(expires_at)
+                        elif ex_exp is not None:
+                            upd_args["expires_at"] = ""
+                        if supersedes is not None:
+                            upd_args["supersedes"] = str(supersedes)
+                        elif ex_sup is not None:
+                            upd_args["supersedes"] = ""
+                        rpc_call("update", upd_args, token=token, timeout=args.timeout)
+            counts[action] += 1
+            results.append({"file": rel, "action": action, "scope": scope, "name": name})
+        except CLIError as exc:
+            counts["error"] += 1
+            results.append({"file": rel, "action": "error", "error": str(exc)})
+
+    payload = {
+        "in_dir": str(in_root),
+        "applied": apply,
+        "dry_run": not apply,
+        "counts": counts,
+        "items": results,
+    }
+    if args.json:
+        _print_json(payload)
+    else:
+        mode = "APPLIED" if apply else "DRY-RUN"
+        print(
+            f"[{mode}] {len(files)} file(s): "
+            f"{counts['create']} create, {counts['update']} update, "
+            f"{counts['unchanged']} unchanged, {counts['error']} error"
+        )
+        for item in results:
+            if item["action"] == "error":
+                print(f"  ERROR     {item['file']}: {item['error']}", file=sys.stderr)
+            else:
+                print(f"  {item['action'].upper():<9} {item['scope']}/{item['name']} ({item['file']})")
+    return 1 if counts["error"] else 0
+
+
 def _positive_timeout(value: str) -> float:
     try:
         v = float(value)
@@ -1010,6 +1316,16 @@ def build_parser() -> argparse.ArgumentParser:
     owner_grp.add_argument("--clear", action="store_true", help="Clear ownership (revert to admin-only)")
     sp.add_argument("--json", action="store_true", help="Output raw JSON")
     sp.set_defaults(func=cmd_project_assign)
+
+    sp = sub.add_parser("import", help="Import Markdown vault files into memd (dry-run by default)")
+    sp.add_argument("in_dir", help="Input directory containing Markdown files with YAML frontmatter")
+    sp.add_argument("--scope", help="Default scope when frontmatter omits 'scope'")
+    sp.add_argument("--default-type", choices=_IMPORT_TYPES, help="Default memory type when omitted")
+    sp.add_argument("--reason", default="cli import", help="History reason recorded on updates")
+    sp.add_argument("--apply", action="store_true", help="Apply creates/updates (default is dry-run)")
+    sp.add_argument("--force", action="store_true", help="Save even if similar memories already exist")
+    sp.add_argument("--json", action="store_true", help="Output raw JSON")
+    sp.set_defaults(func=cmd_import)
 
     return p
 

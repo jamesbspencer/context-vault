@@ -310,10 +310,10 @@ parameters, RPC ops, `memd-fetch` policy options, and database schema.
 
 | Tool | Purpose |
 |------|---------|
-| `memd_search`, `memd_get`, `memd_neighbors`, `memd_list`, `memd_dream_report` | Find, read, traverse typed `[[relation:name]]` links (1–2 hops), and audit memories (`memd_dream_report` scans for near-duplicates, broken `[[links]]`, expired/expiring items, oversized memories, and stale facts; search also covers document chunks and supports `since`/`until`/`include_expired`/`explain`/`as_of`) |
+| `memd_search`, `memd_get`, `memd_neighbors`, `memd_list`, `memd_dream_report` | Find, read, traverse typed `[[relation:name]]` links (1–2 hops), and audit memories (`memd_dream_report` scans for near-duplicates, candidate `suggested_links` for similarity `0.75–0.90`, broken `[[links]]`, expired/expiring items, oversized memories, high-`access_count` stale memories, and stale facts; search also covers document chunks and supports `since`/`until`/`include_expired`/`explain`/`as_of`) |
 | `memd_save`, `memd_update`, `memd_move`, `memd_forget` | Create, edit (with history; `status=active` revives an archived one), move/rename in place (preserving id, history, and in-scope backlink edges), and archive memories (optional `expires_at` and `supersedes` lineage) |
 | `memd_review_inbox`, `memd_inbox_done` | Review queued session transcripts. Transcripts memd can't read are parked with the error, not dropped; `memd_review_inbox(retry_unreadable=true)` requeues them after a fix and `dismiss_unreadable=true` drops them |
-| `memd_ingest_url`, `memd_ingest_local`, `memd_ingest_repo` | Ingest a web page/PDF and its sub-pages, local UTF-8 text/markup files, or a repository directory + optional git history from the optional read-only `/docs:ro` mount |
+| `memd_ingest_url`, `memd_ingest_local`, `memd_ingest_repo`, `memd_ingest_wiki` | Ingest a web page/PDF and its sub-pages, local UTF-8 text/markup files, a repository directory + optional git history, or a local Markdown/HTML wiki export from the optional read-only `/docs:ro` mount |
 | `memd_doc_search`, `memd_doc_get`, `memd_doc_list`, `memd_doc_forget` | Work with ingested documents |
 
 ### Prompts
@@ -371,7 +371,7 @@ configured token's `AccessPolicy` scope, and a read-only op allowlist
 `user:<slug>` scopes are strictly private (even from admins), team roles
 (`owner`, `editor`, `viewer`) govern `team:<slug>` and assigned `project:<key>`
 scopes, and transcript inbox items and session-injection tracking are isolated
-per user. Note that the optional `/docs:ro` mount used by `memd_ingest_local` and `memd_ingest_repo` is
+per user. Note that the optional `/docs:ro` mount used by `memd_ingest_local`, `memd_ingest_repo`, and `memd_ingest_wiki` is
 shared across users when enabled (any writable member can ingest files mounted
 there), so only mount shared reference docs in multi-user deployments. For setup
 steps, see [Team quick start](#team-quick-start),
@@ -393,6 +393,7 @@ python3 cli/memd_cli.py get <name>                  # print full memory & links
 python3 cli/memd_cli.py history <name>              # view version history
 python3 cli/memd_cli.py restore <name> <version>    # restore a prior version
 python3 cli/memd_cli.py export ~/backups/memd-md    # export Markdown + YAML frontmatter vault
+python3 cli/memd_cli.py import ~/backups/memd-md    # import Markdown vault (dry-run; --apply writes)
 python3 cli/memd_cli.py rpc doc_list '{}'           # call any RPC op
 python3 cli/memd_cli.py whoami                      # show caller Principal summary
 python3 cli/memd_cli.py user list                   # manage users (admin: create/list/deactivate)
@@ -412,7 +413,7 @@ token path with `MEMD_RPC_URL` and `MEMD_TOKEN_FILE`.
 
 `POST /api/rpc` with `{"op": "<op>", "args": {...}}` and the same Bearer token
 exposes the service directly, for hooks and scripts. Ops: `save`, `get`,
-`update`, `move`, `forget`, `list`, `history`, `restore`, `search`, `ingest_url`, `ingest_local`, `ingest_repo`,
+`update`, `move`, `forget`, `list`, `history`, `restore`, `search`, `ingest_url`, `ingest_local`, `ingest_repo`, `ingest_wiki`,
 `doc_search`, `doc_get`, `doc_list`, `doc_forget`, `inbox_add`,
 `inbox_review`, `inbox_done`, `hook_session_start`, `hook_prompt`, `dream_report`, `backfill_memory_chunks`, `stats`, `whoami`, `user_create`, `user_list`, `user_deactivate`, `team_create`, `team_list`, `team_add_member`, `team_remove_member`, `token_issue`, `token_list`, `token_revoke`, `project_assign`.
 

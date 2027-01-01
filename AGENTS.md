@@ -30,7 +30,7 @@ curl -s http://127.0.0.1:7811/healthz
   should print `384`.
 - To exercise the API or check stack health/auth quickly, run
   `python3 cli/memd_cli.py doctor` (or `stats`, `list`, `get`, `search`, `history`, `restore`,
-  `export`, `rpc`, `whoami`, `user`, `team`, `token`, `project`). Raw requests can also POST to `/api/rpc` (`{"op": "...", "args": {...}}`)
+  `export`, `import`, `rpc`, `whoami`, `user`, `team`, `token`, `project`). Raw requests can also POST to `/api/rpc` (`{"op": "...", "args": {...}}`)
   or `/mcp` with `Authorization: Bearer $(cat /opt/memd/secrets/api_token)`.
   Read the token into a variable; never echo or log it.
 - **Lint & unit tests**: `ruff check .` (configured in `pyproject.toml`) and
@@ -87,7 +87,7 @@ identifiers and workstation details out of code, docs, and commits.
   rebuild, a migration for the vector columns, and re-embedding existing rows.
 </important>
 
-<important if="you are editing memd_fetch/, memd/local_docs.py, memd/ingest.py, memd/guard.py, or secret-checked write paths in memd/server.py">
+<important if="you are editing memd_fetch/, memd/local_docs.py, memd/wiki_ingest.py, memd/ingest.py, memd/guard.py, or secret-checked write paths in memd/server.py">
 - **Untrusted content**: anything from `memd-fetch` or local docs (`memd/local_docs.py`) is untrusted data. Keep both `ingest.wrap_untrusted` and `guard.redact` on every path that returns document text.
 - **Local docs mount** (`memd/local_docs.py`): keep paths strictly relative to
   `MEMD_DOCS_DIR` (`/docs:ro`), stored as `local://<rel_posix_path>` (never host
