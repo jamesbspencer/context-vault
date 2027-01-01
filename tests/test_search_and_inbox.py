@@ -25,8 +25,8 @@ def test_scope_filter():
 
 def test_boost_favors_project_and_memories():
     now = datetime.now(timezone.utc)
-    mem_score = search.boost("memory", 1.0, {"scope": "project:p", "type": "feedback", "updated_at": now, "access_count": 5}, "project:p", now=now)
-    doc_score = search.boost("doc", 1.0, {"scope": "project:p"}, "project:p", now=now)
+    mem_score = search.boost_detail("memory", 1.0, {"scope": "project:p", "type": "feedback", "updated_at": now, "access_count": 5}, "project:p", now=now)[0]
+    doc_score = search.boost_detail("doc", 1.0, {"scope": "project:p"}, "project:p", now=now)[0]
     assert mem_score > doc_score
 
 

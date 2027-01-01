@@ -15,7 +15,7 @@ async def lookup_existing(conn, uri: str, scope: str) -> dict[str, Any] | None:
     """Look up the newest (preferring active) document matching `uri` in `scope`."""
     return await (
         await conn.execute(
-            "SELECT id, title, final_url, etag, last_modified, content_hash, content_type, links, "
+            "SELECT id, title, final_url, etag, last_modified, content_hash, content_type, links, tags, "
             "status::text AS status, (SELECT count(*) FROM chunks c WHERE c.document_id = d.id) AS nchunks "
             "FROM documents d WHERE (url = %s OR final_url = %s) AND scope = %s "
             "ORDER BY (status = 'active') DESC, fetched_at DESC LIMIT 1",
@@ -76,17 +76,12 @@ async def store_document(
     *,
     updated_by: str | None = None,
 ) -> tuple[Any, str]:
-    """Insert or refresh a document row, snapshot previous version, and replace chunks atomically."""
+    """Insert or refresh a document row and replace its chunks atomically (old text is not kept)."""
     async with pool.connection() as conn, conn.transaction():
         if existing:
             doc_id = existing["id"]
             # Serialise concurrent refreshes of one document (its chunks are replaced below).
             await conn.execute("SELECT 1 FROM documents WHERE id = %s FOR UPDATE", (doc_id,))
-            await conn.execute(
-                "INSERT INTO document_versions (document_id, text, content_hash, fetched_at) "
-                "SELECT id, text, content_hash, fetched_at FROM documents WHERE id = %s",
-                (doc_id,),
-            )
             await conn.execute("DELETE FROM chunks WHERE document_id = %s", (doc_id,))
             await conn.execute(
                 "UPDATE documents SET final_url=%s, title=%s, content_type=%s, content_hash=%s, etag=%s, last_modified=%s, "

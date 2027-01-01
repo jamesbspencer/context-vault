@@ -19,7 +19,9 @@ from memd.policy import (
     generate_token,
     hash_token,
     is_uuid,
+    resolve_link_scopes,
     scope_visible as _scope_visible,
+    visible_history,
 )
 from memd.search import SIM_WEIGHT, Hit
 from memd.validation import TAG_MODES, check_scope, check_uuid, iso, normalize_tags, slugify
@@ -124,6 +126,21 @@ class FakeMemoryStore:
             if dst["id"] != mem_id:
                 self.links[(mem_id, dst["id"])] = relation
 
+    def _link_mentions(self, mem_id: str, scope: str, name: str) -> None:
+        """Mirror PostgresStore._link_mentions: connect sources that already mention ``name``."""
+        owners = {key: team for key, (_user, team) in self.project_owners.items() if team}
+        for src in self.rows.values():
+            relation = dream.parse_links(src["body"]).get(name)
+            scopes = resolve_link_scopes(src["scope"], owners)
+            if src["id"] == mem_id or relation is None or scope not in scopes:
+                continue
+            same_name = {r["scope"]: r["id"] for r in self.rows.values() if r["name"] == name}
+            closest = next(same_name[s] for s in scopes if s in same_name)
+            for other in same_name.values():
+                self.links.pop((src["id"], other), None)
+            if closest != src["id"]:
+                self.links[(src["id"], closest)] = relation
+
     def _resolve_supersedes(
         self,
         ref: str,
@@ -220,6 +237,7 @@ class FakeMemoryStore:
         dedup_threshold: float,
         created_by: str | None = None,
         link_scopes: tuple[str, ...] | None = None,
+        status: str = "active",
     ) -> dict[str, Any]:
         for existing in self.rows.values():
             if existing["name"] == name and existing["scope"] == scope:
@@ -242,7 +260,7 @@ class FakeMemoryStore:
             "type": type,
             "description": description,
             "body": body,
-            "status": "active",
+            "status": status,
             "source": source,
             "tags": list(tags),
             "expires_at": expires_at,
@@ -258,6 +276,7 @@ class FakeMemoryStore:
         if chunk_pairs:
             self.chunks[row["id"]] = list(chunk_pairs)
         self._relink(row["id"], scope, body, link_scopes=link_scopes)
+        self._link_mentions(row["id"], scope, name)
         return {"memory": _copy_row(row)}
 
     async def get_memory(
@@ -401,6 +420,7 @@ class FakeMemoryStore:
         self,
         *,
         as_of: datetime,
+        qvec: Any,
         scope: str | None,
         type: str | None,
         tags: list[str] | None,
@@ -540,6 +560,7 @@ class FakeMemoryStore:
                 self._relink(src["id"], src["scope"], src["body"])
             if lost_visibility or name_changed:
                 affected_backlinks.append(f"{src['scope']}/{src['name']}")
+        self._link_mentions(row["id"], final_scope, final_name)
         return {
             "from": {"scope": old_scope, "name": old_name},
             "memory": _copy_row(row),
@@ -610,6 +631,7 @@ class FakeMemoryStore:
     ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         row = self._find_row(name, scope, allowed_scopes=allowed_scopes, owner_user_slug=owner_user_slug)
         hist = [h for h in reversed(self.history) if h["memory_id"] == row["id"]]
+        hist = visible_history(row["scope"], hist, allowed_scopes, owner_user_slug)
         return _copy_row(row), hist
 
     async def get_restore_snapshot(
@@ -623,7 +645,7 @@ class FakeMemoryStore:
     ) -> dict[str, Any]:
         row = self._find_row(name, scope, allowed_scopes=allowed_scopes, owner_user_slug=owner_user_slug)
         h = next((x for x in self.history if x["id"] == version and x["memory_id"] == row["id"]), None)
-        if not h:
+        if not h or not _scope_visible(h["snapshot"]["scope"], allowed_scopes, owner_user_slug):
             raise MemdError(f"version {version} does not belong to '{row['name']}'")
         snap = h["snapshot"]
         sup_ref: str | None = None

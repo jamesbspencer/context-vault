@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Host CLI for memd: diagnostics (doctor), search, inspection, history, restore, and export.
+"""Host CLI for memd: diagnostics (doctor), search, inspection, history, restore, export, and import.
 
 Standard library only. Talks directly to memd's loopback HTTP API without using
 http_proxy, disables redirects and non-HTTP URL handlers, and reads the bearer
@@ -853,6 +853,7 @@ def cmd_export(args: argparse.Namespace) -> int:
 
 
 _IMPORT_TYPES = ("user", "feedback", "project", "reference")
+_IMPORT_STATUSES = ("active", "archived", "pending_review")
 
 
 def _slugify_import(raw: str) -> str:
@@ -1063,6 +1064,9 @@ def cmd_import(args: argparse.Namespace) -> int:
             tags = _normalize_import_tags(meta.get("tags"))
             expires_at = meta.get("expires_at")
             supersedes = meta.get("supersedes")
+            status = str(meta.get("status") or "").strip() or None
+            if status is not None and status not in _IMPORT_STATUSES:
+                raise CLIError(f"status must be one of {', '.join(_IMPORT_STATUSES)}")
 
             existing: dict[str, Any] | None = None
             try:
@@ -1088,9 +1092,16 @@ def cmd_import(args: argparse.Namespace) -> int:
                         save_args["expires_at"] = str(expires_at)
                     if supersedes is not None:
                         save_args["supersedes"] = str(supersedes)
+                    if status not in (None, "active"):
+                        save_args["status"] = status
                     if args.force:
                         save_args["force"] = True
-                    rpc_call("save", save_args, token=token, timeout=args.timeout)
+                    saved = rpc_call("save", save_args, token=token, timeout=args.timeout)
+                    if isinstance(saved, dict) and saved.get("status") == "duplicate":
+                        twin = saved.get("existing") or {}
+                        raise CLIError(
+                            f"not saved: nearly identical to {twin.get('scope')}/{twin.get('name')} (use --force to save anyway)"
+                        )
             else:
                 ex_tags = _normalize_import_tags(existing.get("tags"))
                 ex_exp = existing.get("expires_at")
@@ -1101,6 +1112,7 @@ def cmd_import(args: argparse.Namespace) -> int:
                     and (existing.get("body") or "").strip() == body
                     and sorted(ex_tags) == sorted(tags)
                     and _norm_instant(ex_exp) == _norm_instant(expires_at)
+                    and (status is None or (existing.get("status") or "active") == status)
                     and (str(ex_sup).strip() if ex_sup else None) == (str(supersedes).strip() if supersedes else None)
                 )
                 if same:
@@ -1117,6 +1129,8 @@ def cmd_import(args: argparse.Namespace) -> int:
                             "body": body,
                             "tags": tags,
                         }
+                        if status is not None:
+                            upd_args["status"] = status
                         if expires_at is not None:
                             upd_args["expires_at"] = str(expires_at)
                         elif ex_exp is not None:

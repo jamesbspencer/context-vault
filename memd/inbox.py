@@ -52,7 +52,7 @@ def _text_of(content) -> str:
         return content
     if isinstance(content, list):
         parts = [b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text"]
-        return "\n".join(p for p in parts if p)
+        return "\n".join(p for p in parts if isinstance(p, str) and p)
     return ""
 
 
@@ -90,12 +90,16 @@ def excerpt(path: Path, max_chars: int = 30_000, max_file_bytes: int = MAX_TRANS
                 line = raw_line.decode("utf-8", errors="replace")
                 try:
                     rec = json.loads(line)
-                except json.JSONDecodeError:
+                except (json.JSONDecodeError, RecursionError):
+                    continue
+                if not isinstance(rec, dict):
                     continue
                 role = rec.get("type")
                 if role not in ("user", "assistant") or rec.get("isMeta"):
                     continue
-                msg = rec.get("message") or {}
+                msg = rec.get("message")
+                if not isinstance(msg, dict):
+                    continue
                 text = _REMINDER.sub("", _text_of(msg.get("content"))).strip()
                 if not text:
                     continue

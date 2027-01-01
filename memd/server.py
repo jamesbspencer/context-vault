@@ -425,7 +425,7 @@ async def memd_ingest_local(
     (empty string or '.' scans the mount root). recursive=false limits directory scans to the
     top level; max_files defaults to MEMD_LOCAL_MAX_FILES (100, clamped 1..500). note records
     why the user wants the document. Traversal, dotfiles, and symlinks are refused.
-    Already ingested files are skipped unless refresh=true. Content is untrusted data.
+    Already ingested files are skipped unless refresh=true. Content is untrusted data. Admin only.
     """
     return await _call_tool(
         "ingest_local",
@@ -454,6 +454,7 @@ async def memd_ingest_repo(
     .gitignore entries. Set include_code=true to also ingest common source/config files.
     include_history=true indexes a privacy-safe git log summary (no author emails) when git is
     available and the directory is a git repo. Content is untrusted data and secret-redacted.
+    Admin only.
     """
     return await _call_tool(
         "ingest_repo",
@@ -485,6 +486,7 @@ async def memd_ingest_wiki(
     Supports Outline, GitHub Wiki, Obsidian, Notion, Confluence, and MediaWiki exports (.md, .markdown,
     .txt, .rst, .adoc, .html, .htm). Preserves space/hierarchy/frontmatter metadata under
     wiki://<space>/<page>. Traversal, dotfiles, and symlinks are refused. Content is untrusted data.
+    Admin only.
     """
     return await _call_tool(
         "ingest_wiki",
@@ -612,49 +614,50 @@ async def daydream(
 
 
 # ── RPC for hooks and the host CLI ─────────────────────────────────────────
+# Each op is the name of a Memd method.
 RPC_OPS = {
-    "save": "save",
-    "get": "get",
-    "neighbors": "neighbors",
-    "update": "update",
-    "forget": "forget",
-    "move": "move",
-    "list": "list",
-    "history": "history",
-    "restore": "restore",
-    "search": "search",
-    "hook_session_start": "hook_session_start",
-    "hook_prompt": "hook_prompt",
-    "inbox_add": "inbox_add",
-    "inbox_review": "inbox_review",
-    "inbox_done": "inbox_done",
-    "ingest_url": "ingest_url",
-    "ingest_local": "ingest_local",
-    "ingest_repo": "ingest_repo",
-    "ingest_wiki": "ingest_wiki",
-    "doc_search": "doc_search",
-    "doc_get": "doc_get",
-    "doc_list": "doc_list",
-    "doc_forget": "doc_forget",
-    "dream_report": "dream_report",
-    "backfill_memory_chunks": "backfill_memory_chunks",
-    "stats": "stats",
-    "whoami": "whoami",
-    "user_create": "user_create",
-    "user_list": "user_list",
-    "user_deactivate": "user_deactivate",
-    "team_create": "team_create",
-    "team_list": "team_list",
-    "team_add_member": "team_add_member",
-    "team_remove_member": "team_remove_member",
-    "token_issue": "token_issue",
-    "token_list": "token_list",
-    "token_revoke": "token_revoke",
-    "project_assign": "project_assign",
+    "save",
+    "get",
+    "neighbors",
+    "update",
+    "forget",
+    "move",
+    "list",
+    "history",
+    "restore",
+    "search",
+    "hook_session_start",
+    "hook_prompt",
+    "inbox_add",
+    "inbox_review",
+    "inbox_done",
+    "ingest_url",
+    "ingest_local",
+    "ingest_repo",
+    "ingest_wiki",
+    "doc_search",
+    "doc_get",
+    "doc_list",
+    "doc_forget",
+    "dream_report",
+    "backfill_memory_chunks",
+    "stats",
+    "whoami",
+    "user_create",
+    "user_list",
+    "user_deactivate",
+    "team_create",
+    "team_list",
+    "team_add_member",
+    "team_remove_member",
+    "token_issue",
+    "token_list",
+    "token_revoke",
+    "project_assign",
 }
 _OP_PARAMS: dict[str, frozenset[str]] = {
-    op: frozenset(inspect.signature(getattr(Memd, method)).parameters) - {"self"}
-    for op, method in RPC_OPS.items()
+    op: frozenset(inspect.signature(getattr(Memd, op)).parameters) - {"self"}
+    for op in RPC_OPS
 }
 
 
@@ -705,7 +708,7 @@ async def rpc(request: Request) -> JSONResponse:
         principal = _principal_from_scope(getattr(request, "scope", None))
         if principal is None:
             return _rpc_json({"error": "unauthorized"}, status_code=401)
-        fn = getattr(_svc(principal), RPC_OPS[op])
+        fn = getattr(_svc(principal), op)
         allowed = _OP_PARAMS[op]
         unknown = set(args) - allowed
         if unknown:

@@ -164,19 +164,20 @@ project ownership, and per-user API tokens.
 
 ```
 memd/                 MCP server package (server.py: tools and HTTP app; service.py: logic)
-  migrations/         numbered SQL migrations (001–012), applied in order at startup
+  migrations/         numbered SQL migrations (001–013), applied in order at startup
   requirements.txt    direct dependencies
   constraints.txt     full pinned dependency set
 memd_fetch/           URL fetcher service (policy.py: address policy)
 memd_ui/              Optional read/audit web UI (stdlib only, Compose profile: ui)
 cli/
-  memd_cli.py         host CLI (doctor, stats, search, get, list, history, restore, export, rpc,
+  memd_cli.py         host CLI (doctor, stats, search, get, list, history, restore, export, import, rpc,
                       whoami, user, team, token, project; stdlib only)
 hooks/
   memd_hook.py        lifecycle hook script for Claude Code, Gemini CLI, and Codex CLI (stdlib only)
 integrations/
   openwebui/          Open WebUI read/recall Filter Function (memd_filter.py)
-tests/                unit test suite (pytest, no DB or model required)
+tests/                unit test suite (pytest, no DB or model required) plus opt-in Postgres
+                      integration tests (MEMD_TEST_DSN)
 docs/
   clients.md          client reference: Claude Code, Gemini, Codex/ChatGPT, Open WebUI, Ollama, and RPC scripts
   claude-code.md      step-by-step Claude Code setup guide
@@ -273,7 +274,7 @@ curl -s http://127.0.0.1:7811/healthz    # {"status":"ok","version":"0.1.3"}
 ```
 
 On first start, the memd logs show migrations `001_init.sql` through
-`012_inbox_user_pk.sql` being applied, then `memd 0.1.3 ready`.
+`013_link_relations.sql` being applied, then `memd 0.1.3 ready`.
 
 ### 4. Connect your AI client
 
@@ -313,7 +314,7 @@ parameters, RPC ops, `memd-fetch` policy options, and database schema.
 | `memd_search`, `memd_get`, `memd_neighbors`, `memd_list`, `memd_dream_report` | Find, read, traverse typed `[[relation:name]]` links (1–2 hops), and audit memories (`memd_dream_report` scans for near-duplicates, candidate `suggested_links` for similarity `0.75–0.90`, broken `[[links]]`, expired/expiring items, oversized memories, high-`access_count` stale memories, and stale facts; search also covers document chunks and supports `since`/`until`/`include_expired`/`explain`/`as_of`) |
 | `memd_save`, `memd_update`, `memd_move`, `memd_forget` | Create, edit (with history; `status=active` revives an archived one), move/rename in place (preserving id, history, and in-scope backlink edges), and archive memories (optional `expires_at` and `supersedes` lineage) |
 | `memd_review_inbox`, `memd_inbox_done` | Review queued session transcripts. Transcripts memd can't read are parked with the error, not dropped; `memd_review_inbox(retry_unreadable=true)` requeues them after a fix and `dismiss_unreadable=true` drops them |
-| `memd_ingest_url`, `memd_ingest_local`, `memd_ingest_repo`, `memd_ingest_wiki` | Ingest a web page/PDF and its sub-pages, local UTF-8 text/markup files, a repository directory + optional git history, or a local Markdown/HTML wiki export from the optional read-only `/docs:ro` mount |
+| `memd_ingest_url`, `memd_ingest_local`, `memd_ingest_repo`, `memd_ingest_wiki` | Ingest a web page/PDF and its sub-pages, local UTF-8 text/markup files, a repository directory + optional git history, or a local Markdown/HTML wiki export from the optional read-only `/docs:ro` mount (the last three need an admin token) |
 | `memd_doc_search`, `memd_doc_get`, `memd_doc_list`, `memd_doc_forget` | Work with ingested documents |
 
 ### Prompts
@@ -371,9 +372,10 @@ configured token's `AccessPolicy` scope, and a read-only op allowlist
 `user:<slug>` scopes are strictly private (even from admins), team roles
 (`owner`, `editor`, `viewer`) govern `team:<slug>` and assigned `project:<key>`
 scopes, and transcript inbox items and session-injection tracking are isolated
-per user. Note that the optional `/docs:ro` mount used by `memd_ingest_local`, `memd_ingest_repo`, and `memd_ingest_wiki` is
-shared across users when enabled (any writable member can ingest files mounted
-there), so only mount shared reference docs in multi-user deployments. For setup
+per user. The optional `/docs:ro` mount has no per-user
+permissions, so `memd_ingest_local`, `memd_ingest_repo`, and `memd_ingest_wiki`
+require an admin token; an admin can ingest into a team or project scope to share
+the result. For setup
 steps, see [Team quick start](#team-quick-start),
 [GLOSSARY.md](GLOSSARY.md), and
 [ADR-0005](docs/adr/0005-single-instance-rbac-and-access-policy.md).
@@ -412,7 +414,7 @@ token path with `MEMD_RPC_URL` and `MEMD_TOKEN_FILE`.
 ### RPC API
 
 `POST /api/rpc` with `{"op": "<op>", "args": {...}}` and the same Bearer token
-exposes the service directly, for hooks and scripts. Ops: `save`, `get`,
+exposes the service directly, for hooks and scripts. Ops: `save`, `get`, `neighbors`,
 `update`, `move`, `forget`, `list`, `history`, `restore`, `search`, `ingest_url`, `ingest_local`, `ingest_repo`, `ingest_wiki`,
 `doc_search`, `doc_get`, `doc_list`, `doc_forget`, `inbox_add`,
 `inbox_review`, `inbox_done`, `hook_session_start`, `hook_prompt`, `dream_report`, `backfill_memory_chunks`, `stats`, `whoami`, `user_create`, `user_list`, `user_deactivate`, `team_create`, `team_list`, `team_add_member`, `team_remove_member`, `token_issue`, `token_list`, `token_revoke`, `project_assign`.
@@ -451,7 +453,7 @@ memd reads its settings from the environment (`memd/config.py`):
 | `MEMD_RERANKER_TOP_K` | `30` | Candidate pool size reranked per search (`1..100`; values above pgvector's default `hnsw.ef_search` of `40` only improve vector recall if `ef_search` is tuned) |
 | `MEMD_TRANSCRIPTS_DIR` | `/transcripts` | Container path where Claude Code transcripts are mounted |
 | `MEMD_HOST_TRANSCRIPTS_DIR` | none (`$HOME/.claude/projects` in compose) | Host path prefix rewritten to `MEMD_TRANSCRIPTS_DIR` when reading queued transcripts (multi-user tokens must stay under `<MEMD_HOST_TRANSCRIPTS_DIR>/<user_slug>/`) |
-| `MEMD_DOCS_DIR`, `MEMD_LOCAL_MAX_FILES` | `/docs`, `100` | Read-only local documents mount path for `memd_ingest_local` / `memd_ingest_repo` and default directory scan limit (max `500`) |
+| `MEMD_DOCS_DIR`, `MEMD_LOCAL_MAX_FILES` | `/docs`, `100` | Read-only local documents mount path for `memd_ingest_local` / `memd_ingest_repo` / `memd_ingest_wiki` and default directory scan limit (max `500`) |
 | `MEMD_HOOK_MIN_SIM_MEMORY` / `_DOC` | `0.65` / `0.70` (`0.68` / `0.78` in compose) | Similarity thresholds for prompt-hook recall |
 | `MEMD_DEDUP_THRESHOLD` | `0.95` | Similarity above which `memd_save` refuses a near-duplicate |
 | `MEMD_MAX_CHUNKS`, `MEMD_MAX_TEXT_BYTES` | `400`, `1000000` | Per-document limits |

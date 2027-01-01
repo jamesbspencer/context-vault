@@ -197,3 +197,77 @@ def test_hook_session_start_truncates_to_context_limit(monkeypatch: pytest.Monke
     assert len(text) <= hi.CONTEXT_LIMIT
     assert text.endswith("</memd-context>")
     assert "truncated; use memd_list" in text
+
+
+def test_hook_session_start_truncation_drops_globals_before_project_memories(monkeypatch: pytest.MonkeyPatch):
+    hi = _load_hooks_inbox(monkeypatch)
+    big_globals = [{"type": "feedback", "name": f"mem-{i}", "description": "x" * 200} for i in range(60)]
+
+    def handler(sql: str, params: Any):
+        if "WHERE scope='global'" in sql:
+            return _FakeResult(rows=big_globals)
+        if "WHERE scope=%s" in sql:
+            return _FakeResult(rows=[{"type": "project", "name": "proj-mem", "description": "important"}])
+        if "FROM documents" in sql:
+            return _FakeResult(row={"n": 3})
+        if "FROM inbox" in sql:
+            return _FakeResult(row={"pending": 2, "unreadable": 1})
+        return _FakeResult()
+
+    text = asyncio.run(hi.hook_session_start(_FakePool(_FakeConn(handler)), {}, "demo"))
+    assert len(text) <= hi.CONTEXT_LIMIT
+    assert "truncated; use memd_list" in text
+    assert "proj-mem: important" in text
+    assert "3 ingested document(s)" in text
+    assert "2 past session(s) await" in text
+    assert "1 queued session transcript(s)" in text
+
+
+def test_hook_session_start_keeps_global_rules_when_a_project_description_is_huge(monkeypatch: pytest.MonkeyPatch):
+    hi = _load_hooks_inbox(monkeypatch)
+    projects = [{"type": "project", "name": f"proj-{i}", "description": "x" * 9000} for i in range(60)]
+
+    def handler(sql: str, params: Any):
+        if "WHERE scope='global'" in sql:
+            return _FakeResult(rows=[{"type": "feedback", "name": "never-push-to-prod", "description": "rule"}])
+        if "WHERE scope=%s" in sql:
+            return _FakeResult(rows=projects)
+        if "FROM documents" in sql:
+            return _FakeResult(row={"n": 0})
+        if "FROM inbox" in sql:
+            return _FakeResult(row={"pending": 0, "unreadable": 0})
+        return _FakeResult()
+
+    text = asyncio.run(hi.hook_session_start(_FakePool(_FakeConn(handler)), {}, "demo"))
+    assert len(text) <= hi.CONTEXT_LIMIT
+    assert "proj-0" in text
+    assert all(line.endswith("…") for line in text.splitlines() if line.startswith("- [project]"))
+    assert hi._fit("x" * 50, 10) == ""
+    assert "never-push-to-prod: rule" in text
+    assert "truncated; use memd_list" in text
+
+
+def test_inbox_review_parks_a_transcript_that_raises_an_unexpected_error(monkeypatch: pytest.MonkeyPatch):
+    hi = _load_hooks_inbox(monkeypatch)
+    parked: list[str] = []
+
+    def broken(*_a: Any, **_kw: Any) -> str:
+        raise TypeError("odd shape")
+
+    monkeypatch.setattr(hi, "read_transcript", broken)
+
+    def handler(sql: str, params: Any):
+        if "SELECT session_id, transcript_path" in sql:
+            row = {"session_id": "s1", "transcript_path": "/t", "project_key": None, "scope_unknown": False, "queued_at": None}
+            return _FakeResult(rows=[] if parked else [row])
+        if "SET unreadable_at = now(), last_error = %s" in sql:
+            parked.append(params[0])
+            return _FakeResult()
+        if "FILTER (WHERE unreadable_at IS NULL)" in sql:
+            return _FakeResult(row={"pending": 0, "unreadable": len(parked)})
+        return _FakeResult(rows=[])
+
+    settings = types.SimpleNamespace(host_transcripts_dir="", transcripts_dir="/transcripts")
+    res = asyncio.run(hi.inbox_review(_FakePool(_FakeConn(handler)), settings))
+    assert res["sessions"] == []
+    assert parked == ["TypeError: odd shape"]

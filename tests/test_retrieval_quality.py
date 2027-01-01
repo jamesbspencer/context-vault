@@ -40,7 +40,7 @@ def _make_settings(cfg_mod, **overrides):
     return cfg_mod.Settings(**base)
 
 
-def test_boost_detail_matches_boost_and_breaks_down_factors():
+def test_boost_detail_scales_base_and_breaks_down_factors():
     now = datetime.now(timezone.utc)
     mem_row = {
         "scope": "project:alpha",
@@ -49,7 +49,7 @@ def test_boost_detail_matches_boost_and_breaks_down_factors():
         "access_count": 10,
     }
     score, factor, breakdown = search.boost_detail("memory", 0.5, mem_row, "project:alpha", now=now)
-    assert score == pytest.approx(search.boost("memory", 0.5, mem_row, "project:alpha", now=now))
+    assert score == pytest.approx(0.5 * factor)
     assert breakdown["project"] == 0.15
     assert breakdown["type"] == 0.10
     assert breakdown["recency"] == pytest.approx(0.05 * (1 / 2.718281828), abs=1e-4)
@@ -58,7 +58,7 @@ def test_boost_detail_matches_boost_and_breaks_down_factors():
     assert factor == pytest.approx(1.0 + 0.15 + 0.10 + breakdown["recency"] + 0.025, abs=1e-4)
 
     doc_score, doc_factor, doc_breakdown = search.boost_detail("doc", 0.5, {"scope": "project:alpha"}, "project:alpha", now=now)
-    assert doc_score == pytest.approx(search.boost("doc", 0.5, {"scope": "project:alpha"}, "project:alpha", now=now))
+    assert doc_score == pytest.approx(0.5 * doc_factor)
     assert doc_breakdown["doc_multiplier"] == 0.9
     assert doc_factor == pytest.approx(1.15 * 0.9)
 

@@ -206,9 +206,7 @@ def test_server_wires_memd_move_tool_and_rpc_op():
         if isinstance(n, ast.Assign)
         and any(isinstance(t, ast.Name) and t.id == "RPC_OPS" for t in n.targets)
     )
-    assert isinstance(rpc_ops_node, ast.Dict)
-    keys = {k.value for k in rpc_ops_node.keys if isinstance(k, ast.Constant)}
-    assert "move" in keys
+    assert "move" in ast.literal_eval(rpc_ops_node)
 
 
 def test_fake_store_crud_history_and_restore_roundtrip(monkeypatch):
