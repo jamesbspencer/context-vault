@@ -78,7 +78,7 @@ All returned document text is redacted via `memd/guard.py` and wrapped in
 
 Every endpoint except `GET /healthz` requires `Authorization: Bearer <token>`.
 
-- `GET /healthz` — Returns `200 {"status": "ok", "version": "0.1.3"}` once startup finishes (returns `503 {"status": "starting"}` if `state.memd` is not yet initialized; note that under uvicorn, HTTP connections are accepted once ASGI lifespan startup completes). Includes `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`.
+- `GET /healthz` — Returns `200 {"status": "ok", "version": "0.2.0"}` once startup finishes (returns `503 {"status": "starting"}` if `state.memd` is not yet initialized; note that under uvicorn, HTTP connections are accepted once ASGI lifespan startup completes). Includes `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`.
 - `POST /mcp` — MCP Streamable HTTP endpoint (DNS-rebinding protection restricts `Host` to `127.0.0.1`, `localhost`, and `[::1]` plus any opt-in entries from `MEMD_EXTRA_ALLOWED_HOSTS` such as `memd-internal:*`, and restricts `Origin` to loopback).
 - `POST /api/rpc` — JSON RPC endpoint for hooks, scripts, and integrations (enforces Bearer auth, not MCP's loopback `Host`-header check). Request body: `{"op": "<op>", "args": {...}}` (capped at `2 MiB` / `MAX_RPC_BODY_BYTES`, with duplicate/invalid `Content-Length` rejected). Responses include `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and `Cache-Control: no-store`. Returns `200 {"result": ...}`, `400 {"error": ...}` (malformed body/`op`/`args`, unknown args, `MemdError`, or database validation/integrity error with class + SQLSTATE only), `404` for unknown ops, `413` for bodies exceeding `2 MiB`, `504` when a query hits the `30s` connection `statement_timeout`, or `500` on unexpected DB errors. For `op: "save"`, `args.source` (sanitized to a lowercase slug, max 64 chars) falls back to the `X-Memd-Client` header, then `"manual"`, when omitted or blank.
 
@@ -142,7 +142,7 @@ server and read-only RPC proxy enabled only via `docker compose --profile ui up 
 
 ## `memd-fetch` API & Policy (`:8080`, internal only)
 
-- `GET /healthz` — Returns `200 {"status": "ok", "version": "0.1.3"}`.
+- `GET /healthz` — Returns `200 {"status": "ok", "version": "0.2.0"}`.
 - `POST /fetch` — Request body: `{"url": "...", "etag"?: "...", "last_modified"?: "..."}` (capped at `16 KiB` / `MAX_REQUEST_BYTES`; URLs capped at `2048` chars; userinfo, query strings, fragments, and control characters are stripped from logged URLs).
   - `200`: `{"status": "ok", "final_url", "title", "content_type", "etag", "last_modified", "text", "links"}` or `{"status": "not_modified"}`.
   - `400`: Invalid JSON, duplicate/invalid `Content-Length`, missing/non-string/oversized `url`, or non-string `etag`/`last_modified` (`code`: `bad_request`).

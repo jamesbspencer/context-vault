@@ -270,11 +270,11 @@ cd /opt/memd
 docker compose pull
 docker compose up -d
 docker compose ps                        # all three should become (healthy)
-curl -s http://127.0.0.1:7811/healthz    # {"status":"ok","version":"0.1.3"}
+curl -s http://127.0.0.1:7811/healthz    # {"status":"ok","version":"0.2.0"}
 ```
 
 On first start, the memd logs show migrations `001_init.sql` through
-`013_link_relations.sql` being applied, then `memd 0.1.3 ready`.
+`013_link_relations.sql` being applied, then `memd 0.2.0 ready`.
 
 ### 4. Connect your AI client
 

@@ -2,7 +2,7 @@
 title: memd Memory Filter (Read/Recall)
 author: memd (context-vault)
 description: Injects <memd-context> and <memd-recall> per turn (configurable) from memd's /api/rpc. Strictly read/recall, fail-open, with per-model and chat-tag scope overrides.
-version: 0.1.3
+version: 0.2.0
 requirements: pydantic
 """
 

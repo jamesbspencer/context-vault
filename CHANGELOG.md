@@ -4,6 +4,8 @@ Notable changes to `memd` (`context-vault`).
 
 ## Unreleased
 
+## 0.2.0 — 2027-01-01
+
 - **Whole-repo audit fixes (`memd/`, `cli/`, CI, docs)** (`feature/audit-fixes`):
   - **Security & RBAC**: `history` and `restore` no longer reveal versions from scopes the caller cannot read (a memory moved out of `user:<slug>` exposed its private drafts), nor the reason for a move into one. `ingest_local`, `ingest_repo`, and `ingest_wiki` now require an admin token, because the docs mount has no per-user permissions. **Behavior change** for member tokens; documents members ingested earlier stay where they are. Unexpected ingest errors report only the error type.
   - **Correctness**: fixed a connection-pool deadlock when several prompts arrived at once with the bootstrap token; fixed `search` with `as_of` crashing against Postgres; `[[links]]` to a memory that is created, renamed, or moved later now connect without re-saving the source, and transactions that write links run one at a time so concurrent saves, renames, and updates neither deadlock nor lose links; parallel searches no longer deadlock while counting accesses; wiki refreshes keep stored tags, count `refreshed`/`restored`/`failed` pages, and continue after an unexpected page error; malformed transcript lines are skipped, and a transcript that still fails is parked instead of blocking the inbox; `import` restores `status` (rejecting unknown values), through a new RPC `save` argument, and reports near-duplicates the server refused instead of counting them as created.
