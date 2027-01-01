@@ -272,7 +272,7 @@ def test_wiki_discover_and_ingest_end_to_end(tmp_path: Path, monkeypatch: pytest
                     "fetched_at": datetime.now(timezone.utc),
                 }
                 docs_db[(url, scope)] = row
-                return doc_id, ("updated" if existing else "ingested")
+                return doc_id, ("refreshed" if existing else "ingested")
 
             async def mark_document_unchanged(self, existing, *_a, **_kw):
                 return {"status": "unchanged", "document_id": existing["id"], "url": existing["final_url"]}

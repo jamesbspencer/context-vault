@@ -48,7 +48,7 @@ class _FakeDocStore:
     async def store_document(self, existing, meta, url, scope, tags, note, parent_id, chunks, embs, updated_by=None):
         if existing is not None:
             doc_id = existing["id"]
-            status = "updated"
+            status = "refreshed"
         else:
             self._seq += 1
             doc_id = f"00000000-0000-0000-0000-{self._seq:012d}"

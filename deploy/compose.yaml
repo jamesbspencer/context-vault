@@ -50,7 +50,7 @@ services:
       # MEMD_EXTRA_ALLOWED_HOSTS: "memd-internal:*"
     volumes:
       - ${MEMD_HOST_TRANSCRIPTS_DIR:-${HOME}/.claude/projects}:/transcripts:ro
-      # Optional read-only local docs mount for memd_ingest_local (uncomment after creating the host directory):
+      # Optional read-only local docs mount for memd_ingest_local / _repo / _wiki, admin tokens only (uncomment after creating the host directory):
       # - ${MEMD_HOST_DOCS_DIR:-./docs}:/docs:ro
       - ./secrets/api_token:/run/secrets/api_token:ro
       - ./secrets/db_password:/run/secrets/db_password:ro

@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 import hashlib
 import secrets
 from types import MappingProxyType
-from typing import Literal
+from typing import Any, Literal
 import uuid
 
 from .errors import MemdError
@@ -92,6 +92,28 @@ def scope_visible(
     if row_scope.startswith("user:"):
         return owner_user_slug is not None and row_scope == f"user:{owner_user_slug}"
     return True
+
+
+def visible_history(
+    current_scope: str,
+    versions: list[dict[str, Any]],
+    allowed_scopes: frozenset[str] | None,
+    owner_user_slug: str | None = None,
+) -> list[dict[str, Any]]:
+    """Drop versions (newest first) from scopes the caller can't read.
+
+    Each version holds the state before a change, while its reason describes the result, so
+    hide the reason as well when the change moved the memory to an unreadable scope.
+    """
+    out: list[dict[str, Any]] = []
+    scope_after = current_scope
+    for h in versions:
+        scope = h["snapshot"].get("scope", current_scope)
+        if scope_visible(scope, allowed_scopes, owner_user_slug):
+            readable = scope_visible(scope_after, allowed_scopes, owner_user_slug)
+            out.append(h if readable else {**h, "reason": "moved to a scope you can't read"})
+        scope_after = scope
+    return out
 
 
 def resolve_link_scopes(scope: str, team_projects: Mapping[str, str]) -> tuple[str, ...]:

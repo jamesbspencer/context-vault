@@ -49,6 +49,8 @@ class _FakeConn:
 
     async def execute(self, sql: str, params: Any = None):
         norm = " ".join(sql.split())
+        if "pg_advisory_xact_lock" in norm:
+            return _FakeResult()
         self.executed.append((norm, params))
         return self._handler(norm, params)
 
@@ -413,7 +415,7 @@ def test_postgres_store_hybrid_search_filters_dedup_and_access_count(monkeypatch
             return _FakeResult(rows=[mc_row])
         if "FROM chunks c JOIN documents d" in sql:
             return _FakeResult(rows=[doc_row])
-        if sql.startswith("UPDATE memories SET access_count = access_count + 1"):
+        if sql.startswith("WITH hit AS (SELECT id FROM memories"):
             return _FakeResult()
         raise AssertionError(f"unexpected SQL: {sql}")
 
@@ -453,7 +455,7 @@ def test_postgres_store_hybrid_search_filters_dedup_and_access_count(monkeypatch
     assert "AND type = %s::memory_type" in mem_cand_sql and "AND tags @>" in mem_cand_sql
     assert "AND m.type = %s::memory_type" in mc_cand_sql and "AND m.tags @>" in mc_cand_sql
     assert "AND d.tags @>" in doc_cand_sql and "AND d.fetched_at >=" in doc_cand_sql
-    assert any(s.startswith("UPDATE memories SET access_count = access_count + 1") for s in sqls)
+    assert any(s.startswith("WITH hit AS (SELECT id FROM memories") for s in sqls)
 
     # Verify min_sim, exclude, and count_access=False suppress the UPDATE
     conn2 = _FakeConn(handler)

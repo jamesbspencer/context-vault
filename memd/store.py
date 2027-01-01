@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 import json
 from datetime import datetime
 from typing import Any, Protocol
@@ -24,6 +27,7 @@ from .policy import (
     is_uuid,
     resolve_link_scopes,
     scope_visible,
+    visible_history,
 )
 from .search import (
     CANDIDATES,
@@ -45,6 +49,9 @@ from .validation import (
 )
 from .validation import hash_parts as _hash
 from .validation import iso as _iso
+
+
+_LINK_LOCK = 0x6D656D6C  # "meml": advisory lock key for transactions that write links
 
 
 def _user_where(slug_or_id: str) -> tuple[str, str]:
@@ -100,6 +107,7 @@ class MemoryStore(Protocol):
         dedup_threshold: float,
         created_by: str | None = None,
         link_scopes: tuple[str, ...] | None = None,
+        status: str = "active",
     ) -> dict[str, Any]: ...
 
     async def get_memory(
@@ -139,6 +147,7 @@ class MemoryStore(Protocol):
         self,
         *,
         as_of: datetime,
+        qvec: Any,
         scope: str | None,
         type: str | None,
         tags: list[str] | None,
@@ -148,7 +157,10 @@ class MemoryStore(Protocol):
         until_dt: datetime | None,
         allowed_scopes: frozenset[str] | None = None,
         owner_user_slug: str | None = None,
-    ) -> list[dict[str, Any]]: ...
+    ) -> list[dict[str, Any]]:
+        """Memories as they were at ``as_of``. Rows whose text is unchanged carry ``sim``
+        (cosine similarity to ``qvec``); the caller embeds and scores the rest."""
+        ...
 
     async def update_memory(
         self,
@@ -525,6 +537,7 @@ class PostgresStore:
 
     def __init__(self, pool: Any):
         self.pool = pool
+        self._link_writer = asyncio.Lock()
 
     async def _find(
         self,
@@ -606,6 +619,66 @@ class PostgresStore:
                     "ON CONFLICT (src_id, dst_id) DO UPDATE SET relation = EXCLUDED.relation",
                     edges,
                 )
+
+    @asynccontextmanager
+    async def _link_transaction(self) -> AsyncIterator[Any]:
+        """A transaction that may write links; these run one at a time.
+
+        They touch the rows of other memories, so two at once could deadlock, or miss each
+        other's uncommitted memory and lose a link. Writers queue on the asyncio lock first, so
+        that waiting ones don't use up the pool; the advisory lock covers other processes.
+        Embedding happens earlier, which keeps this short.
+        """
+        async with self._link_writer, self.pool.connection() as conn, conn.transaction():
+            await conn.execute("SELECT pg_advisory_xact_lock(%s)", (_LINK_LOCK,))
+            yield conn
+
+    async def _link_mentions(self, conn: Any, mem_id: Any, scope: str, name: str) -> None:
+        """Link memories that already mention ``[[name]]`` now that ``mem_id`` has that name.
+
+        Each source gets the closest visible match, as if it were saved again. Its other links,
+        including ones kept from an earlier rename, stay as they are.
+        """
+        # Names are slugs, so this pattern matches every spelling link_slug() accepts.
+        pattern = r"\[\[[^]]*" + "[^a-z0-9]+".join(name.split("-"))
+        rows = await (
+            await conn.execute(
+                "SELECT m.id, m.scope, m.body, tm.slug AS team_slug FROM memories m "
+                "LEFT JOIN project_owners po ON m.scope = 'project:' || po.key "
+                "LEFT JOIN teams tm ON tm.id = po.team_id "
+                "WHERE m.id <> %s AND m.body ~* %s "
+                "AND (%s = 'global' OR m.scope = %s OR 'team:' || tm.slug = %s)",
+                (mem_id, pattern, scope, scope, scope),
+            )
+        ).fetchall()
+        same_name = {
+            r["scope"]: r["id"]
+            for r in await (await conn.execute("SELECT id, scope FROM memories WHERE name = %s", (name,))).fetchall()
+        }
+        sources: list[Any] = []
+        edges: list[tuple[Any, Any, str]] = []
+        for src in rows:
+            relation = dream.parse_links(src["body"]).get(name)
+            if relation is None:
+                continue
+            owner = {src["scope"].removeprefix("project:"): src["team_slug"]} if src["team_slug"] else {}
+            closest = next(same_name[s] for s in resolve_link_scopes(src["scope"], owner) if s in same_name)
+            sources.append(src["id"])
+            if closest != src["id"]:
+                edges.append((src["id"], closest, relation))
+        if not sources:
+            return
+        await conn.execute(
+            "DELETE FROM links l USING memories d WHERE l.src_id = ANY(%s::uuid[]) AND d.id = l.dst_id AND d.name = %s",
+            (sources, name),
+        )
+        if edges:
+            src_ids, dst_ids, relations = (list(col) for col in zip(*edges, strict=True))
+            await conn.execute(
+                "INSERT INTO links (src_id, dst_id, relation) "
+                "SELECT * FROM unnest(%s::uuid[], %s::uuid[], %s::text[])",
+                (src_ids, dst_ids, relations),
+            )
 
     async def _resolve_supersedes(
         self,
@@ -701,8 +774,9 @@ class PostgresStore:
         dedup_threshold: float,
         created_by: str | None = None,
         link_scopes: tuple[str, ...] | None = None,
+        status: str = "active",
     ) -> dict[str, Any]:
-        async with self.pool.connection() as conn, conn.transaction():
+        async with self._link_transaction() as conn:
             existing = await (
                 await conn.execute(
                     "SELECT status::text AS status FROM memories WHERE name=%s AND scope=%s", (name, scope)
@@ -737,13 +811,13 @@ class PostgresStore:
             try:
                 row = await (
                     await conn.execute(
-                        f"INSERT INTO memories (name, scope, type, description, body, source, tags, expires_at, supersedes, "
+                        f"INSERT INTO memories (name, scope, type, description, body, source, tags, expires_at, supersedes, status, "
                         f"created_by, updated_by, content_hash, embedding, created_at, updated_at) "
-                        f"VALUES (%s, %s, %s, %s, %s, %s, %s::text[], %s, %s, %s::uuid, %s::uuid, %s, %s, "
+                        f"VALUES (%s, %s, %s, %s, %s, %s, %s::text[], %s, %s, %s::memory_status, %s::uuid, %s::uuid, %s, %s, "
                         f"COALESCE(%s::timestamptz, now()), COALESCE(%s::timestamptz, now())) "
                         f"RETURNING {MEMORY_COLS}",
                         (
-                            name, scope, type, description, body, source, tags, expires_at, sup_id,
+                            name, scope, type, description, body, source, tags, expires_at, sup_id, status,
                             created_by, created_by, _hash(description, body), embedding, created_at, created_at,
                         ),
                     )
@@ -752,6 +826,7 @@ class PostgresStore:
                 raise MemdError(f"a memory named '{name}' already exists in {scope}; use memd_update") from None
             await self._replace_chunks(conn, row["id"], chunk_pairs, clear=False)
             await self._relink(conn, row["id"], scope, body, link_scopes=link_scopes)
+            await self._link_mentions(conn, row["id"], scope, name)
         return {"memory": row}
 
     async def get_memory(
@@ -946,7 +1021,10 @@ class PostgresStore:
         *,
         allowed_scopes: frozenset[str] | None = None,
         owner_user_slug: str | None = None,
+        extra: str = "",
+        extra_args: tuple[Any, ...] = (),
     ) -> list[dict[str, Any]]:
+        """Rows as they were at ``as_of``; ``extra`` narrows on ``m`` (now) and ``h`` (then, if changed since)."""
         allow_sql, allow_args = scope_allow_sql(
             allowed_scopes, "m.scope", owner_user_slug=owner_user_slug
         )
@@ -959,9 +1037,9 @@ class PostgresStore:
             "  WHERE memory_id = m.id AND changed_at > %s "
             "  ORDER BY changed_at ASC, id ASC LIMIT 1"
             ") h ON true "
-            f"WHERE m.created_at <= %s AND {allow_sql}"
+            f"WHERE m.created_at <= %s AND {allow_sql} {extra}"
         )
-        rows = await (await conn.execute(sql, [as_of, as_of, *allow_args])).fetchall()
+        rows = await (await conn.execute(sql, [as_of, as_of, *allow_args, *extra_args])).fetchall()
         resolved: list[dict[str, Any]] = []
         for r in rows:
             hist = (
@@ -984,19 +1062,39 @@ class PostgresStore:
         allowed_scopes: frozenset[str] | None = None,
         owner_user_slug: str | None = None,
     ) -> dict[str, Any]:
+        slug = slugify(name)
         async with self.pool.connection() as conn:
-            resolved = await self._fetch_as_of_rows(
+            named = await self._fetch_as_of_rows(
                 conn,
                 as_of,
                 allowed_scopes=allowed_scopes,
                 owner_user_slug=owner_user_slug,
+                extra="AND COALESCE(h.snapshot->>'name', m.name) = %s",
+                extra_args=(slug,),
             )
+            # Then only what the matches supersede, and what superseded them at the time.
+            lineage = await self._fetch_as_of_rows(
+                conn,
+                as_of,
+                allowed_scopes=allowed_scopes,
+                owner_user_slug=owner_user_slug,
+                extra=(
+                    "AND (m.id::text = ANY(%s::text[]) OR CASE WHEN h.id IS NULL THEN m.supersedes::text "
+                    "ELSE h.snapshot->>'supersedes' END = ANY(%s::text[]))"
+                ),
+                extra_args=(
+                    [str(r["supersedes"]) for r in named if r.get("supersedes")],
+                    [str(r["id"]) for r in named],
+                ),
+            ) if named else []
+        resolved = list({str(r["id"]): r for r in [*named, *lineage]}.values())
         return temporal.select_memory_as_of(resolved, name, scope, as_of)
 
     async def list_memories_as_of(
         self,
         *,
         as_of: datetime,
+        qvec: Any,
         scope: str | None,
         type: str | None,
         tags: list[str] | None,
@@ -1026,19 +1124,19 @@ class PostgresStore:
                 since_dt=since_dt,
                 until_dt=until_dt,
             )
-            # Only load stored embeddings for surviving rows whose description/body are unchanged.
+            # Postgres scores rows whose description/body are unchanged with their stored vectors.
             reuse_ids = [r["id"] for r in filtered if not r.get("needs_embedding")]
             if reuse_ids:
-                emb_rows = await (
+                sim_rows = await (
                     await conn.execute(
-                        "SELECT id, embedding FROM memories WHERE id = ANY(%s::uuid[])",
-                        (reuse_ids,),
+                        "SELECT id, 1 - (embedding <=> %s) AS sim FROM memories WHERE id = ANY(%s::uuid[])",
+                        (qvec, reuse_ids),
                     )
                 ).fetchall()
-                emb_by_id = {str(e["id"]): e["embedding"] for e in emb_rows}
+                sims = {str(s["id"]): float(s["sim"]) for s in sim_rows}
                 for r in filtered:
                     if not r.get("needs_embedding"):
-                        r["embedding"] = emb_by_id.get(str(r["id"]))
+                        r["sim"] = sims.get(str(r["id"]))
         return filtered
 
     async def update_memory(
@@ -1062,7 +1160,7 @@ class PostgresStore:
         updated_by: str | None = None,
         link_scopes: tuple[str, ...] | None = None,
     ) -> dict[str, Any] | None:
-        async with self.pool.connection() as conn, conn.transaction():
+        async with self._link_transaction() as conn:
             locked = await self._find(conn, name, scope, lock=True)
             if locked["updated_at"] != expected_updated_at:
                 return None
@@ -1123,7 +1221,7 @@ class PostgresStore:
         allowed_scopes: frozenset[str] | None = None,
         owner_user_slug: str | None = None,
     ) -> dict[str, Any]:
-        async with self.pool.connection() as conn, conn.transaction():
+        async with self._link_transaction() as conn:
             row = await self._find(
                 conn,
                 source_name,
@@ -1199,6 +1297,7 @@ class PostgresStore:
                     await self._relink(conn, src["id"], src_scope, src["body"], link_scopes=src_link_scopes)
                 if (lost_visibility or name_changed) and _backlink_visible(src_scope):
                     affected_backlinks.append(f"{src_scope}/{src['name']}")
+            await self._link_mentions(conn, updated["id"], final_scope, final_name)
         return {
             "from": {"scope": row["scope"], "name": row["name"]},
             "memory": updated,
@@ -1282,7 +1381,7 @@ class PostgresStore:
                     (row["id"],),
                 )
             ).fetchall()
-        return row, hist
+        return row, visible_history(row["scope"], hist, allowed_scopes, owner_user_slug)
 
     async def get_restore_snapshot(
         self,
@@ -1307,7 +1406,7 @@ class PostgresStore:
                     "SELECT snapshot FROM memory_history WHERE id=%s AND memory_id=%s", (version, row["id"])
                 )
             ).fetchone()
-            if not h:
+            if not h or not scope_visible(h["snapshot"].get("scope", row["scope"]), allowed_scopes, owner_user_slug):
                 raise MemdError(f"version {version} does not belong to '{row['name']}'")
             snap = h["snapshot"]
             if "supersedes" in snap:
@@ -1835,7 +1934,10 @@ class PostgresStore:
                 await self.record_access(mem_ids, conn=own)
                 return
         await conn.execute(
-            "UPDATE memories SET access_count = access_count + 1, last_accessed_at = now() WHERE id = ANY(%s::uuid[])",
+            # Lock in id order: parallel searches with the same hits would deadlock otherwise.
+            "WITH hit AS (SELECT id FROM memories WHERE id = ANY(%s::uuid[]) ORDER BY id FOR NO KEY UPDATE) "
+            "UPDATE memories m SET access_count = access_count + 1, last_accessed_at = now() "
+            "FROM hit WHERE m.id = hit.id",
             (mem_ids,),
         )
 
@@ -2437,12 +2539,16 @@ class PostgresStore:
             )
             return {"project_key": project_key, "owner_user_slug": None, "team_slug": team_slug}
 
-    async def get_team_projects(self) -> dict[str, str]:
-        async with self.pool.connection() as conn:
-            rows = await (
-                await conn.execute(
-                    "SELECT po.key, tm.slug AS team_slug "
-                    "FROM project_owners po JOIN teams tm ON tm.id = po.team_id"
-                )
-            ).fetchall()
+    async def get_team_projects(self, conn: Any = None) -> dict[str, str]:
+        """Team that owns each project. Pass ``conn`` when already holding one: taking a second
+        connection while every other caller does the same deadlocks the pool."""
+        if conn is None:
+            async with self.pool.connection() as own:
+                return await self.get_team_projects(own)
+        rows = await (
+            await conn.execute(
+                "SELECT po.key, tm.slug AS team_slug "
+                "FROM project_owners po JOIN teams tm ON tm.id = po.team_id"
+            )
+        ).fetchall()
         return {r["key"]: r["team_slug"] for r in rows}

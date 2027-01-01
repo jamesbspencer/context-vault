@@ -84,18 +84,6 @@ def boost_detail(
     return base * factor, factor, breakdown
 
 
-def boost(
-    kind: str,
-    base: float,
-    row: dict[str, Any],
-    project_scope: str | None,
-    now: datetime | None = None,
-) -> float:
-    """Apply scope, type, recency and usage boosts to a fused score."""
-    score, _factor, _breakdown = boost_detail(kind, base, row, project_scope, now=now)
-    return score
-
-
 def build_explain(
     *,
     source: str,

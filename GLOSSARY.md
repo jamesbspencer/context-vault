@@ -23,7 +23,7 @@ An ingested, untrusted copy of material from a **Document Source**, kept for sea
 _Avoid_: Memory, source, attachment
 
 **Document Source**:
-The origin kind from which a **Document** is ingested—currently web pages/PDFs or local text files, with wikis and code/docs repositories planned. All **Document Sources** are treated as untrusted data.
+The origin kind from which a **Document** is ingested—web pages/PDFs, local text files, repositories, or wiki exports. All **Document Sources** are treated as untrusted data.
 _Avoid_: Connector, plugin, collection
 
 **Source Locator**:

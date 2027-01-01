@@ -21,6 +21,7 @@ PROMPT_MAX_CHARS = 2000  # of a prompt embedded for recall; hooks/memd_hook.py s
 RECALL_DOC_CHARS = 2000  # of a document chunk shown in recall
 KEY_MEMO_TTL = 60.0  # seconds; lets hand edits of project_keys take effect without a restart
 CONTEXT_LIMIT = 9_000  # Claude Code caps hook additionalContext at 10,000 chars
+DESCRIPTION_LIMIT = 300  # per memory in the session-start lists
 _REPO_ID = re.compile(r"^[0-9a-f]{16,64}$")
 
 
@@ -212,12 +213,6 @@ async def hook_session_start(
     if note:
         lines.append(f"Note for the user: {note}")
     lines.append("Use the memd MCP tools (memd_search, memd_get, memd_save, …) for memory; do not write memory files.")
-    if glob:
-        lines.append("\nGlobal memories (user / feedback):")
-        lines += [f"- [{r['type']}] {r['name']}: {r['description']}" for r in glob]
-    if proj:
-        lines.append(f"\nProject memories ({scope}):")
-        lines += [f"- [{r['type']}] {r['name']}: {r['description']}" for r in proj]
     if ndocs:
         lines.append(f"\n{ndocs} ingested document(s) are searchable with memd_doc_search.")
     if counts["pending"]:
@@ -227,11 +222,39 @@ async def hook_session_start(
             f"\n{counts['unreadable']} queued session transcript(s) could not be read (memd_review_inbox shows "
             "why); tell the user, since it usually means the transcripts mount is misconfigured."
         )
-    lines.append("</memd-context>")
-    text = "\n".join(lines)
-    if len(text) > CONTEXT_LIMIT:
-        text = text[: CONTEXT_LIMIT - 60] + "\n… (truncated; use memd_list)\n</memd-context>"
-    return text
+    closing = "\n</memd-context>"
+    head = "\n".join(lines)
+    proj_text = _memory_list(f"Project memories ({scope}):", proj)
+    glob_text = _memory_list("Global memories (user / feedback):", glob)
+    # Project memories go first, but a third of the room stays reserved for global ones: only
+    # admins write those, so a project's writers must not be able to push them out.
+    room = CONTEXT_LIMIT - len(head) - len(closing)
+    proj_text = _fit(proj_text, room - min(len(glob_text), room // 3))
+    return head + proj_text + _fit(glob_text, room - len(proj_text)) + closing
+
+
+def _memory_list(title: str, rows: list[dict[str, Any]]) -> str:
+    """One line per memory, or "" when there are none."""
+    if not rows:
+        return ""
+    lines = []
+    for r in rows:
+        desc = r["description"]
+        if len(desc) > DESCRIPTION_LIMIT:
+            desc = desc[: DESCRIPTION_LIMIT - 1] + "…"
+        lines.append(f"- [{r['type']}] {r['name']}: {desc}")
+    return f"\n\n{title}\n" + "\n".join(lines)
+
+
+def _fit(text: str, room: int) -> str:
+    """Cut `text` at a line end to fit in `room`, with a note; "" if not even the note fits."""
+    if len(text) <= room:
+        return text
+    note = "\n… (truncated; use memd_list)"
+    if room < len(note):
+        return ""
+    cut = text.rfind("\n", 0, room - len(note) + 1)
+    return text[: max(cut, 0)] + note
 
 
 async def hook_prompt(
@@ -424,7 +447,7 @@ async def inbox_review(
                             settings, tp, max_chars, user_slug=user_slug if user_id is not None else None
                         )
                     )
-                except (OSError, ValueError) as exc:  # inbox.TranscriptPathError is a ValueError
+                except Exception as exc:  # one odd transcript must not block the rest of the queue
                     # Never drop a session on a guess: a missing file may be pruned or may be a
                     # wrong mount or MEMD_HOST_TRANSCRIPTS_DIR. Park it with the reason; the
                     # user retries after a fix or dismisses (memd_review_inbox).

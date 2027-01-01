@@ -39,6 +39,10 @@ curl -s http://127.0.0.1:7811/healthz
   `.github/workflows/ci.yml` alongside Compose/YAML and markdown link checks.
   `MEMD_EMBEDDER=fake` provides deterministic embeddings for writing additional
   tests.
+- **Integration tests**: unit tests use fakes, so SQL changes also need
+  `tests/test_postgres_integration.py`. It is skipped unless `MEMD_TEST_DSN`
+  points at a pgvector server (each test creates and drops its own database) and
+  needs the packages in `memd/requirements.txt`. CI runs it in its own job.
 - Python is 3.12 in the images. If `/tmp` is mounted `noexec`, place any local
   venv under `~/.venvs/memd`.
 

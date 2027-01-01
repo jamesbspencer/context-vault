@@ -61,7 +61,7 @@ rotating `/opt/memd/secrets/api_token`). See [Prompts](../README.md#prompts) for
 
 | Event | Command | Effect |
 |-------|---------|--------|
-| SessionStart | `memd_hook.py session-start` | Injects `<memd-context>`: the project scope, the global user and feedback memories, the project's memories, and the number of documents and pending inbox sessions |
+| SessionStart | `memd_hook.py session-start` | Injects `<memd-context>`: the project scope, the number of documents and pending inbox sessions, the project's memories, and the global user and feedback memories (long descriptions are shortened; if the lists don't fit, the longer ones are cut, with up to a third of the room reserved for global memories) |
 | UserPromptSubmit | `memd_hook.py prompt` | Injects `<memd-recall>`: up to 3 memories and 1 document chunk relevant to the prompt (prompts under 15 characters and slash commands are skipped) |
 | PreCompact | `memd_hook.py pre-compact` | Queues the transcript for `/mcp__memd__daydream` before compaction (idempotent per `session_id`) |
 | SessionEnd | `memd_hook.py session-end` | Queues the transcript for `/mcp__memd__daydream` |

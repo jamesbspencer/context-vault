@@ -336,7 +336,7 @@ def test_bootstrap_admin_effective_link_scopes(monkeypatch: pytest.MonkeyPatch):
     svc_mod = _load_service_module(monkeypatch)
 
     class _TPStore:
-        async def get_team_projects(self):
+        async def get_team_projects(self, conn=None):
             return {"shared": "core"}
 
     settings = types.SimpleNamespace(

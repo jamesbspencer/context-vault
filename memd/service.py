@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import math
 from collections import Counter
+from collections.abc import Awaitable, Callable
 from datetime import datetime
 from functools import partial
 from pathlib import Path
@@ -58,6 +59,17 @@ def _vec(v: list[float]) -> np.ndarray:
     return np.asarray(v, dtype=np.float32)
 
 
+def _error_text(exc: BaseException) -> str:
+    """What to tell the caller: only MemdError messages are safe, others can echo stored values."""
+    return str(exc)[:300] if isinstance(exc, MemdError) else type(exc).__name__
+
+
+def _cosine(a: Any, b: Any) -> float:
+    xs, ys = [float(x) for x in a], [float(y) for y in b]
+    norm = math.hypot(*xs) * math.hypot(*ys)
+    return math.sumprod(xs, ys) / norm if norm > 0 else 0.0
+
+
 class Memd:
     def __init__(
         self,
@@ -104,15 +116,18 @@ class Memd:
             "team_projects": dict(p.team_projects),
         }
 
-    async def _effective_link_scopes(self, scope: str) -> tuple[str, ...]:
-        """Resolve link visibility scopes, loading team ownership for BOOTSTRAP_ADMIN."""
+    async def _effective_link_scopes(self, scope: str, conn: Any = None) -> tuple[str, ...]:
+        """Resolve link visibility scopes, loading team ownership for BOOTSTRAP_ADMIN.
+
+        Pass `conn` when the caller already holds a pool connection.
+        """
         if (
             self.principal.is_bootstrap
             and scope.startswith("project:")
             and not self.principal.team_projects
             and hasattr(self.store, "get_team_projects")
         ):
-            team_projects = await self.store.get_team_projects()
+            team_projects = await self.store.get_team_projects(conn)
             return resolve_link_scopes(scope, team_projects)
         return self.policy.link_scopes(scope)
 
@@ -168,6 +183,7 @@ class Memd:
         tags: list[str] | None = None,
         expires_at: str | None = None,
         supersedes: str | None = None,
+        status: str = "active",
     ) -> dict[str, Any]:
         name = slugify(name)
         check_scope(scope)
@@ -176,6 +192,8 @@ class Memd:
             raise MemdError("source must be a string")
         if type not in TYPES:
             raise MemdError(f"type must be one of {', '.join(TYPES)}")
+        if status not in MEMORY_STATUSES:
+            raise MemdError(f"status must be one of {', '.join(MEMORY_STATUSES)}")
         if not isinstance(description, str) or not isinstance(body, str):
             raise MemdError("description and body must be strings")
         description, body = description.strip(), body.strip()
@@ -202,10 +220,11 @@ class Memd:
             embedding=emb,
             chunk_pairs=chunk_pairs,
             created_at=created_dt,
-            force=force,
+            force=force or status != "active",  # duplicates only matter among active memories
             dedup_threshold=self.s.dedup_threshold,
             created_by=self.principal.user_id,
             link_scopes=await self._effective_link_scopes(scope),
+            status=status,
         )
         if "duplicate" in saved:
             dup = saved["duplicate"]
@@ -532,11 +551,12 @@ class Memd:
         return [_memory_out(r, body=False) for r in rows]
 
     async def history(self, name: str, scope: str | None = None) -> dict[str, Any]:
-        allowed = self.policy.visible_scopes(scope)
+        if scope is not None:
+            self.policy.require_read(scope)
         row, hist = await self.store.get_history(
             name,
             scope,
-            allowed_scopes=allowed,
+            allowed_scopes=self.policy.visible_scopes(None),  # versions may come from other scopes
             owner_user_slug=self.principal.slug,
         )
         return {
@@ -646,7 +666,7 @@ class Memd:
         _tag_filter(tags, tag_mode, "tags")
         if qvec is None:
             qvec = await self._embed_query(query)
-        allowed = frozenset(await self._effective_link_scopes(scope)) if scope else self.policy.visible_scopes(None)
+        allowed = frozenset(await self._effective_link_scopes(scope, conn)) if scope else self.policy.visible_scopes(None)
         use_rerank = rerank and self.reranker is not None
         search_k = max(k, min(max(int(self.s.reranker_top_k), 1), 100)) if use_rerank else k
         hits = await self.store.hybrid_search(
@@ -740,8 +760,10 @@ class Memd:
             raise MemdError(f"type must be one of {', '.join(TYPES)}")
         since_dt, until_dt = _parse_date_range(since, until)
         allowed = frozenset(await self._effective_link_scopes(scope)) if scope else self.policy.visible_scopes(None)
+        qvec = await self._embed_query(query)
         rows = await self.store.list_memories_as_of(
             as_of=as_of_dt,
+            qvec=qvec,
             scope=scope,
             type=type,
             tags=tags,
@@ -755,31 +777,24 @@ class Memd:
         if not rows:
             return []
 
-        qvec = await self._embed_query(query)
-        q_list = [float(x) for x in qvec]
-        q_norm = math.sqrt(sum(x * x for x in q_list))
-        need_embed_idx: list[int] = []
-        need_embed_texts: list[str] = []
-        for idx, r in enumerate(rows):
-            if r.get("embedding") is None:
-                need_embed_idx.append(idx)
-                need_embed_texts.append(f"{r['description']}\n\n{r['body']}")
-        if need_embed_texts:
-            embs = await self._embed_passages(need_embed_texts)
-            for idx, emb in zip(need_embed_idx, embs, strict=True):
-                rows[idx]["embedding"] = emb
+        # Text edited since as_of has no stored vector: embed it again.
+        edited = [r for r in rows if r.get("sim") is None]
+        embs = await self._embed_passages([f"{r['description']}\n\n{r['body']}" for r in edited]) if edited else []
+        by_id = {str(r["id"]): r for r in rows}
 
-        sims: dict[str, float] = {}
-        lex_scores: dict[str, float] = {}
-        by_id: dict[str, dict[str, Any]] = {}
-        for r in rows:
-            mid = str(r["id"])
-            by_id[mid] = r
-            ev_list = [float(x) for x in r["embedding"]]
-            e_norm = math.sqrt(sum(x * x for x in ev_list))
-            denom = q_norm * e_norm
-            sims[mid] = sum(a * b for a, b in zip(q_list, ev_list, strict=True)) / denom if denom > 0 else 0.0
-            lex_scores[mid] = temporal.keyword_score(query, r["name"], r["description"], r["body"])
+        def _score() -> tuple[dict[str, float], dict[str, float]]:
+            for r, emb in zip(edited, embs, strict=True):
+                r["sim"] = _cosine(qvec, emb)
+            return (
+                {mid: float(r["sim"]) for mid, r in by_id.items()},
+                {
+                    mid: temporal.keyword_score(query, r["name"], r["description"], r["body"])
+                    for mid, r in by_id.items()
+                },
+            )
+
+        # Reads every visible memory's text: keep it off the event loop.
+        sims, lex_scores = await anyio.to_thread.run_sync(_score)
 
         vec_ids = [mid for mid, _ in sorted(sims.items(), key=lambda x: (-x[1], x[0]))]
         fts_ids = [mid for mid, sc in sorted(lex_scores.items(), key=lambda x: (-x[1], x[0])) if sc > 0]
@@ -1090,7 +1105,7 @@ class Memd:
                 level_links = []
                 for link, res in zip(batch, results, strict=True):
                     if isinstance(res, BaseException):
-                        failed.append({"url": link, "error": f"{str(res) or type(res).__name__}"[:300]})
+                        failed.append({"url": link, "error": _error_text(res)})
                         continue
                     page, sub = res
                     entry = {"title": page["title"], "url": page["url"], "status": page["status"], "chunks": page["chunks"]}
@@ -1291,6 +1306,42 @@ class Memd:
             existing, meta, url, scope, tags, note, parent_id, chunks, embs, updated_by=self.principal.user_id
         )
 
+    def _require_docs_access(self, scope: str) -> None:
+        """The docs mount has no per-user permissions, so only admins may copy files out of it."""
+        check_scope(scope)
+        self.policy.require_write(scope)
+        self.policy.require_admin("ingest from the docs mount")
+
+    @staticmethod
+    async def _ingest_each(
+        kind: str,
+        labels: list[str],
+        one: Callable[[int], Awaitable[dict[str, Any]]],
+    ) -> list[tuple[str, dict[str, Any] | None, str]]:
+        """Ingest files one by one, returning `(label, result, error)`; one bad file never stops the rest."""
+        out: list[tuple[str, dict[str, Any] | None, str]] = []
+        for i, label in enumerate(labels):
+            try:
+                out.append((label, await one(i), ""))
+            except Exception as exc:
+                if not isinstance(exc, MemdError):
+                    log.exception("%s %s failed", kind, label)
+                out.append((label, None, _error_text(exc)))
+        return out
+
+    @staticmethod
+    def _files_summary(outcomes: list[tuple[str, dict[str, Any] | None, str]]) -> dict[str, Any]:
+        done = [(label, res) for label, res, _err in outcomes if res is not None]
+        return {
+            "count": len(done),
+            "by_status": dict(Counter(res["status"] for _label, res in done)),
+            "failed": [{"path": label, "error": err} for label, res, err in outcomes if res is None],
+            "files": [
+                {"path": label, **{k: res[k] for k in ("document_id", "url", "title", "status", "chunks")}}
+                for label, res in done
+            ],
+        }
+
     async def ingest_local(
         self,
         path: str = "",
@@ -1307,8 +1358,7 @@ class Memd:
         All paths are strictly contained within `MEMD_DOCS_DIR`; traversal, dotfiles, and
         symlinks are refused. Content is cleaned, secret-redacted, and wrapped as untrusted.
         """
-        check_scope(scope)
-        self.policy.require_write(scope)
+        self._require_docs_access(scope)
         _check_bool(refresh, "refresh")
         _check_bool(recursive, "recursive")
         tags, note = self._validate_doc_metadata(tags, note)
@@ -1338,37 +1388,17 @@ class Memd:
         except local_docs.LocalDocError as exc:
             raise MemdError(str(exc)) from None
 
-        counts: Counter[str] = Counter()
-        files: list[dict[str, Any]] = []
-        failed: list[dict[str, str]] = []
-        for fp, rel in entries:
-            try:
-                res = await self._ingest_local_one(fp, rel, scope, tags, note, refresh)
-            except MemdError as exc:
-                failed.append({"path": rel, "error": str(exc)[:300]})
-                continue
-            except Exception as exc:
-                log.exception("local document %s failed", rel)
-                failed.append({"path": rel, "error": f"{str(exc) or type(exc).__name__}"[:300]})
-                continue
-            counts[res["status"]] += 1
-            files.append({
-                "document_id": res["document_id"],
-                "path": rel,
-                "url": res["url"],
-                "title": res["title"],
-                "status": res["status"],
-                "chunks": res["chunks"],
-            })
+        outcomes = await self._ingest_each(
+            "local document",
+            [rel for _fp, rel in entries],
+            lambda i: self._ingest_local_one(*entries[i], scope, tags, note, refresh),
+        )
         return {
             "path": rel_path or ".",
             "recursive": recursive,
             "limit": limit,
-            "count": len(files),
-            "by_status": {k: v for k, v in counts.items() if v},
-            "failed": failed,
             "skipped_over_limit": skipped_over_limit,
-            "files": files,
+            **self._files_summary(outcomes),
         }
 
     async def _ingest_local_one(
@@ -1431,8 +1461,7 @@ class Memd:
         omits author emails and degrades gracefully when `git` is unavailable or the directory
         is not a git repository. All content is secret-redacted and wrapped as untrusted.
         """
-        check_scope(scope)
-        self.policy.require_write(scope)
+        self._require_docs_access(scope)
         _check_bool(refresh, "refresh")
         _check_bool(include_code, "include_code")
         _check_bool(include_history, "include_history")
@@ -1463,30 +1492,13 @@ class Memd:
         except (repo_ingest.RepoIngestError, local_docs.LocalDocError) as exc:
             raise MemdError(str(exc)) from None
 
-        counts: Counter[str] = Counter()
-        files: list[dict[str, Any]] = []
-        failed: list[dict[str, str]] = []
-        for fp, rel_to_root, rel_in_repo in entries:
-            try:
-                res = await self._ingest_repo_one(
-                    fp, rel_path, rel_to_root, rel_in_repo, scope, tags, note, refresh, include_code
-                )
-            except MemdError as exc:
-                failed.append({"path": rel_in_repo, "error": str(exc)[:300]})
-                continue
-            except Exception as exc:
-                log.exception("repo file %s failed", rel_in_repo)
-                failed.append({"path": rel_in_repo, "error": f"{str(exc) or type(exc).__name__}"[:300]})
-                continue
-            counts[res["status"]] += 1
-            files.append({
-                "document_id": res["document_id"],
-                "path": rel_in_repo,
-                "url": res["url"],
-                "title": res["title"],
-                "status": res["status"],
-                "chunks": res["chunks"],
-            })
+        outcomes = await self._ingest_each(
+            "repo file",
+            [rel_in_repo for _fp, _rel, rel_in_repo in entries],
+            lambda i: self._ingest_repo_one(
+                entries[i][0], rel_path, *entries[i][1:], scope, tags, note, refresh, include_code
+            ),
+        )
 
         history_out: dict[str, Any] | None = None
         history_warning: str | None = None
@@ -1539,17 +1551,14 @@ class Memd:
                 history_warning = str(exc)[:300]
             except Exception as exc:
                 log.exception("repo git history %s failed", hist_uri)
-                history_warning = f"{str(exc) or type(exc).__name__}"[:300]
+                history_warning = _error_text(exc)
 
         result: dict[str, Any] = {
             "path": rel_path or ".",
             "include_code": include_code,
             "limit": limit,
-            "count": len(files),
-            "by_status": {k: v for k, v in counts.items() if v},
-            "failed": failed,
             "skipped_over_limit": skipped_over_limit,
-            "files": files,
+            **self._files_summary(outcomes),
         }
         if history_out is not None:
             result["history"] = history_out
@@ -1614,8 +1623,7 @@ class Memd:
         max_files: int | None = None,
     ) -> dict[str, Any]:
         """Ingest a local wiki export directory (Markdown or HTML) from MEMD_DOCS_DIR."""
-        check_scope(scope)
-        self.policy.require_write(scope)
+        self._require_docs_access(scope)
         _check_bool(refresh, "refresh")
         if not isinstance(path, str):
             raise MemdError("path must be a string")
@@ -1636,90 +1644,80 @@ class Memd:
         except (local_docs.LocalDocError, wiki_ingest.WikiIngestError) as exc:
             raise MemdError(str(exc)) from None
 
-        if not pages:
-            return {
-                "scope": scope,
-                "pages_found": 0,
-                "ingested": 0,
-                "unchanged": 0,
-                "skipped_existing": 0,
-                "skipped_limit_or_symlink": skipped_count,
-                "results": [],
-            }
-
-        results: list[dict[str, Any]] = []
-        ingested = 0
-        unchanged = 0
-        skipped_existing = 0
-        for file_path, wiki_rel, page_rel in pages:
-            try:
-                uri = wiki_ingest.wiki_uri(wiki_rel, page_rel)
-                existing = await self.store.lookup_existing_document(uri, scope)
-                if existing and not refresh and existing["status"] == "active":
-                    skipped_existing += 1
-                    results.append(
-                        documents.build_exists_response(
-                            existing, refresh_hint="Already ingested. Pass refresh=true to re-read."
-                        )
-                    )
-                    continue
-                parsed = await anyio.to_thread.run_sync(
-                    lambda fp=file_path, wr=wiki_rel, pr=page_rel: wiki_ingest.read_wiki_file(
-                        fp, docs_root, self.s.max_text_bytes, wiki_rel=wr, page_rel=pr
-                    )
-                )
-                # Filter untrusted frontmatter tags through guard.find and best-effort slugify.
-                safe_page_tags: list[str] = []
-                for raw_tag in parsed["page_tags"]:
-                    if not isinstance(raw_tag, str) or guard.find(raw_tag):
-                        continue
-                    try:
-                        norm_t = normalize_tags([raw_tag])
-                    except MemdError:
-                        continue
-                    if norm_t:
-                        safe_page_tags.extend(norm_t)
-                combined_tags: list[str] = []
-                seen_tags: set[str] = set()
-                for t in [*(norm_tags or []), *safe_page_tags]:
-                    if t not in seen_tags:
-                        seen_tags.add(t)
-                        combined_tags.append(t)
-                    if len(combined_tags) >= MAX_TAGS:
-                        break
-                res = await self._index_document(
-                    existing=existing,
-                    url=parsed["uri"],
-                    final_url=parsed["uri"],
-                    raw_title=parsed["title"],
-                    raw_text=parsed["text"],
-                    content_type=parsed["content_type"],
-                    scope=scope,
-                    tags=combined_tags,
-                    note=norm_note,
-                    empty_text_msg="refused: no readable text was found in the wiki page",
-                    empty_chunks_msg="refused: the wiki page produced no indexable text",
-                    chunk_limit_label="wiki page",
-                )
-                safe_hierarchy, _ = guard.redact(chunker.clean(parsed["hierarchy"]))
-                res["hierarchy"] = safe_hierarchy[:500]
-                results.append(res)
-                if res.get("status") in ("ingested", "updated"):
-                    ingested += 1
-                elif res.get("status") == "unchanged":
-                    unchanged += 1
-            except (wiki_ingest.WikiIngestError, MemdError) as exc:
-                results.append({"uri": wiki_ingest.wiki_uri(wiki_rel, page_rel), "status": "error", "error": str(exc)})
-
+        uris = [wiki_ingest.wiki_uri(wiki_rel, page_rel) for _fp, wiki_rel, page_rel in pages]
+        outcomes = await self._ingest_each(
+            "wiki page",
+            uris,
+            lambda i: self._ingest_wiki_one(docs_root, uris[i], *pages[i], scope, norm_tags, norm_note, refresh),
+        )
+        results = [res or {"uri": uri, "status": "error", "error": err} for uri, res, err in outcomes]
+        counts = Counter(r["status"] for r in results)
         return {
             "scope": scope,
             "pages_found": len(pages),
-            "ingested": ingested,
-            "unchanged": unchanged,
-            "skipped_existing": skipped_existing,
+            "ingested": counts["ingested"],
+            "refreshed": counts["refreshed"],
+            "restored": counts["restored"],
+            "unchanged": counts["unchanged"],
+            "skipped_existing": counts["exists"],
+            "failed": counts["error"],
             "skipped_limit_or_symlink": skipped_count,
             "results": results,
         }
+
+    async def _ingest_wiki_one(
+        self,
+        docs_root: Path,
+        uri: str,
+        file_path: Path,
+        wiki_rel: str,
+        page_rel: str,
+        scope: str,
+        tags: list[str] | None,
+        note: str | None,
+        refresh: bool,
+    ) -> dict[str, Any]:
+        existing = await self.store.lookup_existing_document(uri, scope)
+        if existing and not refresh and existing["status"] == "active":
+            return documents.build_exists_response(
+                existing, refresh_hint="Already ingested. Pass refresh=true to re-read."
+            )
+        try:
+            parsed = await anyio.to_thread.run_sync(
+                lambda: wiki_ingest.read_wiki_file(
+                    file_path, docs_root, self.s.max_text_bytes, wiki_rel=wiki_rel, page_rel=page_rel
+                )
+            )
+        except wiki_ingest.WikiIngestError as exc:
+            raise MemdError(str(exc)) from None
+        # Frontmatter tags are untrusted: drop any that look like a secret or don't normalize.
+        page_tags: list[str] = []
+        for raw_tag in parsed["page_tags"]:
+            if not isinstance(raw_tag, str) or guard.find(raw_tag):
+                continue
+            try:
+                page_tags += normalize_tags([raw_tag]) or []
+            except MemdError:
+                continue
+        # Without `tags`, keep the stored ones; they go first, so the limit never drops the caller's tags.
+        base_tags = tags if tags is not None else ((existing or {}).get("tags") or [])
+        res = await self._index_document(
+            existing=existing,
+            url=parsed["uri"],
+            final_url=parsed["uri"],
+            raw_title=parsed["title"],
+            raw_text=parsed["text"],
+            content_type=parsed["content_type"],
+            scope=scope,
+            tags=list(dict.fromkeys([*base_tags, *page_tags]))[:MAX_TAGS],
+            note=note,
+            empty_text_msg="refused: no readable text was found in the wiki page",
+            empty_chunks_msg="refused: the wiki page produced no indexable text",
+            chunk_limit_label="wiki page",
+        )
+        safe_hierarchy, _ = guard.redact(chunker.clean(parsed["hierarchy"]))
+        res["hierarchy"] = safe_hierarchy[:500]
+        return res
 
     async def doc_search(self, query: str, scope: str | None = None, k: int = 5) -> list[dict[str, Any]]:
         hits = await self._search(query, scope, ("doc",), _clamp_int(k, "k", 1, 25))

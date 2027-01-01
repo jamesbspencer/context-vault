@@ -213,8 +213,8 @@ def test_server_exposes_backfill_memory_chunks_rpc_op():
             for t in node.targets:
                 if isinstance(t, ast.Name) and t.id == "RPC_OPS":
                     rpc_ops = ast.literal_eval(node.value)
-    assert isinstance(rpc_ops, dict)
-    assert rpc_ops.get("backfill_memory_chunks") == "backfill_memory_chunks"
+    assert isinstance(rpc_ops, set)
+    assert "backfill_memory_chunks" in rpc_ops
 
 
 def test_oversized_warning_singular_vs_plural_chunk():

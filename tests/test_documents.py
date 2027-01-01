@@ -348,7 +348,7 @@ def test_store_document_insert_and_refresh(monkeypatch: pytest.MonkeyPatch):
     )
     assert (doc_id, status) == ("doc-1", "refreshed")
     assert any("FOR UPDATE" in sql for sql, _ in ref_conn.executed)
-    assert any("INSERT INTO document_versions" in sql for sql, _ in ref_conn.executed)
+    assert not any("document_versions" in sql for sql, _ in ref_conn.executed)
     assert any("DELETE FROM chunks" in sql for sql, _ in ref_conn.executed)
     assert any("UPDATE documents" in sql for sql, _ in ref_conn.executed)
     assert len(ref_conn.many) == 1

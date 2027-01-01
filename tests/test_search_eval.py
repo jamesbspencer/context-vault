@@ -197,7 +197,7 @@ def _rank_hybrid(query: str, scope: str | None) -> list[str]:
         fused = search.rrf([vec_rank, fts_rank])
         for item_id, base in fused.items():
             it = by_id[item_id]
-            score = search.boost(kind, base, it.as_row(), project_scope, now=_NOW) + search.SIM_WEIGHT * sims[item_id]
+            score = search.boost_detail(kind, base, it.as_row(), project_scope, now=_NOW)[0] + search.SIM_WEIGHT * sims[item_id]
             scored.append((score, item_id))
 
     scored.sort(key=lambda pair: (-pair[0], pair[1]))

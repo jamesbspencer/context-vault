@@ -162,7 +162,7 @@ def test_save_and_update_emit_oversized_warning(monkeypatch: pytest.MonkeyPatch)
             yield self
 
         async def execute(self, sql, params=None):
-            if sql.startswith("DELETE FROM memory_chunks"):
+            if sql.startswith(("DELETE FROM memory_chunks", "SELECT pg_advisory_xact_lock")):
                 return _Cur(None)
             one = self._rows.pop(0) if self._rows else None
             return _Cur(one)
