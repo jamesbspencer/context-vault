@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import re
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -269,3 +270,9 @@ def test_http_security_and_proxy_behavior(ui_env) -> None:
 
     # Disallowed HTTP methods
     assert _req(port, "DELETE", "/api/rpc", headers={"Host": host})[0] == 405
+
+
+def test_static_css_keeps_hidden_elements_hidden() -> None:
+    # .auth-screen sets display: flex, which overrides the browser's own [hidden] rule.
+    css = (Path(__file__).resolve().parent.parent / "memd_ui" / "static" / "styles.css").read_text(encoding="utf-8")
+    assert re.search(r"^\[hidden\]\s*\{\s*display:\s*none\s*!important;\s*\}", css, re.MULTILINE)
