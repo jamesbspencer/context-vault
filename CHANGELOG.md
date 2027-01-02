@@ -4,6 +4,10 @@ Notable changes to `memd` (`context-vault`).
 
 ## Unreleased
 
+## 0.2.1 — 2027-01-02
+
+- **Web UI login fix (`memd_ui/`)** (`feature/ui-login-hidden`): the login screen now disappears after a successful login. `.auth-screen` sets `display: flex`, which overrode the `hidden` attribute and left the login form above the dashboard. Added a regression test in `tests/test_ui.py`.
+
 ## 0.2.0 — 2027-01-01
 
 - **Whole-repo audit fixes (`memd/`, `cli/`, CI, docs)** (`feature/audit-fixes`):
